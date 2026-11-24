@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -45,6 +46,12 @@ func (a *VDNTaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relay
 		return service.TaskErrorWrapperLocal(fmt.Errorf("channel base URL is required"), "invalid_channel_base_url", http.StatusBadRequest)
 	}
 	if err := a.readRequest(c); err != nil {
+		if errors.Is(err, service.ErrMaterialURLExpired) {
+			return service.TaskErrorWrapperLocal(err, "material_url_expired", http.StatusBadRequest)
+		}
+		if errors.Is(err, service.ErrMaterialURLInvalid) {
+			return service.TaskErrorWrapperLocal(err, "invalid_material_url", http.StatusBadRequest)
+		}
 		return service.TaskErrorWrapperLocal(err, "invalid_request", http.StatusBadRequest)
 	}
 	info.Action = "generate"
@@ -234,6 +241,9 @@ func loadVDNFrame(source string) ([]byte, error) {
 	}
 	if !strings.HasPrefix(source, "http://") && !strings.HasPrefix(source, "https://") {
 		return nil, fmt.Errorf("image must use an HTTP(S) URL or image data URL")
+	}
+	if err := service.ValidateMaterialURLForTask(source); err != nil {
+		return nil, err
 	}
 	resp, err := service.DoDownloadRequest(source, "MoziaH3-VDN frame")
 	if err != nil {

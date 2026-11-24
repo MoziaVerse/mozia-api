@@ -3,6 +3,7 @@ package moziah3
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -100,8 +101,17 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 	if taskErr := relaycommon.ValidateBasicTaskRequest(c, info, "generate"); taskErr != nil {
 		return taskErr
 	}
-	if _, err := normalizedRequest(c, info); err != nil {
+	request, err := normalizedRequest(c, info)
+	if err != nil {
 		return service.TaskErrorWrapperLocal(err, "invalid_request", http.StatusBadRequest)
+	}
+	for i := range request.Conditions {
+		if err := service.ValidateMaterialURLForTask(request.Conditions[i].URI); err != nil {
+			if errors.Is(err, service.ErrMaterialURLExpired) {
+				return service.TaskErrorWrapperLocal(err, "material_url_expired", http.StatusBadRequest)
+			}
+			return service.TaskErrorWrapperLocal(err, "invalid_material_url", http.StatusBadRequest)
+		}
 	}
 	return nil
 }
@@ -130,10 +140,20 @@ func (a *TaskAdaptor) BuildRequestBody(c *gin.Context, info *relaycommon.RelayIn
 	if err != nil {
 		return nil, err
 	}
-	// 自托管 H3 只能走素材存储的集群内门：把平台素材 URL 换成内网预签名，其它 URL 原样透传。
-	// 放在 BuildRequestBody 而不是 normalizedRequest，签名只在真正提交时生成一次。
-	for i := range request.Conditions {
-		request.Conditions[i].URI = service.RewriteMaterialURLForCluster(request.Conditions[i].URI)
+	// 自托管 H3 只能走素材存储的集群内门：把有效的平台素材 URL 换成内网预签名，其它 URL 原样透传。
+	// 若已受理请求在同次渠道重试期间恰好跨过公网到期秒数，此处仅校验签名真伪并签发内网链接，不再因秒级重试耗时二次拒绝。
+	if storage := service.GetMaterialObjectStorage(); storage != nil {
+		for i := range request.Conditions {
+			key, ok := storage.ObjectKeyFromURL(request.Conditions[i].URI)
+			if !ok {
+				continue
+			}
+			internalURL, rewriteErr := storage.InternalURL(key)
+			if rewriteErr != nil {
+				return nil, rewriteErr
+			}
+			request.Conditions[i].URI = internalURL
+		}
 	}
 	data, err := common.Marshal(request)
 	if err != nil {
