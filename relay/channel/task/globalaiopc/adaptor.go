@@ -198,14 +198,15 @@ func (a *TaskAdaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, req
 	return resp, err
 }
 
-func (a *TaskAdaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (string, []byte, *dto.TaskError) {
+func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*channel.TaskSubmitResponse, *dto.TaskError) {
+	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", nil, service.TaskErrorWrapper(err, "read_response_body_failed", http.StatusInternalServerError)
+		return nil, service.TaskErrorWrapper(err, "read_response_body_failed", http.StatusInternalServerError)
 	}
 	root, err := decodeResponse(body)
 	if err != nil {
-		return "", nil, service.TaskErrorWrapper(err, "unmarshal_response_failed", http.StatusInternalServerError)
+		return nil, service.TaskErrorWrapper(err, "unmarshal_response_failed", http.StatusInternalServerError)
 	}
 	if strings.EqualFold(stringField(root, "status"), "failed") {
 		message := responseFailureMessage(root)
@@ -216,7 +217,7 @@ func (a *TaskAdaptor) DoResponse(c *gin.Context, resp *http.Response, info *rela
 		if statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices {
 			statusCode = http.StatusBadGateway
 		}
-		return "", nil, service.TaskErrorWrapper(fmt.Errorf("%s", message), "task_submit_failed", statusCode)
+		return nil, service.TaskErrorWrapper(fmt.Errorf("%s", message), "task_submit_failed", statusCode)
 	}
 	taskID := stringField(root, "id")
 	if taskID == "" {
@@ -228,7 +229,7 @@ func (a *TaskAdaptor) DoResponse(c *gin.Context, resp *http.Response, info *rela
 		if statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices {
 			statusCode = http.StatusBadGateway
 		}
-		return "", nil, service.TaskErrorWrapper(fmt.Errorf("%s", message), "task_submit_failed", statusCode)
+		return nil, service.TaskErrorWrapper(fmt.Errorf("%s", message), "task_submit_failed", statusCode)
 	}
 
 	video := dto.NewOpenAIVideo()
@@ -236,13 +237,18 @@ func (a *TaskAdaptor) DoResponse(c *gin.Context, resp *http.Response, info *rela
 	video.TaskID = info.PublicTaskID
 	video.Model = common.GetUserVisibleModel(c, info.OriginModelName)
 	video.CreatedAt = time.Now().Unix()
-	c.JSON(http.StatusOK, video)
-	return taskID, body, nil
+	return &channel.TaskSubmitResponse{
+		UpstreamTaskID: taskID,
+		TaskData:       body,
+		ClientResponse: video,
+	}, nil
 }
 
-func (a *TaskAdaptor) FetchTask(baseURL, key string, body map[string]any, proxy string) (*http.Response, error) {
-	taskID, _ := body["task_id"].(string)
-	taskID = strings.TrimSpace(taskID)
+func (a *TaskAdaptor) FetchTask(baseURL, key string, task *model.Task, proxy string) (*http.Response, error) {
+	taskID := ""
+	if task != nil {
+		taskID = strings.TrimSpace(task.GetUpstreamTaskID())
+	}
 	if taskID == "" {
 		return nil, fmt.Errorf("invalid task_id")
 	}
@@ -271,7 +277,7 @@ func (a *TaskAdaptor) FetchTask(baseURL, key string, body map[string]any, proxy 
 	return client.Do(req)
 }
 
-func (a *TaskAdaptor) ParseTaskResult(respBody []byte) (*relaycommon.TaskInfo, error) {
+func (a *TaskAdaptor) ParseTaskResult(_ *model.Task, _ *http.Response, respBody []byte) (*relaycommon.TaskInfo, error) {
 	root, err := decodeResponse(respBody)
 	if err != nil {
 		return nil, err

@@ -54,16 +54,15 @@ func TestConvertToOpenAIVideoSeparatesSuccessURLAndFailureReason(t *testing.T) {
 
 		data, err := NewSeedanceVideosTaskAdaptor().ConvertToOpenAIVideo(task)
 		require.NoError(t, err)
-		assert.Contains(t, string(data), "&signature=")
+		assert.Contains(t, string(data), "?access=")
 		assert.NotContains(t, string(data), `\u0026`)
 		var video dto.OpenAIVideo
 		require.NoError(t, common.Unmarshal(data, &video))
 		downloadURL, err := url.Parse(video.ContentURL)
 		require.NoError(t, err)
-		assert.Equal(t, "/v1/videos/task_public/content/result.mp4", downloadURL.EscapedPath())
-		assert.Equal(t, "42", downloadURL.Query().Get("uid"))
-		assert.NotEmpty(t, downloadURL.Query().Get("expires"))
-		assert.NotEmpty(t, downloadURL.Query().Get("signature"))
+		assert.Equal(t, "/v1/tasks/task_public/artifacts/video/content", downloadURL.EscapedPath())
+		assert.NotEmpty(t, downloadURL.Query().Get("access"))
+		assert.Empty(t, downloadURL.Query().Get("expires"))
 		assert.Equal(t, video.ContentURL, video.Metadata["url"])
 	})
 

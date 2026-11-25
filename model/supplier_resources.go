@@ -104,7 +104,11 @@ func WriteSupplierOption(db *gorm.DB, key string, value any) error {
 
 // The row also serializes channel mutations with resource validation on every SQL dialect.
 func LockSupplierResources(db *gorm.DB) error {
-	return db.Model(&Option{}).Where(&Option{Key: SupplierResourceStateKey}).Update("value", gorm.Expr("value")).Error
+	err := db.Model(&Option{}).Where(&Option{Key: SupplierResourceStateKey}).Update("value", gorm.Expr("value")).Error
+	if err != nil && !db.Migrator().HasTable(&Option{}) {
+		return nil
+	}
+	return err
 }
 
 func ReadSupplierResources(db *gorm.DB) (*SupplierRoutingConfig, error) {

@@ -195,7 +195,9 @@ func TestRealtimeReserveUsesRetailQuotaAndFinalSettleDoesNotDoubleCharge(t *test
 		TotalTokens: 50, InputTokens: 50,
 		InputTokenDetails: dto.InputTokenDetails{TextTokens: 50},
 	}
-	require.NoError(t, PreWssConsumeQuota(testGinContext(), relayInfo, usage))
+	chargedWssQuota, err := PreWssConsumeQuota(testGinContext(), relayInfo, usage)
+	require.NoError(t, err)
+	assert.Equal(t, 60, chargedWssQuota)
 	assert.Equal(t, 180, relayInfo.FinalPreConsumedQuota, "50 base quota must reserve 60 retail quota")
 	assert.Equal(t, initialQuota-180, getUserQuota(t, userID))
 	assert.Equal(t, initialQuota-180, getTokenRemainQuota(t, tokenID))

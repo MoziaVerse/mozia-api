@@ -393,6 +393,10 @@ func ResolveResellerBillingCustomer(userId int) (*ResellerBillingCustomer, error
 		Where("customers.status = ?", ResellerCustomerStatusActive).
 		Order("customers.id ASC").Limit(2).Scan(&matches).Error
 	if err != nil {
+		if sqlDB, dbErr := DB.DB(); dbErr == nil && sqlDB.Ping() == nil &&
+			(!DB.Migrator().HasTable(&ResellerCustomer{}) || !DB.Migrator().HasTable(&UserSSO{}) || !DB.Migrator().HasTable(&Reseller{})) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	if len(matches) == 0 {

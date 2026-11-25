@@ -144,7 +144,7 @@ func TestBillingReserveInsufficientKeepsExistingReservation(t *testing.T) {
 	info := resellerBillingRelay(84, "reserve-quota-request", "reserve-quota-model")
 	info.IsPlayground, info.TokenId, info.TokenKey = false, 85, "reserve-test-key"
 	require.Nil(t, PreConsumeBilling(testGinContext(), 100, info))
-	err := info.Billing.Reserve(200)
+	err := info.Billing.ReserveBeforeSubmit(200)
 	var apiErr *types.NewAPIError
 	require.ErrorAs(t, err, &apiErr)
 	assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
@@ -152,4 +152,42 @@ func TestBillingReserveInsufficientKeepsExistingReservation(t *testing.T) {
 	assert.Equal(t, 50, getUserQuota(t, 84))
 	assert.Equal(t, 900, getTokenRemainQuota(t, 85))
 	assert.Equal(t, 100, info.Billing.GetPreConsumedQuota())
+}
+
+func TestBillingReserveArrearsReconciliationAndAutoOffset(t *testing.T) {
+	truncate(t)
+	const userID, tokenID = 86, 87
+	seedUser(t, userID, 70_000)
+	require.NoError(t, model.RecordMoziaInitialGiftQuota(userID, 70_000, "test", "q14-gift"))
+	seedToken(t, tokenID, userID, "q14-test-key", 200_000)
+
+	info := resellerBillingRelay(userID, "q14-arrears-request", "q14-text-model")
+	info.IsPlayground, info.TokenId, info.TokenKey = false, tokenID, "q14-test-key"
+	require.Nil(t, PreConsumeBilling(testGinContext(), 50_000, info))
+	assert.Equal(t, 20_000, getUserQuota(t, userID))
+
+	// Cross-group text retry reserves 100_000 total (30_000 into arrears).
+	require.NoError(t, info.Billing.Reserve(100_000))
+	assert.Equal(t, -30_000, getUserQuota(t, userID))
+	assert.Equal(t, 100_000, info.Billing.GetPreConsumedQuota())
+
+	// Partial settlement at 80_000 cancels 20_000 unpaid debt first, leaving 10_000 arrears.
+	require.NoError(t, SettleBilling(testGinContext(), info, 80_000))
+	assert.Equal(t, -10_000, getUserQuota(t, userID))
+	walletView, err := model.GetMoziaWalletView(userID)
+	require.NoError(t, err)
+	assert.Equal(t, -10_000, walletView.Total)
+	assert.Equal(t, 10_000, walletView.Arrears)
+	assert.Equal(t, 0, walletView.Sources[model.MoziaWalletSourceGift])
+
+	// Subsequent 6_000 gift grant offsets 6_000 of the gift-eligible arrears, leaving 4_000 unpaid.
+	require.NoError(t, model.GrantMoziaWalletQuota(model.MoziaWalletGrantInput{
+		UserId: userID, Source: model.MoziaWalletSourceGift, Amount: 6_000,
+		EventType: model.MoziaWalletEventAdjust, ReferenceType: "test", ReferenceId: "q15-offset",
+	}))
+	walletView, err = model.GetMoziaWalletView(userID)
+	require.NoError(t, err)
+	assert.Equal(t, -4_000, walletView.Total)
+	assert.Equal(t, 4_000, walletView.Arrears)
+	assert.Equal(t, 0, walletView.Sources[model.MoziaWalletSourceGift])
 }

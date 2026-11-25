@@ -278,7 +278,7 @@ func SupplierCandidateTokens(request *dto.GeneralOpenAIRequest, info *relaycommo
 func SupplierPromptTokens(request *dto.GeneralOpenAIRequest, info *relaycommon.RelayInfo) int64 {
 	// Count independently of the customer billing token-count feature flag.
 	meta := request.GetTokenCountMeta()
-	prompt := int64(CountTextToken(meta.CombineText, info.OriginModelName) + meta.ToolsCount*8 + meta.MessagesCount*3 + meta.NameCount*3 + 3)
+	prompt := int64(CountTokenInput(meta.CombineText, info.OriginModelName) + meta.ToolsCount*8 + meta.MessagesCount*3 + meta.NameCount*3 + 3)
 	return max(prompt, int64(info.GetEstimatePromptTokens()))
 }
 
@@ -306,7 +306,7 @@ func SelectSupplierChannel(c *gin.Context, info *relaycommon.RelayInfo, locked *
 		channels = []*model.Channel{locked}
 	} else {
 		var err error
-		channels, err = model.GetSatisfiedChannelCandidates(s.Group, info.OriginModelName, c.Request.URL.Path)
+		channels, err = model.GetSatisfiedChannelCandidates(s.Group, info.OriginModelName, GetChannelConstraints(c).Filters)
 		if err != nil {
 			return nil, err
 		}

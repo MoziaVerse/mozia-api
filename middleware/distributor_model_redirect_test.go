@@ -99,6 +99,6 @@ func TestCompactResponsePreservesRequestedModel(t *testing.T) {
 	c.Request.Header.Set("Content-Type", "application/json")
 	request, _, err := getModelRequest(c)
 	require.NoError(t, err)
-	assert.NotEqual(t, "public/model", request.Model, "compact billing keeps its own model key")
+	assert.Equal(t, "public/model", request.Model, "compact requests keep the public model name")
 	assert.Equal(t, "public/model", common.GetUserVisibleModel(c, ""))
 }

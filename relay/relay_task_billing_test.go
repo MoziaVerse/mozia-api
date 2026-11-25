@@ -12,14 +12,15 @@ import (
 func TestConfiguredTaskBillingQuotaAddsSurchargeBeforeGroupRatio(t *testing.T) {
 	priceData := types.PriceData{
 		ModelPrice:           0.1,
-		OtherRatios:          map[string]float64{"duration": 15},
 		TaskBillingSurcharge: &taskbilling.SurchargeResult{Price: 0.4},
 		GroupRatioInfo:       types.GroupRatioInfo{GroupRatio: 1.2},
 	}
+	priceData.AddOtherRatio("duration", 15)
 
-	quota := configuredTaskBillingQuota(priceData)
+	quota, clamp := configuredTaskBillingQuota(priceData)
 
 	expectedPrice := (0.1*15 + 0.4) * 1.2
+	assert.Nil(t, clamp)
 	assert.Equal(t, int(expectedPrice*common.QuotaPerUnit), quota)
 }
 

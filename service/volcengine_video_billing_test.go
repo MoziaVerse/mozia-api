@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"net/http"
 	"testing"
 	"time"
 
@@ -17,7 +18,7 @@ type nativeBillingTestAdaptor struct {
 	result *relaycommon.TaskInfo
 }
 
-func (a *nativeBillingTestAdaptor) ParseTaskResult([]byte) (*relaycommon.TaskInfo, error) {
+func (a *nativeBillingTestAdaptor) ParseTaskResult(*model.Task, *http.Response, []byte) (*relaycommon.TaskInfo, error) {
 	return a.result, nil
 }
 

@@ -110,7 +110,7 @@ func TestUpdateModelPricingOptionRejectsInvalidBillingExpression(t *testing.T) {
 	}
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
 	assert.False(t, response.Success)
-	assert.Contains(t, response.Message, "模型计费表达式配置失败")
+	assert.Contains(t, response.Message, "expr compile error")
 }
 
 func TestValidateModelPricingOptionValue(t *testing.T) {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/dto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
@@ -133,11 +134,11 @@ func TestSupplierCandidatesPreserveGroupAndChannelStatusAcrossCacheModes(t *test
 		if cached {
 			InitChannelCache()
 		}
-		candidates, err := GetSatisfiedChannelCandidates("default", "test", "/v1/chat/completions")
+		candidates, err := GetSatisfiedChannelCandidates("default", "test", []dto.ChannelFilter{{Kind: dto.FilterRequestPath, RequestPath: "/v1/chat/completions"}})
 		require.NoError(t, err)
 		require.Len(t, candidates, 1)
 		assert.Equal(t, 1, candidates[0].Id)
-		candidates, err = GetSatisfiedChannelCandidates("unknown-group", "test", "/v1/chat/completions")
+		candidates, err = GetSatisfiedChannelCandidates("unknown-group", "test", []dto.ChannelFilter{{Kind: dto.FilterRequestPath, RequestPath: "/v1/chat/completions"}})
 		require.NoError(t, err)
 		assert.Empty(t, candidates)
 	}

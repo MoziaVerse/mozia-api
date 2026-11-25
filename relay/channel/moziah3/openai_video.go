@@ -7,6 +7,7 @@ import (
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	taskcommon "github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
+	"github.com/QuantumNous/new-api/service"
 )
 
 func (a *TaskAdaptor) ConvertToOpenAIVideo(task *model.Task) ([]byte, error) {
@@ -23,7 +24,9 @@ func (a *TaskAdaptor) ConvertToOpenAIVideo(task *model.Task) ([]byte, error) {
 	case model.TaskStatusSuccess:
 		if resultURL := task.GetResultURL(); resultURL != "" {
 			if strings.TrimRight(resultURL, "/") == strings.TrimRight(taskcommon.BuildProxyURL(task.TaskID), "/") {
-				resultURL = taskcommon.BuildSignedVideoProxyURL(task.UserId, task.TaskID, taskcommon.TaskVideoFilename(task))
+				if artifactURL, err := service.BuildTaskArtifactContentURL(task.TaskID, "video"); err == nil {
+					resultURL = artifactURL
+				}
 			}
 			video.ContentURL = resultURL
 			video.SetMetadata("url", resultURL)

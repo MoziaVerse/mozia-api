@@ -60,11 +60,6 @@ type PublicVideoTaskFailure struct {
 	Message string `json:"message" example:"upstream provider rejected the request"`
 }
 
-type VideoTaskUsage struct {
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
-}
-
 // VideoTaskMetadata 视频任务元数据
 type VideoTaskMetadata struct {
 	Duration float64 `json:"duration" example:"5.0"`  // 实际生成的视频时长

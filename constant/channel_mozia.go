@@ -65,3 +65,19 @@ func init() {
 		ChannelTypeNames[id] = name
 	}
 }
+
+func IsMoziaVideoTaskChannel(channelType int) bool {
+	switch channelType {
+	case ChannelTypeMoziaGlobalaiopc,
+		ChannelTypeMoziaCool,
+		ChannelTypeMoziaSeedanceGen,
+		ChannelTypeMoziaSeedanceVideos,
+		ChannelTypeMoziaGlobalaiopcModelCenter,
+		ChannelTypeMoziaArtsapi,
+		ChannelTypeMoziaH3,
+		ChannelTypeMoziaH3VDN:
+		return true
+	default:
+		return false
+	}
+}

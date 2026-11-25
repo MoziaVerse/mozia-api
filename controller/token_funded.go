@@ -5,7 +5,6 @@ import (
 	"strconv"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 )
@@ -36,8 +35,9 @@ func validFundedQuota(c *gin.Context, quota int) bool {
 		common.ApiErrorMsg(c, "自带资金的令牌必须设置大于 0 的额度")
 		return false
 	}
-	if quota > int(1000000000*common.QuotaPerUnit) {
-		common.ApiErrorI18n(c, i18n.MsgTokenQuotaExceedMax, map[string]any{"Max": int(1000000000 * common.QuotaPerUnit)})
+	maxQuota := maxTokenQuota()
+	if quota > maxQuota {
+		common.ApiErrorT(c, "Token quota cannot exceed {{max}}", map[string]any{"max": maxQuota})
 		return false
 	}
 	return true
@@ -51,7 +51,7 @@ func IssueSelfFundedToken(c *gin.Context) {
 		return
 	}
 	if len(req.Name) == 0 || len(req.Name) > 50 {
-		common.ApiErrorI18n(c, i18n.MsgTokenNameTooLong)
+		common.ApiErrorT(c, "Token name length must be between 1 and 50")
 		return
 	}
 	if !validFundedQuota(c, req.RemainQuota) {
@@ -59,7 +59,7 @@ func IssueSelfFundedToken(c *gin.Context) {
 	}
 	key, err := common.GenerateKey()
 	if err != nil {
-		common.ApiErrorI18n(c, i18n.MsgTokenGenerateFailed)
+		common.ApiErrorT(c, "Failed to generate token")
 		return
 	}
 	group := req.Group

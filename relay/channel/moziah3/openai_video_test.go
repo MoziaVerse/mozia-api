@@ -38,8 +38,9 @@ func TestConvertToOpenAIVideoReturnsSignedGatewayContentURL(t *testing.T) {
 	contentURL := response["content_url"].(string)
 	parsed, err := url.Parse(contentURL)
 	require.NoError(t, err)
-	assert.Equal(t, "/v1/videos/task_public/content/task_public.mp4", parsed.EscapedPath())
-	assert.NotEmpty(t, parsed.Query().Get("signature"))
+	assert.Equal(t, "/v1/tasks/task_public/artifacts/video/content", parsed.EscapedPath())
+	assert.NotEmpty(t, parsed.Query().Get("access"))
+	assert.Empty(t, parsed.Query().Get("expires"))
 	assert.Equal(t, contentURL, response["metadata"].(map[string]any)["url"])
 }
 

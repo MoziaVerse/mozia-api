@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/controller"
+	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
@@ -124,6 +125,7 @@ func TestResellerModelAccessRelayAndCatalog(t *testing.T) {
 	require.NoError(t, db.Model(&agency).Update("model_access", policy).Error)
 	channel := model.Channel{Type: constant.ChannelTypeOpenAI, Name: "test", Key: "upstream-fixture", Models: "allowed,blocked", Group: "default", Status: common.ChannelStatusEnabled}
 	require.NoError(t, db.Create(&channel).Error)
+	require.NoError(t, channel.AddAbilities(db))
 	originalSelfUse := operation_setting.SelfUseModeEnabled
 	operation_setting.SelfUseModeEnabled = true
 	t.Cleanup(func() { operation_setting.SelfUseModeEnabled = originalSelfUse })
@@ -131,7 +133,12 @@ func TestResellerModelAccessRelayAndCatalog(t *testing.T) {
 	engine.Use(func(c *gin.Context) {
 		c.Set("id", user.Id)
 		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
-		common.SetContextKey(c, constant.ContextKeyTokenSpecificChannelId, fmt.Sprint(channel.Id))
+		service.GetChannelConstraints(c).AddPin(dto.ChannelPin{
+			ChannelId: channel.Id,
+			Source:    dto.PinSourceToken,
+			Rank:      dto.PinRankToken,
+			RetryMode: dto.PinRetrySingleAttempt,
+		})
 		common.SetContextKey(c, constant.ContextKeyTokenModelLimitEnabled, true)
 		common.SetContextKey(c, constant.ContextKeyTokenModelLimit, map[string]bool{"allowed": true, "blocked": true})
 	})

@@ -140,7 +140,7 @@ func TestAcceptedH3TaskRemainsValidAfterPublicMaterialURLExpires(t *testing.T) {
 	assert.ErrorIs(t, storage.ValidateTaskMaterialURL(publicURL), service.ErrMaterialURLExpired)
 	assert.NoError(t, storage.ValidateTaskMaterialURL(request.Conditions[0].URI))
 
-	status, err := adaptor.ParseTaskResult([]byte(`{"id":"vid-1","status":"waiting_decode","progress":100}`))
+	status, err := adaptor.ParseTaskResult(nil, nil, []byte(`{"id":"vid-1","status":"waiting_decode","progress":100}`))
 	require.NoError(t, err)
 	assert.Equal(t, string(model.TaskStatusInProgress), status.Status)
 }

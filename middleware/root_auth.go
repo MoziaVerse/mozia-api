@@ -1,144 +1,87 @@
 package middleware
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"net/http"
-	"strconv"
+	"os"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/model"
-	"github.com/gin-contrib/sessions"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
 
-// RootOnlyAuth validates root access for internal management endpoints.
-// It accepts the dashboard session used by the default frontend, and keeps the
-// legacy Authorization access-token path for service-to-service callers.
-func RootOnlyAuth() func(c *gin.Context) {
+const MoziaMegaCatalogServiceTokenEnv = "MOZIA_MEGA_CATALOG_SERVICE_TOKEN"
+
+// RootSessionOnlyAuth requires an active, server-verified Root dashboard login session.
+// Both legacy personal access tokens and scoped PATs (nap_*) are strictly rejected.
+func RootSessionOnlyAuth() func(c *gin.Context) {
 	return func(c *gin.Context) {
-		if handled := rootSessionAuth(c); handled {
+		if _, started := c.Get(accessTokenAuditContextKey); !started {
+			defer finishAccessTokenAudit(c)
+		}
+		user, identity, credentialKind, err := classifyDashboardCredential(c)
+		if credentialKind == dashboardCredentialPAT {
+			setAccessTokenAuditParam(c, "failure_reason", "session_required")
+			abortWithWebMessage(c, http.StatusForbidden, "AUTH_SESSION_REQUIRED", common.NewMessage(accessTokenSessionRequiredMsg))
 			return
 		}
-		accessToken := c.Request.Header.Get("Authorization")
-		if accessToken == "" {
-			c.JSON(http.StatusUnauthorized, gin.H{
-				"success": false,
-				"message": "无权进行此操作，未提供 access token",
-			})
-			c.Abort()
-			return
-		}
-		user, err := model.ValidateAccessToken(accessToken)
 		if err != nil {
-			c.JSON(http.StatusUnauthorized, gin.H{
-				"success": false,
-				"message": "无权进行此操作，access token 校验失败",
-			})
-			c.Abort()
+			writeDashboardAuthError(c, err)
 			return
 		}
-		if user == nil || user.Username == "" {
-			c.JSON(http.StatusUnauthorized, gin.H{
-				"success": false,
-				"message": "无权进行此操作，access token 无效",
-			})
-			c.Abort()
+		if credentialKind != dashboardCredentialInternal || user == nil {
+			writeDashboardAuthError(c, service.ErrAuthTokenInvalid)
 			return
 		}
-		if !common.IsValidateRole(user.Role) {
-			c.JSON(http.StatusUnauthorized, gin.H{
-				"success": false,
-				"message": "无权进行此操作，用户信息无效",
-			})
-			c.Abort()
+		if user.Status != common.UserStatusEnabled {
+			abortWithWebMessage(c, http.StatusUnauthorized, "AUTH_USER_DISABLED", common.NewMessage("User has been banned"))
 			return
 		}
 		if user.Role < common.RoleRootUser {
-			c.JSON(http.StatusForbidden, gin.H{
-				"success": false,
-				"message": "无权进行此操作，仅限超级管理员",
-			})
-			c.Abort()
+			abortWithWebMessage(c, http.StatusForbidden, "AUTH_INSUFFICIENT_PRIVILEGE", common.NewMessage("Unauthorized, insufficient privileges"))
+			return
+		}
+		if !validUserInfo(user.Username, user.Role) {
+			abortWithWebMessage(c, http.StatusUnauthorized, "AUTH_USER_INVALID", common.NewMessage("Unauthorized, invalid user info"))
 			return
 		}
 
-		c.Set("id", user.Id)
-		c.Set("username", user.Username)
-		c.Set("role", user.Role)
-		c.Set("status", user.Status)
-		c.Set("group", user.Group)
-		c.Set("user_group", user.Group)
-		c.Set("use_access_token", strings.HasPrefix(accessToken, "Bearer "))
+		setDashboardAuthContext(c, user, identity, false)
+		auditWriter := beginAdminAudit(c)
 		c.Next()
+		finishAdminAudit(c, auditWriter)
 	}
 }
 
-func rootSessionAuth(c *gin.Context) bool {
-	session := sessions.Default(c)
-	username := session.Get("username")
-	role := session.Get("role")
-	id := session.Get("id")
-	status := session.Get("status")
-
-	if username == nil && role == nil && id == nil && status == nil {
-		return false
+// MegaCatalogOrRootSessionAuth guards /api/mozia/vendor-filing and /api/mozia/openrouter-model.
+// Per Q10 / D12, it accepts ONLY:
+// 1. Mozia Mega's dedicated catalog service credential (MOZIA_MEGA_CATALOG_SERVICE_TOKEN), or
+// 2. A live Root dashboard login session.
+// Personal access tokens (both legacy users.access_token and nap_* PATs) are strictly rejected.
+func MegaCatalogOrRootSessionAuth() func(c *gin.Context) {
+	rootSessionHandler := RootSessionOnlyAuth()
+	return func(c *gin.Context) {
+		expectedToken := strings.TrimSpace(os.Getenv(MoziaMegaCatalogServiceTokenEnv))
+		authorizations := c.Request.Header.Values("Authorization")
+		if expectedToken != "" && len(authorizations) == 1 && len(authorizations[0]) > len("Bearer ") &&
+			strings.EqualFold(authorizations[0][:len("Bearer ")], "Bearer ") &&
+			resellerServiceTokensEqual(strings.TrimSpace(authorizations[0][len("Bearer "):]), expectedToken) {
+			if !allowResellerServiceRequest(c, fmt.Sprintf("%s:%x", MoziaMegaCatalogServiceTokenEnv, sha256.Sum256([]byte(expectedToken)))) {
+				return
+			}
+			c.Set("id", 0)
+			c.Set("username", "mozia-mega-service")
+			c.Set("role", common.RoleRootUser)
+			c.Set("status", common.UserStatusEnabled)
+			c.Set("use_access_token", false)
+			c.Set("auth_method_override", "service_token")
+			auditWriter := beginAdminAudit(c)
+			c.Next()
+			finishAdminAudit(c, auditWriter)
+			return
+		}
+		rootSessionHandler(c)
 	}
-
-	usernameStr, usernameOk := username.(string)
-	roleInt, roleOk := role.(int)
-	idInt, idOk := id.(int)
-	statusInt, statusOk := status.(int)
-	if !usernameOk || !roleOk || !idOk || !statusOk || !common.IsValidateRole(roleInt) || strings.TrimSpace(usernameStr) == "" {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"success": false,
-			"message": "无权进行此操作，用户信息无效",
-		})
-		c.Abort()
-		return true
-	}
-
-	apiUserIdStr := c.Request.Header.Get("New-Api-User")
-	if apiUserIdStr == "" {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"success": false,
-			"message": "无权进行此操作，未提供用户 ID",
-		})
-		c.Abort()
-		return true
-	}
-	apiUserId, err := strconv.Atoi(apiUserIdStr)
-	if err != nil || idInt != apiUserId {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"success": false,
-			"message": "无权进行此操作，用户 ID 不匹配",
-		})
-		c.Abort()
-		return true
-	}
-	if statusInt == common.UserStatusDisabled {
-		c.JSON(http.StatusForbidden, gin.H{
-			"success": false,
-			"message": "无权进行此操作，用户已被禁用",
-		})
-		c.Abort()
-		return true
-	}
-	if roleInt < common.RoleRootUser {
-		c.JSON(http.StatusForbidden, gin.H{
-			"success": false,
-			"message": "无权进行此操作，仅限超级管理员",
-		})
-		c.Abort()
-		return true
-	}
-
-	c.Set("id", idInt)
-	c.Set("username", usernameStr)
-	c.Set("role", roleInt)
-	c.Set("status", statusInt)
-	c.Set("group", session.Get("group"))
-	c.Set("user_group", session.Get("group"))
-	c.Set("use_access_token", false)
-	c.Next()
-	return true
 }

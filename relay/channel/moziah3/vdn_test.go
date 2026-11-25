@@ -118,9 +118,10 @@ func TestVDNMultipartGenerationModes(t *testing.T) {
 				require.NoError(t, err)
 				defer resp.Body.Close()
 				require.Equal(t, http.StatusOK, resp.StatusCode)
-				id, _, taskErr := adaptor.DoResponse(ctx, resp, info)
+				submitted, taskErr := adaptor.ParseResponse(ctx, resp, info)
 				require.Nil(t, taskErr)
-				assert.Equal(t, "upstream-id", id)
+				require.NotNil(t, submitted)
+				assert.Equal(t, "upstream-id", submitted.UpstreamTaskID)
 				assert.Equal(t, map[string]float64{"duration": 14.375}, adaptor.EstimateBilling(ctx, info))
 
 				billingBody, err := adaptor.BillingRequestBody()
@@ -135,12 +136,12 @@ func TestVDNMultipartGenerationModes(t *testing.T) {
 				require.NotNil(t, evaluation.Surcharge)
 				assert.Equal(t, len(frames), evaluation.Surcharge.Count)
 
-				poll, err := adaptor.FetchTask(server.URL, "secret", map[string]any{"task_id": id}, "")
+				poll, err := adaptor.FetchTask(server.URL, "secret", &model.Task{PrivateData: model.TaskPrivateData{UpstreamTaskID: submitted.UpstreamTaskID}}, "")
 				require.NoError(t, err)
 				defer poll.Body.Close()
 				pollBody, err := io.ReadAll(poll.Body)
 				require.NoError(t, err)
-				result, err := adaptor.ParseTaskResult(pollBody)
+				result, err := adaptor.ParseTaskResult(nil, poll, pollBody)
 				require.NoError(t, err)
 				assert.Equal(t, model.TaskStatusSuccess, result.Status)
 			})
@@ -272,7 +273,7 @@ func TestVDNRunningAndTerminalStates(t *testing.T) {
 		{"waiting_decode", model.TaskStatusInProgress}, {"decoding", model.TaskStatusInProgress},
 		{"completed", model.TaskStatusSuccess}, {"failed", model.TaskStatusFailure}, {"cancelled", model.TaskStatusFailure},
 	} {
-		result, err := (&VDNTaskAdaptor{}).ParseTaskResult([]byte(`{"id":"video-id","status":"` + tc.status + `"}`))
+		result, err := (&VDNTaskAdaptor{}).ParseTaskResult(nil, nil, []byte(`{"id":"video-id","status":"` + tc.status + `"}`))
 		require.NoError(t, err)
 		assert.Equal(t, tc.want, result.Status)
 	}

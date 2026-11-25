@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -92,22 +91,24 @@ func TestVideoTaskIDsForArtsAndSeedance(t *testing.T) {
 		ctx, _ := gin.CreateTestContext(writer)
 		common.SetContextKey(ctx, constant.ContextKeyUserVisibleModel, "requested-video")
 		responseBody := `{"id":"cgt-` + suffix + `","status":"pending"}`
-		upstreamID, taskData, taskErr := adaptor.DoResponse(ctx, &http.Response{
+		submitResp, taskErr := adaptor.ParseResponse(ctx, &http.Response{
 			StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(responseBody)),
 		}, info)
 		require.Nil(t, taskErr)
-		assert.Equal(t, "cgt-"+suffix, upstreamID)
-		assert.JSONEq(t, responseBody, string(taskData))
-		var submitted dto.OpenAIVideo
-		require.NoError(t, common.Unmarshal(writer.Body.Bytes(), &submitted))
+		require.NotNil(t, submitResp)
+		assert.Equal(t, "cgt-"+suffix, submitResp.UpstreamTaskID)
+		assert.JSONEq(t, responseBody, string(submitResp.TaskData))
+		assert.Empty(t, writer.Body.String())
+		submitted, ok := submitResp.ClientResponse.(*dto.OpenAIVideo)
+		require.True(t, ok)
 		assert.Equal(t, tc.wantID, submitted.ID)
 		assert.Equal(t, tc.wantID, submitted.TaskID)
 		assert.Equal(t, "requested-video", submitted.Model)
 
 		task := model.InitTask(platform, info)
 		task.Properties.PublicModelName = "requested-video"
-		task.PrivateData.UpstreamTaskID = upstreamID
-		task.Data = taskData
+		task.PrivateData.UpstreamTaskID = submitResp.UpstreamTaskID
+		task.Data = submitResp.TaskData
 		require.NoError(t, task.Insert())
 		require.NoError(t, db.Create(&model.Channel{Id: tc.channelType, Type: tc.channelType}).Error)
 		assert.Equal(t, tc.wantID, task.TaskID)
@@ -129,7 +130,11 @@ func TestVideoTaskIDsForArtsAndSeedance(t *testing.T) {
 			var fetched dto.OpenAIVideo
 			require.NoError(t, common.Unmarshal(body, &fetched))
 			assert.Equal(t, task.TaskID, fetched.ID)
-			assert.Equal(t, task.TaskID, fetched.TaskID)
+			if route == "/v1/videos/" && task.ChannelId == constant.ChannelTypeSora {
+				assert.Empty(t, fetched.TaskID)
+			} else {
+				assert.Equal(t, task.TaskID, fetched.TaskID)
+			}
 			assert.Equal(t, task.PublicModelName(), fetched.Model)
 			assert.NotContains(t, string(body), "private-sora")
 
@@ -181,8 +186,9 @@ func TestPublicVideoTaskResponseBodyFlatContract(t *testing.T) {
 
 	body, err := publicVideoTaskResponseBody(successTask, successTask.Data)
 	require.NoError(t, err)
-	assert.Contains(t, string(body), "&signature=")
+	assert.Contains(t, string(body), "?access=")
 	assert.NotContains(t, string(body), `\u0026`)
+	assert.NotContains(t, string(body), `"expires_at"`)
 
 	var resp dto.PublicVideoTaskResponse
 	require.NoError(t, common.Unmarshal(body, &resp))
@@ -197,13 +203,9 @@ func TestPublicVideoTaskResponseBodyFlatContract(t *testing.T) {
 	require.NotNil(t, resp.Content)
 	signedURL, err := url.Parse(resp.Content.URL)
 	require.NoError(t, err)
-	assert.Equal(t, "/v1/video/generations/task_success/content/final.mp4", signedURL.Path)
-	assert.Equal(t, "42", signedURL.Query().Get("uid"))
-	assert.NotEmpty(t, signedURL.Query().Get("signature"))
-	expiresAt, err := strconv.ParseInt(signedURL.Query().Get("expires"), 10, 64)
-	require.NoError(t, err)
-	assert.Equal(t, expiresAt, resp.Content.ExpiresAt)
-	assert.WithinDuration(t, time.Now().Add(24*time.Hour), time.Unix(expiresAt, 0), 2*time.Second)
+	assert.Equal(t, "/v1/tasks/task_success/artifacts/video/content", signedURL.Path)
+	assert.NotEmpty(t, signedURL.Query().Get("access"))
+	assert.Zero(t, resp.Content.ExpiresAt)
 	assert.Nil(t, resp.Error)
 	assert.Equal(t, "720p", resp.Resolution)
 	assert.Equal(t, "16:9", resp.Ratio)

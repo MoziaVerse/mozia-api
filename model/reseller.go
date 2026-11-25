@@ -786,7 +786,7 @@ func UpdateResellerCustomerOverseasModelAccess(resellerId int, customerId int, a
 	}
 
 	if common.RedisEnabled && common.RDB != nil {
-		_ = UpdateUserGroupCache(userId, targetGroup)
+		_ = RefreshUserGroupCache(userId)
 	}
 	if subagentMemberId != nil {
 		return GetResellerSubagentCustomerRecord(resellerId, *subagentMemberId, customerId)

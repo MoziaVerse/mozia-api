@@ -28,10 +28,10 @@ func TestCaptureRequestBodyLogRedactsSecretsAndInlineData(t *testing.T) {
 	c.Request.Header.Set("Content-Type", "application/json")
 
 	CaptureRequestBodyLog(c)
-	other := map[string]interface{}{}
+	other := NewLogOther()
 	attachRequestBodyLog(c, other)
 
-	requestBody, ok := other["request_body"].(map[string]any)
+	requestBody, ok := other.Snapshot()["request_body"].(map[string]any)
 	require.True(t, ok)
 	assert.Equal(t, "minimax/minimax-h3-ref2va", requestBody["model"])
 	assert.Equal(t, "a lighthouse in a storm", requestBody["prompt"])
@@ -51,10 +51,10 @@ func TestCaptureRequestBodyLogOmitsOversizedBody(t *testing.T) {
 	c.Request.Header.Set("Content-Type", "application/json")
 
 	CaptureRequestBodyLog(c)
-	other := map[string]interface{}{}
+	other := NewLogOther()
 	attachRequestBodyLog(c, other)
 
-	requestBody, ok := other["request_body"].(map[string]any)
+	requestBody, ok := other.Snapshot()["request_body"].(map[string]any)
 	require.True(t, ok)
 	assert.Equal(t, "request body exceeds 1572864 byte log limit", requestBody["_omitted"])
 	assert.Equal(t, int64(len(body)), requestBody["_size_bytes"])
@@ -68,26 +68,50 @@ func TestCaptureRequestBodyLogCapturesBodyAtSizeLimit(t *testing.T) {
 	c.Request.Header.Set("Content-Type", "application/json")
 
 	CaptureRequestBodyLog(c)
-	other := map[string]interface{}{}
+	other := NewLogOther()
 	attachRequestBodyLog(c, other)
 
-	requestBody, ok := other["request_body"].(map[string]any)
+	requestBody, ok := other.Snapshot()["request_body"].(map[string]any)
 	require.True(t, ok)
 	assert.Len(t, requestBody["prompt"], size-len(`{"prompt":""}`))
 }
 
 func TestFormatUserLogsRemovesAdminRequestBody(t *testing.T) {
-	logs := []*Log{{
-		Other: common.MapToJsonStr(map[string]interface{}{
-			"request_body": map[string]any{"prompt": "private"},
-			"model_price":  0.1,
-		}),
-	}}
+	storedOther := NewLogOther()
+	storedOther.SetPublic("model_price", 0.1)
+	storedOther.SetAdmin("channel_id", 7)
+	storedOther.SetRoot("diagnostic", "internal")
+	storedOther.SetRequestBody(map[string]any{"prompt": "private"})
+	rawJSON := storedOther.JSONString()
 
-	formatUserLogs(logs, 0)
-
-	other, err := common.StrToMap(logs[0].Other)
+	userLogs := []*Log{{Other: rawJSON}}
+	formatUserLogs(userLogs, 0)
+	userMap, err := common.StrToMap(userLogs[0].Other)
 	require.NoError(t, err)
-	assert.NotContains(t, other, "request_body")
-	assert.Equal(t, 0.1, other["model_price"])
+	assert.NotContains(t, userMap, "request_body")
+	assert.NotContains(t, userMap, "admin_info")
+	assert.NotContains(t, userMap, "root_info")
+	assert.Equal(t, 0.1, userMap["model_price"])
+
+	adminLogs := []*Log{{Other: rawJSON}}
+	FormatAdminLogs(adminLogs)
+	adminMap, err := common.StrToMap(adminLogs[0].Other)
+	require.NoError(t, err)
+	assert.NotContains(t, adminMap, "request_body")
+	assert.NotContains(t, adminMap, "root_info")
+	assert.Contains(t, adminMap, "admin_info")
+
+	generalAdminLogs := []*Log{{Other: rawJSON}}
+	FormatAdminLogsWithRequestBody(generalAdminLogs)
+	generalAdminMap, err := common.StrToMap(generalAdminLogs[0].Other)
+	require.NoError(t, err)
+	assert.Contains(t, generalAdminMap, "request_body")
+	assert.NotContains(t, generalAdminMap, "root_info")
+	assert.Contains(t, generalAdminMap, "admin_info")
+
+	exportedJSON := formatLogOtherJSON(rawJSON, logOtherVisibilityRootExport)
+	exportMap, err := common.StrToMap(exportedJSON)
+	require.NoError(t, err)
+	assert.NotContains(t, exportMap, "request_body")
+	assert.Contains(t, exportMap, "root_info")
 }

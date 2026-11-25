@@ -121,6 +121,7 @@ func TestGetPricingCanIncludeInaccessibleMoziaWalletModels(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(
 		&model.MoziaWalletBalance{},
 		&model.MoziaWalletTransaction{},
+		&model.MoziaWalletReservation{},
 		&model.MoziaModelQuotaPolicy{},
 		&model.UserSubscription{},
 	))

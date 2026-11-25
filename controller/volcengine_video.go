@@ -40,7 +40,7 @@ func RelayVolcengineVideoTaskFetch(c *gin.Context) {
 		return
 	}
 	adaptor := &doubao.NativeTaskAdaptor{}
-	result, err := adaptor.ParseTaskResult(body)
+	result, err := adaptor.ParseTaskResult(task, nil, body)
 	if err != nil || result.TaskID != task.GetUpstreamTaskID() {
 		respondTaskError(c, service.TaskErrorWrapperLocal(errors.New("invalid upstream task response"), "upstream_error", http.StatusBadGateway))
 		return

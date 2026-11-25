@@ -170,19 +170,20 @@ func (a *TaskAdaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, req
 	return resp, err
 }
 
-func (a *TaskAdaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (string, []byte, *dto.TaskError) {
+func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*channel.TaskSubmitResponse, *dto.TaskError) {
+	defer resp.Body.Close()
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", nil, service.TaskErrorWrapper(err, "read_response_body_failed", http.StatusInternalServerError)
+		return nil, service.TaskErrorWrapper(err, "read_response_body_failed", http.StatusInternalServerError)
 	}
 	var submitted struct {
 		ID string `json:"id"`
 	}
 	if err := common.Unmarshal(responseBody, &submitted); err != nil {
-		return "", nil, service.TaskErrorWrapper(fmt.Errorf("decode MoziaH3 response: %w", err), "unmarshal_response_failed", http.StatusInternalServerError)
+		return nil, service.TaskErrorWrapper(fmt.Errorf("decode MoziaH3 response: %w", err), "unmarshal_response_failed", http.StatusInternalServerError)
 	}
 	if submitted.ID == "" {
-		return "", nil, service.TaskErrorWrapperLocal(fmt.Errorf("empty id from MoziaH3 upstream"), "task_submit_failed", resp.StatusCode)
+		return nil, service.TaskErrorWrapperLocal(fmt.Errorf("empty id from MoziaH3 upstream"), "task_submit_failed", resp.StatusCode)
 	}
 
 	video := dto.NewOpenAIVideo()
@@ -190,13 +191,19 @@ func (a *TaskAdaptor) DoResponse(c *gin.Context, resp *http.Response, info *rela
 	video.TaskID = info.PublicTaskID
 	video.CreatedAt = time.Now().Unix()
 	video.Model = common.GetUserVisibleModel(c, info.OriginModelName)
-	c.JSON(http.StatusOK, video)
-	return submitted.ID, responseBody, nil
+	return &channel.TaskSubmitResponse{
+		UpstreamTaskID: submitted.ID,
+		TaskData:       responseBody,
+		ClientResponse: video,
+	}, nil
 }
 
-func (a *TaskAdaptor) FetchTask(baseURL, key string, body map[string]any, proxy string) (*http.Response, error) {
-	taskID, ok := body["task_id"].(string)
-	if !ok || strings.TrimSpace(taskID) == "" {
+func (a *TaskAdaptor) FetchTask(baseURL, key string, task *model.Task, proxy string) (*http.Response, error) {
+	taskID := ""
+	if task != nil {
+		taskID = strings.TrimSpace(task.GetUpstreamTaskID())
+	}
+	if taskID == "" {
 		return nil, fmt.Errorf("invalid task_id")
 	}
 	req, err := http.NewRequest(http.MethodGet, apiBaseURL(baseURL)+"/videos/"+url.PathEscape(taskID), nil)
@@ -212,7 +219,7 @@ func (a *TaskAdaptor) FetchTask(baseURL, key string, body map[string]any, proxy 
 	return client.Do(req)
 }
 
-func (a *TaskAdaptor) ParseTaskResult(respBody []byte) (*relaycommon.TaskInfo, error) {
+func (a *TaskAdaptor) ParseTaskResult(_ *model.Task, _ *http.Response, respBody []byte) (*relaycommon.TaskInfo, error) {
 	var response statusResponse
 	if err := common.Unmarshal(respBody, &response); err != nil {
 		return nil, fmt.Errorf("decode MoziaH3 task response: %w", err)

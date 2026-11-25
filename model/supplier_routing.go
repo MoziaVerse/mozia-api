@@ -175,6 +175,9 @@ func ReadSupplierRoutingConfig() (*SupplierRoutingConfig, error) {
 		return &SupplierRoutingConfig{}, nil
 	}
 	if err != nil {
+		if sqlDB, dbErr := DB.DB(); dbErr == nil && sqlDB.Ping() == nil && !DB.Migrator().HasTable(&Option{}) {
+			return &SupplierRoutingConfig{}, nil
+		}
 		return nil, err
 	}
 	var cfg SupplierRoutingConfig

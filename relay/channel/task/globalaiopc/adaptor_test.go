@@ -434,13 +434,17 @@ func TestDoResponseReadsFlatTaskIDAndHidesItFromClient(t *testing.T) {
 	}
 	info := testRelayInfo("https://provider.example", "videos_stable_fast")
 
-	taskID, taskData, taskErr := (&TaskAdaptor{}).DoResponse(c, resp, info)
+	submitted, taskErr := (&TaskAdaptor{}).ParseResponse(c, resp, info)
 
 	require.Nil(t, taskErr)
-	assert.Equal(t, "videos_vendor_task_123", taskID)
-	assert.Contains(t, string(taskData), "videos_vendor_task_123")
-	assert.Contains(t, writer.Body.String(), `"id":"task_public"`)
-	assert.NotContains(t, writer.Body.String(), "videos_vendor_task_123")
+	require.NotNil(t, submitted)
+	assert.Equal(t, "videos_vendor_task_123", submitted.UpstreamTaskID)
+	assert.Contains(t, string(submitted.TaskData), "videos_vendor_task_123")
+	assert.Empty(t, writer.Body.String())
+	video, ok := submitted.ClientResponse.(*dto.OpenAIVideo)
+	require.True(t, ok)
+	assert.Equal(t, "task_public", video.ID)
+	assert.NotEqual(t, "videos_vendor_task_123", video.ID)
 }
 
 func TestDoResponseTreatsFailedStatusAsSubmitFailure(t *testing.T) {
@@ -457,11 +461,10 @@ func TestDoResponseTreatsFailedStatusAsSubmitFailure(t *testing.T) {
 	}
 	info := testRelayInfo("https://provider.example", "videos_stable_fast")
 
-	taskID, taskData, taskErr := (&TaskAdaptor{}).DoResponse(c, resp, info)
+	submitted, taskErr := (&TaskAdaptor{}).ParseResponse(c, resp, info)
 
 	require.NotNil(t, taskErr)
-	assert.Empty(t, taskID)
-	assert.Nil(t, taskData)
+	assert.Nil(t, submitted)
 	assert.Equal(t, "task_submit_failed", taskErr.Code)
 }
 
@@ -477,7 +480,7 @@ func TestFetchTaskUsesResultPath(t *testing.T) {
 	resp, err := (&TaskAdaptor{}).FetchTask(
 		server.URL+"/v1",
 		"poll-key",
-		map[string]any{"task_id": "videos_vendor_task_123"},
+		&model.Task{PrivateData: model.TaskPrivateData{UpstreamTaskID: "videos_vendor_task_123"}},
 		"",
 	)
 	require.NoError(t, err)
@@ -497,7 +500,7 @@ func TestParseTaskResultStatusesAndURLs(t *testing.T) {
 	for _, test := range statusTests {
 		t.Run(test.status, func(t *testing.T) {
 			body := `{"id":"t","status":"` + test.status + `","error":"provider message"}`
-			got, err := (&TaskAdaptor{}).ParseTaskResult([]byte(body))
+			got, err := (&TaskAdaptor{}).ParseTaskResult(nil, nil, []byte(body))
 			require.NoError(t, err)
 			assert.Equal(t, test.want, model.TaskStatus(got.Status))
 			if test.want == model.TaskStatusFailure {
@@ -506,7 +509,7 @@ func TestParseTaskResultStatusesAndURLs(t *testing.T) {
 		})
 	}
 
-	got, err := (&TaskAdaptor{}).ParseTaskResult([]byte(`{
+	got, err := (&TaskAdaptor{}).ParseTaskResult(nil, nil, []byte(`{
 		"id":"t",
 		"status":"completed",
 		"video_url":"https://cdn.example/1.mp4",
@@ -519,11 +522,11 @@ func TestParseTaskResultStatusesAndURLs(t *testing.T) {
 }
 
 func TestParseTaskResultRejectsUnknownStatusAndMissingSuccessURL(t *testing.T) {
-	_, err := (&TaskAdaptor{}).ParseTaskResult([]byte(`{"id":"t","status":"new_state"}`))
+	_, err := (&TaskAdaptor{}).ParseTaskResult(nil, nil, []byte(`{"id":"t","status":"new_state"}`))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unknown GlobalAiOpc task status")
 
-	_, err = (&TaskAdaptor{}).ParseTaskResult([]byte(`{"id":"t","status":"completed"}`))
+	_, err = (&TaskAdaptor{}).ParseTaskResult(nil, nil, []byte(`{"id":"t","status":"completed"}`))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "without a video URL")
 }

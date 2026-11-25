@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"time"
 
 	"github.com/QuantumNous/new-api/model"
@@ -26,6 +27,11 @@ type FundingSource interface {
 // WalletFunding — 钱包资金来源实现
 // ---------------------------------------------------------------------------
 
+// ErrInsufficientWalletQuota 钱包原子预扣失败（余额不足），未发生任何扣减。
+// BillingSession 据此映射为 ErrorCodeInsufficientUserQuota，
+// 使 wallet_first 等计费偏好可以回退到订阅。
+var ErrInsufficientWalletQuota = errors.New("wallet quota insufficient")
+
 type WalletFunding struct {
 	requestId string
 	userId    int
@@ -40,16 +46,25 @@ func (w *WalletFunding) PreConsume(amount int) error {
 		return nil
 	}
 	if w.requestId == "" {
-		if err := model.DecreaseUserQuota(w.userId, amount, false); err != nil {
+		reserved, err := model.TryReserveUserQuota(w.userId, amount)
+		if err != nil {
 			return err
 		}
-		w.consumed = amount
+		if !reserved {
+			return ErrInsufficientWalletQuota
+		}
+		// 发送前补扣会再次预扣，累加后退款才能退回全部预扣。
+		w.consumed += amount
 		return nil
 	}
 	if err := model.ReserveMoziaWalletQuota(w.requestId, w.userId, w.modelName, amount); err != nil {
+		if errors.Is(err, model.ErrMoziaWalletInsufficient) {
+			return ErrInsufficientWalletQuota
+		}
 		return err
 	}
-	w.consumed = amount
+	// 发送前补扣会再次预扣，累加后退款才能退回全部预扣。
+	w.consumed += amount
 	return nil
 }
 
@@ -161,7 +176,7 @@ func refundWithRetry(fn func() error) error {
 	}
 	const maxAttempts = 3
 	var lastErr error
-	for i := 0; i < maxAttempts; i++ {
+	for i := range maxAttempts {
 		if err := fn(); err == nil {
 			return nil
 		} else {

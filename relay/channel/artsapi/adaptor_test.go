@@ -55,7 +55,7 @@ func TestBuildRequestBodyPreservesArtsAPIImageObjects(t *testing.T) {
 }
 
 func TestParseTaskResultCapturesArtsAPIUsage(t *testing.T) {
-	result, err := (&TaskAdaptor{}).ParseTaskResult([]byte(`{
+	result, err := (&TaskAdaptor{}).ParseTaskResult(nil, nil, []byte(`{
 		"id":"cgt-task",
 		"status":"completed",
 		"data":[{"url":"https://example.com/video.mp4"}],

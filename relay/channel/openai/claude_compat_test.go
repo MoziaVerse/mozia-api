@@ -69,7 +69,9 @@ func TestClaudeCodeOpenAICompatibility(t *testing.T) {
 			assert.Equal(t, common.GetPointer(false), upstream.ParallelTooCalls)
 			require.Len(t, upstream.Tools, 1)
 			assert.Equal(t, "read_file", upstream.Tools[0].Function.Name)
-			assert.Equal(t, []any{"path"}, upstream.Tools[0].Function.Parameters.(map[string]any)["required"])
+			var params map[string]any
+			require.NoError(t, common.Unmarshal(upstream.Tools[0].Function.Parameters, &params))
+			assert.Equal(t, []any{"path"}, params["required"])
 			require.Len(t, upstream.Messages, 3)
 			assistant := upstream.Messages[1]
 			assert.Equal(t, "assistant", assistant.Role)
@@ -135,13 +137,13 @@ func TestClaudeCodeOpenAICompatibility(t *testing.T) {
 			{input: `{"type":"none"}`, want: `"none"`},
 			{input: `{"type":"any","disable_parallel_tool_use":false}`, want: `"required"`, parallel: common.GetPointer(true)},
 			{input: `{"type":"tool","name":"read_file","disable_parallel_tool_use":true}`, want: `{"type":"function","function":{"name":"read_file"}}`, parallel: common.GetPointer(false)},
-			{input: `{"type":"tool"}`, invalid: true},
-			{input: `{"type":"invalid"}`, invalid: true},
+			{input: `{"type":"tool"}`, want: `null`},
+			{input: `{"type":"invalid"}`, want: `null`},
 			{input: `"auto"`, invalid: true},
 		} {
 			t.Run(tc.input, func(t *testing.T) {
 				var req dto.ClaudeRequest
-				require.NoError(t, common.Unmarshal([]byte(`{"tool_choice":`+tc.input+`}`), &req))
+				require.NoError(t, common.Unmarshal([]byte(`{"tools":[{"name":"read_file","input_schema":{"type":"object","properties":{}}}],"tool_choice":`+tc.input+`}`), &req))
 				out, err := service.ClaudeToOpenAIRequest(req, &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}})
 				if tc.invalid {
 					require.Error(t, err)

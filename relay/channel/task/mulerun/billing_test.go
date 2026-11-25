@@ -118,7 +118,7 @@ func TestSeedanceEstimateBillingUsesConservativeDefaults(t *testing.T) {
 	c.Request = httptest.NewRequest(
 		http.MethodPost,
 		"/v1/videos",
-		strings.NewReader(`{"model":"bytedance/seedance-2.0/text-to-video","prompt":"hello","duration":-1}`),
+		strings.NewReader(`{"model":"bytedance/seedance-2.0/text-to-video","prompt":"hello","duration":0}`),
 	)
 	c.Request.Header.Set("Content-Type", "application/json")
 

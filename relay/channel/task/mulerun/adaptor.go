@@ -183,27 +183,25 @@ func (a *TaskAdaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, req
 	return channel.DoTaskApiRequest(a, c, info, requestBody)
 }
 
-func (a *TaskAdaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (taskID string, taskData []byte, taskErr *dto.TaskError) {
+func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*channel.TaskSubmitResponse, *dto.TaskError) {
+	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		taskErr = service.TaskErrorWrapper(err, "read_response_body_failed", http.StatusInternalServerError)
-		return
+		return nil, service.TaskErrorWrapper(err, "read_response_body_failed", http.StatusInternalServerError)
 	}
 
 	var tr taskResponse
 	if err := common.Unmarshal(body, &tr); err != nil {
-		taskErr = service.TaskErrorWrapper(
+		return nil, service.TaskErrorWrapper(
 			errors.Wrap(err, fmt.Sprintf("body: %s", body)),
 			"unmarshal_response_failed", http.StatusInternalServerError,
 		)
-		return
 	}
 	if tr.TaskInfo.ID == "" {
-		taskErr = service.TaskErrorWrapperLocal(
+		return nil, service.TaskErrorWrapperLocal(
 			errors.New("empty task_info.id from upstream response"),
 			"task_submit_failed", resp.StatusCode,
 		)
-		return
 	}
 
 	// 给客户端回写 OpenAI Sora 标准 video task 格式
@@ -212,14 +210,21 @@ func (a *TaskAdaptor) DoResponse(c *gin.Context, resp *http.Response, info *rela
 	ov.TaskID = info.PublicTaskID
 	ov.CreatedAt = time.Now().Unix()
 	ov.Model = common.GetUserVisibleModel(c, info.OriginModelName)
-	c.JSON(http.StatusOK, ov)
 
-	return tr.TaskInfo.ID, body, nil
+	return &channel.TaskSubmitResponse{
+		UpstreamTaskID: tr.TaskInfo.ID,
+		TaskData:       body,
+		ClientResponse: ov,
+	}, nil
 }
 
-func (a *TaskAdaptor) FetchTask(baseUrl, key string, body map[string]any, proxy string) (*http.Response, error) {
-	taskID, _ := body["task_id"].(string)
-	shortKey, _ := body["action"].(string)
+func (a *TaskAdaptor) FetchTask(baseUrl, key string, task *model.Task, proxy string) (*http.Response, error) {
+	taskID := ""
+	shortKey := ""
+	if task != nil {
+		taskID = strings.TrimSpace(task.GetUpstreamTaskID())
+		shortKey = strings.TrimSpace(task.Action)
+	}
 	if taskID == "" {
 		return nil, fmt.Errorf("invalid task_id")
 	}
@@ -243,7 +248,7 @@ func (a *TaskAdaptor) FetchTask(baseUrl, key string, body map[string]any, proxy 
 	return client.Do(req)
 }
 
-func (a *TaskAdaptor) ParseTaskResult(respBody []byte) (*relaycommon.TaskInfo, error) {
+func (a *TaskAdaptor) ParseTaskResult(_ *model.Task, _ *http.Response, respBody []byte) (*relaycommon.TaskInfo, error) {
 	var tr taskResponse
 	if err := common.Unmarshal(respBody, &tr); err != nil {
 		return nil, errors.Wrap(err, "failed to unmarshal task response")

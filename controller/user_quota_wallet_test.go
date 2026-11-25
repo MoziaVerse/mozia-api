@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -99,11 +98,15 @@ func TestManageUserQuotaKeepsWalletAndAuditConsistent(t *testing.T) {
 			}
 			var ledger []model.MoziaWalletTransaction
 			require.NoError(t, db.Where("user_id = ? AND event_type = ?", 2, model.MoziaWalletEventAdjust).Find(&ledger).Error)
-			var logs []model.Log
-			require.NoError(t, db.Where("type = ?", model.LogTypeManage).Find(&logs).Error)
+			var topupLogs []model.Log
+			require.NoError(t, db.Where("type = ?", model.LogTypeTopup).Find(&topupLogs).Error)
+			var audits []model.AuditLog
+			require.NoError(t, db.Where("category = ?", model.AuditCategoryOperation).Find(&audits).Error)
 			if tc.wantError {
 				assert.Empty(t, ledger)
-				assert.Empty(t, logs)
+				assert.Empty(t, topupLogs)
+				require.Len(t, audits, 1)
+				assert.False(t, audits[0].Success)
 				return
 			}
 			changes := make(map[string]int)
@@ -118,15 +121,32 @@ func TestManageUserQuotaKeepsWalletAndAuditConsistent(t *testing.T) {
 				assert.Equal(t, "admin_adjust", row.ReferenceType)
 				assert.Equal(t, "user.quota_"+tc.mode, row.ReferenceId)
 			}
-			require.Len(t, logs, 1)
-			var audit moziaWalletAuditOther
-			require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &audit))
+			require.Len(t, topupLogs, 1)
+			assert.Equal(t, 2, topupLogs[0].UserId)
+			require.Len(t, audits, 1)
+			assert.True(t, audits[0].Success)
+			rawOther, err := common.Marshal(audits[0].Other)
+			require.NoError(t, err)
+			var audit struct {
+				AdminInfo struct {
+					AdminID int `json:"admin_id"`
+				} `json:"admin_info"`
+				Op struct {
+					Action string `json:"action"`
+					Params struct {
+						TargetUserID int `json:"target_user_id"`
+						Quota        int `json:"quota"`
+					} `json:"params"`
+				} `json:"op"`
+			}
+			require.NoError(t, common.Unmarshal(rawOther, &audit))
 			assert.Equal(t, 1, audit.AdminInfo.AdminID)
 			assert.Equal(t, 2, audit.Op.Params.TargetUserID)
 			assert.Equal(t, "user.quota_"+tc.mode, audit.Op.Action)
 			if tc.mode == "override" {
-				assert.Contains(t, logs[0].Content, logger.LogQuota(170))
-				assert.Contains(t, logs[0].Content, logger.LogQuota(total))
+				assert.Contains(t, audits[0].Content, "from 170 to "+fmt.Sprint(total))
+			} else {
+				assert.Equal(t, tc.value, audit.Op.Params.Quota)
 			}
 			history, err := model.GetMoziaWalletHistory(2, 0, 50)
 			require.NoError(t, err)

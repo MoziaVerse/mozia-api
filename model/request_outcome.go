@@ -22,12 +22,19 @@ func ObserveCallConsumption(c *gin.Context, params RecordConsumeLogParams) {
 	}
 	c.Set("call_analytics_consumed", true)
 	c.Set("call_analytics_stream", params.IsStream)
-	if stream, ok := params.Other["stream_status"].(map[string]interface{}); ok {
-		c.Set("call_analytics_stream_status", stream["status"])
-		c.Set("call_analytics_stream_end", stream["end_reason"])
+	if params.Other == nil {
+		return
 	}
-	if violation, ok := params.Other["violation_fee"].(bool); ok && violation {
-		c.Set("call_analytics_error_code", "violation_fee")
+	if rawStream, ok := params.Other.Lookup("stream_status"); ok {
+		if stream, ok := rawStream.(map[string]any); ok {
+			c.Set("call_analytics_stream_status", stream["status"])
+			c.Set("call_analytics_stream_end", stream["end_reason"])
+		}
+	}
+	if rawViolation, ok := params.Other.Lookup("violation_fee"); ok {
+		if violation, ok := rawViolation.(bool); ok && violation {
+			c.Set("call_analytics_error_code", "violation_fee")
+		}
 	}
 }
 

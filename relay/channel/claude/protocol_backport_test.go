@@ -9,14 +9,37 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/dto"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/QuantumNous/new-api/types"
+	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	kitreasoning "github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
+
+func convertOpenAIToClaudeForTest(t *testing.T, request *dto.GeneralOpenAIRequest) (*dto.ClaudeRequest, error) {
+	t.Helper()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	outbound, err := common.DeepCopy(request)
+	require.NoError(t, err)
+	info := &relaycommon.RelayInfo{
+		OriginModelName: request.Model,
+		Request:         outbound,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: request.Model},
+	}
+	require.NoError(t, helper.ModelMappedHelper(c, info, outbound))
+	if err := helper.ApplyReasoningModelSuffix(nil, info, outbound); err != nil {
+		return nil, err
+	}
+	out, err := (&Adaptor{}).ConvertOpenAIRequest(c, info, outbound)
+	if err != nil {
+		return nil, err
+	}
+	return out.(*dto.ClaudeRequest), nil
+}
 
 func TestClaudeBackportRequestContentAndTools(t *testing.T) {
 	var request dto.GeneralOpenAIRequest
@@ -34,7 +57,7 @@ func TestClaudeBackportRequestContentAndTools(t *testing.T) {
 		]}`), &request))
 	before, err := common.Marshal(request)
 	require.NoError(t, err)
-	converted, err := RequestOpenAI2ClaudeMessage(nil, request)
+	converted, err := convertOpenAIToClaudeForTest(t, &request)
 	require.NoError(t, err)
 	body, err := common.Marshal(converted)
 	require.NoError(t, err)
@@ -46,9 +69,9 @@ func TestClaudeBackportRequestContentAndTools(t *testing.T) {
 	assert.Equal(t, "ephemeral", gjson.GetBytes(body, "system.0.cache_control.type").String())
 	assert.Equal(t, "ephemeral", gjson.GetBytes(body, "messages.0.content.0.cache_control.type").String())
 	assert.Equal(t, "a", gjson.GetBytes(body, "messages.1.content.1.id").String())
-	assert.Equal(t, "b", gjson.GetBytes(body, "messages.2.content.1.id").String())
-	assert.Equal(t, "a", gjson.GetBytes(body, "messages.3.content.0.tool_use_id").String())
-	assert.Equal(t, "b", gjson.GetBytes(body, "messages.3.content.1.tool_use_id").String())
+	assert.Equal(t, "b", gjson.GetBytes(body, "messages.1.content.2.id").String())
+	assert.Equal(t, "a", gjson.GetBytes(body, "messages.2.content.0.tool_use_id").String())
+	assert.Equal(t, "b", gjson.GetBytes(body, "messages.2.content.1.tool_use_id").String())
 	assert.Equal(t, "object", gjson.GetBytes(body, "tools.0.input_schema.type").String())
 	assert.True(t, gjson.GetBytes(body, "tools.0.strict").Exists(), "explicit false must survive")
 	assert.False(t, gjson.GetBytes(body, "tools.0.strict").Bool())
@@ -162,32 +185,33 @@ func TestClaudeBackportReasoningBoundaries(t *testing.T) {
 	for _, tc := range []struct {
 		name, input, thinking string
 		budget                int
+		wantMaxTokens         uint
 		invalid               bool
 	}{
-		{"manual budget fits explicit output limit", `{"model":"claude-sonnet-4-5","max_tokens":2000,"reasoning_effort":"high"}`, "enabled", 1600, false},
-		{"small manual output limit", `{"model":"claude-sonnet-4-5","max_tokens":256,"reasoning_effort":"high"}`, "", 0, true},
-		{"explicit excessive budget", `{"model":"claude-sonnet-4-5","max_tokens":2000,"reasoning":{"max_tokens":4096}}`, "", 0, true},
-		{"explicit budget preserved", `{"model":"claude-sonnet-4-5","max_tokens":2000,"reasoning":{"max_tokens":1024}}`, "enabled", 1024, false},
-		{"adaptive does not use manual budget floor", `{"model":"claude-opus-4-8-high","max_tokens":256,"reasoning_effort":"high"}`, "adaptive", 0, false},
-		{"unknown effort rejected", `{"model":"claude-sonnet-4-5","reasoning_effort":"invalid"}`, "", 0, true},
-		{"conflicting effort rejected", `{"model":"claude-opus-4-8-high","reasoning_effort":"low"}`, "", 0, true},
-		{"unsupported candidate count", `{"model":"claude-sonnet-4-5","n":2}`, "", 0, true},
+		{"manual budget fits explicit output limit", `{"model":"claude-sonnet-4-5","max_tokens":2000,"reasoning_effort":"high"}`, "enabled", 1600, 2000, false},
+		{"small manual output limit raised", `{"model":"claude-sonnet-4-5","max_tokens":256,"reasoning_effort":"high"}`, "enabled", 1024, 1280, false},
+		{"explicit excessive budget clamped", `{"model":"claude-sonnet-4-5","max_tokens":2000,"reasoning":{"max_tokens":4096}}`, "enabled", 1999, 2000, false},
+		{"explicit budget preserved", `{"model":"claude-sonnet-4-5","max_tokens":2000,"reasoning":{"max_tokens":1024}}`, "enabled", 1024, 2000, false},
+		{"adaptive does not use manual budget floor", `{"model":"claude-opus-4-8-high","max_tokens":256,"reasoning_effort":"high"}`, "adaptive", 0, 256, false},
+		{"unknown effort rejected", `{"model":"claude-sonnet-4-5","reasoning_effort":"invalid"}`, "", 0, 0, true},
+		{"suffix overrides conflicting effort", `{"model":"claude-opus-4-8-high","max_tokens":256,"reasoning_effort":"low"}`, "adaptive", 0, 256, false},
+		{"unsupported candidate count", `{"model":"claude-sonnet-4-5","n":2}`, "", 0, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var request dto.GeneralOpenAIRequest
 			require.NoError(t, common.Unmarshal([]byte(tc.input), &request))
-			out, err := RequestOpenAI2ClaudeMessage(nil, request)
+			out, err := convertOpenAIToClaudeForTest(t, &request)
 			if tc.invalid {
-				var apiError *types.NewAPIError
-				require.ErrorAs(t, err, &apiError)
-				assert.Equal(t, http.StatusBadRequest, types.NewError(err, types.ErrorCodeConvertRequestFailed).StatusCode)
+				require.Error(t, err)
+				assert.True(t, kitreasoning.IsClientError(err), "invalid reasoning/candidate parameters must be classified as 400 client errors")
 				return
 			}
 			require.NoError(t, err)
 			require.NotNil(t, out.Thinking)
 			assert.Equal(t, tc.thinking, out.Thinking.Type)
 			assert.Equal(t, tc.budget, out.Thinking.GetBudgetTokens())
-			assert.Equal(t, request.MaxTokens, out.MaxTokens)
+			require.NotNil(t, out.MaxTokens)
+			assert.Equal(t, tc.wantMaxTokens, *out.MaxTokens)
 		})
 	}
 }
@@ -207,9 +231,8 @@ func TestClaudeBackportResponsesRequest(t *testing.T) {
 	assert.Equal(t, "file contents", gjson.GetBytes(body, "messages.2.content.0.content").String())
 	request.PreviousResponseID = "resp_previous"
 	_, err = (&Adaptor{}).ConvertOpenAIResponsesRequest(nil, nil, request)
-	var apiError *types.NewAPIError
-	require.ErrorAs(t, err, &apiError)
-	assert.Equal(t, http.StatusBadRequest, apiError.StatusCode, "unsupported server-side state must not silently disappear")
+	require.Error(t, err)
+	assert.True(t, kitreasoning.IsClientError(err), "unsupported server-side state must be rejected as a 400 client error")
 }
 
 func TestClaudeBackportNonStreamingResponses(t *testing.T) {

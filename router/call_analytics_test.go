@@ -3,14 +3,12 @@ package router
 import (
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
-	"github.com/gin-contrib/sessions"
-	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -25,7 +23,14 @@ func TestCallAnalyticsRoutesEnforceGeneralAdminWithoutUserManagement(t *testing.
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, db.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, db.AutoMigrate(
+		&model.User{},
+		&model.UserSession{},
+		&model.AuditLog{},
+		&model.Option{},
+		&model.CasbinRule{},
+		&model.AuthzRole{},
+	))
 	oldDB, oldMaster, oldRedis, oldLimit := model.DB, common.IsMasterNode, common.RedisEnabled, common.GlobalApiRateLimitEnable
 	model.DB, common.IsMasterNode, common.RedisEnabled, common.GlobalApiRateLimitEnable = db, true, false, false
 	t.Cleanup(func() {
@@ -36,34 +41,39 @@ func TestCallAnalyticsRoutesEnforceGeneralAdminWithoutUserManagement(t *testing.
 	require.NoError(t, authz.Init(db))
 	require.NoError(t, authz.SetUserPermissions(42, authz.PermissionsMap{authz.ResourceUserManage: {authz.ActionRead: false}}))
 
-	// Reuse the cookie-session pattern from middleware/root_auth_test.go, with the
-	// real API router and its actual authorization chain (no replacement middleware).
+	operator := model.User{
+		Id:          42,
+		Username:    "analytics_operator",
+		AffCode:     "analytics42",
+		Role:        common.RoleAdminUser,
+		Status:      common.UserStatusEnabled,
+		Group:       "default",
+		AuthVersion: 1,
+	}
+	require.NoError(t, db.Create(&operator).Error)
+	adminBundle, err := service.CreateLoginSession(operator.Id, "password", "127.0.0.1", "analytics-test")
+	require.NoError(t, err)
+
+	ordinaryUser := model.User{
+		Id:          43,
+		Username:    "ordinary_member",
+		AffCode:     "ordinary43",
+		Role:        common.RoleCommonUser,
+		Status:      common.UserStatusEnabled,
+		Group:       "default",
+		AuthVersion: 1,
+	}
+	require.NoError(t, db.Create(&ordinaryUser).Error)
+	ordinaryBundle, err := service.CreateLoginSession(ordinaryUser.Id, "password", "127.0.0.1", "analytics-test")
+	require.NoError(t, err)
+
 	engine := gin.New()
-	engine.Use(sessions.Sessions("session", cookie.NewStore([]byte("analytics-route-test-secret"))))
-	engine.GET("/test-login/:role", func(c *gin.Context) {
-		role, parseErr := strconv.Atoi(c.Param("role"))
-		require.NoError(t, parseErr)
-		session := sessions.Default(c)
-		session.Set("username", "analytics_operator")
-		session.Set("id", 42)
-		session.Set("role", role)
-		session.Set("status", common.UserStatusEnabled)
-		session.Set("group", "default")
-		require.NoError(t, session.Save())
-		c.Status(http.StatusNoContent)
-	})
 	SetApiRouter(engine)
-	request := func(path string, role int) *httptest.ResponseRecorder {
+	request := func(path string, bearer string) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodGet, path, nil)
-		if role > 0 {
-			login := httptest.NewRecorder()
-			engine.ServeHTTP(login, httptest.NewRequest(http.MethodGet, "/test-login/"+strconv.Itoa(role), nil))
-			require.Equal(t, http.StatusNoContent, login.Code)
-			for _, cookie := range login.Result().Cookies() {
-				req.AddCookie(cookie)
-			}
-			req.Header.Set("New-Api-User", "42")
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
 		}
 		response := httptest.NewRecorder()
 		engine.ServeHTTP(response, req)
@@ -76,22 +86,22 @@ func TestCallAnalyticsRoutesEnforceGeneralAdminWithoutUserManagement(t *testing.
 		"/api/log/call-report/requests?page_size=101",
 	}
 	for _, path := range paths {
-		anonymous := request(path, 0)
+		anonymous := request(path, "")
 		assert.Equal(t, http.StatusUnauthorized, anonymous.Code)
-		ordinary := request(path, common.RoleCommonUser)
+		ordinary := request(path, ordinaryBundle.AccessToken)
 		assert.Contains(t, ordinary.Body.String(), `"success":false`)
 		assert.NotContains(t, ordinary.Body.String(), `"data"`)
 	}
 	assert.False(t, authz.Can(42, common.RoleAdminUser, authz.UserManageRead))
 	assert.True(t, authz.Can(42, common.RoleAdminUser, authz.GeneralAdminAccess))
 	for _, path := range paths {
-		analytics := request(path, common.RoleAdminUser)
+		analytics := request(path, adminBundle.AccessToken)
 		assert.Equal(t, http.StatusBadRequest, analytics.Code)
 		assert.Contains(t, analytics.Body.String(), "invalid pagination")
 	}
 	require.NoError(t, authz.SetUserPermissions(42, authz.PermissionsMap{authz.ResourceGeneralAdmin: {authz.ActionAccess: false}}))
 	for _, path := range paths {
-		denied := request(path, common.RoleAdminUser)
+		denied := request(path, adminBundle.AccessToken)
 		assert.Equal(t, http.StatusForbidden, denied.Code)
 		assert.NotContains(t, denied.Body.String(), `"data"`)
 	}

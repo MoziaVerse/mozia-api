@@ -240,18 +240,19 @@ func (a *TaskAdaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, req
 	return resp, err
 }
 
-func (a *TaskAdaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (string, []byte, *dto.TaskError) {
+func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*channel.TaskSubmitResponse, *dto.TaskError) {
+	defer resp.Body.Close()
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", nil, service.TaskErrorWrapper(err, "read_response_body_failed", http.StatusInternalServerError)
+		return nil, service.TaskErrorWrapper(err, "read_response_body_failed", http.StatusInternalServerError)
 	}
 	var submitted submitResponse
 	if err := common.Unmarshal(responseBody, &submitted); err != nil {
-		return "", nil, service.TaskErrorWrapper(fmt.Errorf("decode %s response: %w", a.GetChannelName(), err), "unmarshal_response_failed", http.StatusInternalServerError)
+		return nil, service.TaskErrorWrapper(fmt.Errorf("decode %s response: %w", a.GetChannelName(), err), "unmarshal_response_failed", http.StatusInternalServerError)
 	}
 	upstreamTaskID := firstNonEmpty(submitted.TaskID, submitted.ID)
 	if upstreamTaskID == "" {
-		return "", nil, service.TaskErrorWrapperLocal(fmt.Errorf("empty task_id from %s upstream", a.GetChannelName()), "task_submit_failed", resp.StatusCode)
+		return nil, service.TaskErrorWrapperLocal(fmt.Errorf("empty task_id from %s upstream", a.GetChannelName()), "task_submit_failed", resp.StatusCode)
 	}
 	if info.ChannelType == constant.ChannelTypeMoziaArtsapi {
 		// Keep the returned ArtsAPI ID and the persisted task ID identical.
@@ -263,13 +264,19 @@ func (a *TaskAdaptor) DoResponse(c *gin.Context, resp *http.Response, info *rela
 	video.TaskID = info.PublicTaskID
 	video.CreatedAt = time.Now().Unix()
 	video.Model = common.GetUserVisibleModel(c, info.OriginModelName)
-	c.JSON(http.StatusOK, video)
-	return upstreamTaskID, responseBody, nil
+	return &channel.TaskSubmitResponse{
+		UpstreamTaskID: upstreamTaskID,
+		TaskData:       responseBody,
+		ClientResponse: video,
+	}, nil
 }
 
-func (a *TaskAdaptor) FetchTask(baseURL, key string, body map[string]any, proxy string) (*http.Response, error) {
-	taskID, ok := body["task_id"].(string)
-	if !ok || strings.TrimSpace(taskID) == "" {
+func (a *TaskAdaptor) FetchTask(baseURL, key string, task *model.Task, proxy string) (*http.Response, error) {
+	taskID := ""
+	if task != nil {
+		taskID = strings.TrimSpace(task.GetUpstreamTaskID())
+	}
+	if taskID == "" {
 		return nil, fmt.Errorf("invalid task_id")
 	}
 	requestURL := apiBaseURL(baseURL) + a.taskResourcePath() + "/" + url.PathEscape(taskID)
@@ -286,7 +293,7 @@ func (a *TaskAdaptor) FetchTask(baseURL, key string, body map[string]any, proxy 
 	return client.Do(req)
 }
 
-func (a *TaskAdaptor) ParseTaskResult(respBody []byte) (*relaycommon.TaskInfo, error) {
+func (a *TaskAdaptor) ParseTaskResult(_ *model.Task, _ *http.Response, respBody []byte) (*relaycommon.TaskInfo, error) {
 	var resp taskStatusResponse
 	if err := common.Unmarshal(respBody, &resp); err != nil {
 		return nil, fmt.Errorf("decode %s task response: %w", a.GetChannelName(), err)

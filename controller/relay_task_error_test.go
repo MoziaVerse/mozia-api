@@ -36,10 +36,15 @@ func TestVDNOnlyRetriesExplicitOverloadRejection(t *testing.T) {
 			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 			ctx.Set("channel_type", tc.channelType)
 			taskErr := &dto.TaskError{Code: tc.code, StatusCode: tc.status}
-			assert.Equal(t, tc.want, shouldRetryTaskRelay(ctx, 1, taskErr, 1))
-			assert.False(t, shouldRetryTaskRelay(ctx, 1, taskErr, 0))
-			ctx.Set("specific_channel_id", 1)
-			assert.False(t, shouldRetryTaskRelay(ctx, 1, taskErr, 1))
+			assert.Equal(t, tc.want, decideTaskRetry(ctx, taskErr, 1).Action == "retry")
+			assert.NotEqual(t, "retry", decideTaskRetry(ctx, taskErr, 0).Action)
+			service.GetChannelConstraints(ctx).AddPin(dto.ChannelPin{
+				ChannelId: 1,
+				Source:    dto.PinSourceToken,
+				Rank:      dto.PinRankToken,
+				RetryMode: dto.PinRetrySingleAttempt,
+			})
+			assert.NotEqual(t, "retry", decideTaskRetry(ctx, taskErr, 1).Action)
 		})
 	}
 }
@@ -74,7 +79,7 @@ func TestRespondTaskErrorAddsType(t *testing.T) {
 			},
 			wantStatus:  http.StatusTooManyRequests,
 			wantType:    "rate_limit_error",
-			wantMessage: "当前分组上游负载已饱和，请稍后再试",
+			wantMessage: "The upstream of the current group is at capacity. Please try again later",
 		},
 	}
 
@@ -102,6 +107,6 @@ func TestTaskLimit429NeverRetries(t *testing.T) {
 		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 		ctx.Set("channel_type", channelType)
 		taskErr := &dto.TaskError{Code: service.TaskLimitErrorCode, StatusCode: 429, LocalError: true}
-		assert.False(t, shouldRetryTaskRelay(ctx, 1, taskErr, 3), "channel_type=%d", channelType)
+		assert.NotEqual(t, "retry", decideTaskRetry(ctx, taskErr, 3).Action, "channel_type=%d", channelType)
 	}
 }

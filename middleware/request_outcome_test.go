@@ -50,9 +50,9 @@ func TestRequestOutcomeCapturesFinalResultWithoutChangingBilling(t *testing.T) {
 			// Snapshot must still be recorded when consumption logging is disabled.
 			common.LogConsumeEnabled = false
 			defer func() { common.LogConsumeEnabled = true }()
-			model.RecordConsumeLog(c, 42, model.RecordConsumeLogParams{IsStream: true, Other: map[string]interface{}{
-				"stream_status": map[string]interface{}{"status": "error", "end_reason": "scanner_error"},
-			}})
+			other := model.NewLogOther()
+			other.SetPublic("stream_status", map[string]interface{}{"status": "error", "end_reason": "scanner_error"})
+			model.RecordConsumeLog(c, 42, model.RecordConsumeLogParams{IsStream: true, Other: other})
 		}, "error", 200},
 		{"error after response started", func(c *gin.Context) {
 			c.Status(200)
@@ -61,9 +61,9 @@ func TestRequestOutcomeCapturesFinalResultWithoutChangingBilling(t *testing.T) {
 			c.Set("call_analytics_error_code", "bad_response")
 		}, "error", 200},
 		{"client cancelled", func(c *gin.Context) {
-			model.ObserveCallConsumption(c, model.RecordConsumeLogParams{IsStream: true, Other: map[string]interface{}{
-				"stream_status": map[string]interface{}{"status": "error", "end_reason": "client_gone"},
-			}})
+			other := model.NewLogOther()
+			other.SetPublic("stream_status", map[string]interface{}{"status": "error", "end_reason": "client_gone"})
+			model.ObserveCallConsumption(c, model.RecordConsumeLogParams{IsStream: true, Other: other})
 		}, "cancelled", 200},
 		{"unconfirmed stream", func(c *gin.Context) {
 			model.ObserveCallConsumption(c, model.RecordConsumeLogParams{IsStream: true})
@@ -98,11 +98,11 @@ func TestRequestOutcomeCapturesFinalResultWithoutChangingBilling(t *testing.T) {
 	}
 
 	// Existing log readers must not expose private terminal metadata or duplicates.
-	logs, _, err := model.GetUserLogs(42, 0, 0, 0, "", "", 0, 50, "", "", "")
+	logs, _, err := model.GetUserLogs(42, model.LogFilter{}, 0, 50)
 	require.NoError(t, err)
 	require.Len(t, logs, 1)
 	assert.Equal(t, model.LogTypeError, logs[0].Type)
-	logs, _, err = model.GetUserLogs(42, model.LogTypeRequestOutcome, 0, 0, "", "", 0, 50, "", "", "")
+	logs, _, err = model.GetUserLogs(42, model.LogFilter{Type: model.LogTypeRequestOutcome}, 0, 50)
 	require.NoError(t, err)
 	assert.Empty(t, logs)
 	logs, err = model.GetLogByTokenId(0)

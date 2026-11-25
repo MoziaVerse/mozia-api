@@ -47,7 +47,12 @@ func TestDistributePreservesPublicModelAcrossMappingsAndRetries(t *testing.T) {
 			t.Run(publicModel+"/channel"+strconv.Itoa(channelID), func(t *testing.T) {
 				r := gin.New()
 				r.POST("/v1/chat/completions", func(c *gin.Context) {
-					common.SetContextKey(c, constant.ContextKeyTokenSpecificChannelId, strconv.Itoa(channelID))
+					service.GetChannelConstraints(c).AddPin(dto.ChannelPin{
+						ChannelId: channelID,
+						Source:    dto.PinSourceToken,
+						Rank:      dto.PinRankToken,
+						RetryMode: dto.PinRetrySingleAttempt,
+					})
 				}, Distribute(), func(c *gin.Context) {
 					effective := publicModel
 					if publicModel == "public/redirected" {

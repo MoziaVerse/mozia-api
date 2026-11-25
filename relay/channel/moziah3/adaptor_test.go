@@ -175,7 +175,7 @@ func TestRequestURLHeaderAndTaskStatusMapping(t *testing.T) {
 		{body: `{"id":"upstream","status":"cancelled","error":{"message":"operator cancelled"}}`, status: string(model.TaskStatusFailure), failReason: "operator cancelled"},
 	}
 	for _, tc := range tests {
-		result, err := adaptor.ParseTaskResult([]byte(tc.body))
+		result, err := adaptor.ParseTaskResult(nil, nil, []byte(tc.body))
 		require.NoError(t, err)
 		assert.Equal(t, tc.status, result.Status)
 		assert.Equal(t, tc.progress, result.Progress)

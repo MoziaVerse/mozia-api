@@ -4,12 +4,14 @@ import (
 	"fmt"
 	"io"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/controller"
+	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
@@ -79,7 +81,14 @@ func TestConditionalRoutingLocksChannelAndPreservesRequest(t *testing.T) {
 		common.SetContextKey(c, constant.ContextKeyTokenModelLimitEnabled, true)
 		common.SetContextKey(c, constant.ContextKeyTokenModelLimit, allowed)
 		if specified != "" {
-			common.SetContextKey(c, constant.ContextKeyTokenSpecificChannelId, specified)
+			channelID, err := strconv.Atoi(specified)
+			require.NoError(t, err)
+			service.GetChannelConstraints(c).AddPin(dto.ChannelPin{
+				ChannelId: channelID,
+				Source:    dto.PinSourceToken,
+				Rank:      dto.PinRankToken,
+				RetryMode: dto.PinRetrySingleAttempt,
+			})
 		}
 	})
 	engine.POST("/v1/chat/completions", middleware.Distribute(), func(c *gin.Context) {
@@ -90,7 +99,10 @@ func TestConditionalRoutingLocksChannelAndPreservesRequest(t *testing.T) {
 		}
 		assert.Equal(t, "k3", c.GetString("original_model"))
 		assert.Equal(t, 2, c.GetInt("channel_id"))
-		assert.Equal(t, "2", c.GetString("specific_channel_id"))
+		pin, pinned, ignored := service.GetChannelConstraints(c).ResolvedPin()
+		assert.Empty(t, ignored)
+		require.True(t, pinned)
+		assert.Equal(t, 2, pin.ChannelId)
 		assert.Equal(t, "video", common.GetContextKeyString(c, constant.ContextKeyConditionalRouteID))
 		actual, err := io.ReadAll(c.Request.Body)
 		require.NoError(t, err)

@@ -1,49 +1,15 @@
 package model
 
 import (
-	"context"
+	"strconv"
 	"testing"
-	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-// Capture the real Redis commands without opening a network connection. TTL is
-// present so the existing wallet cache protocol emits its HINCRBY transaction.
-type quotaCacheCommandRecorder struct {
-	key      string
-	commands chan []interface{}
-}
-
-func (h *quotaCacheCommandRecorder) BeforeProcess(ctx context.Context, cmd redis.Cmder) (context.Context, error) {
-	return ctx, redis.Nil
-}
-
-func (h *quotaCacheCommandRecorder) AfterProcess(_ context.Context, cmd redis.Cmder) error {
-	if ttl, ok := cmd.(*redis.DurationCmd); ok && cmd.Name() == "ttl" {
-		ttl.SetVal(time.Minute)
-		ttl.SetErr(nil)
-	} else if args := cmd.Args(); len(args) > 1 && args[1] == h.key {
-		h.commands <- args
-	}
-	return nil
-}
-
-func (h *quotaCacheCommandRecorder) BeforeProcessPipeline(ctx context.Context, _ []redis.Cmder) (context.Context, error) {
-	return ctx, redis.Nil
-}
-
-func (h *quotaCacheCommandRecorder) AfterProcessPipeline(_ context.Context, cmds []redis.Cmder) error {
-	for _, cmd := range cmds {
-		if args := cmd.Args(); cmd.Name() == "hincrby" && args[1] == h.key {
-			h.commands <- args
-		}
-	}
-	return nil
-}
 
 func TestAdminQuotaCacheDeltaUsesCommittedUserQuota(t *testing.T) {
 	for _, tc := range []struct {
@@ -58,35 +24,42 @@ func TestAdminQuotaCacheDeltaUsesCommittedUserQuota(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			truncateTables(t)
-			seedMoziaWalletUser(t, 1062, tc.quota)
+			require.NoError(t, DB.Create(&User{
+				Id:          1062,
+				Username:    "mozia_wallet_user",
+				Quota:       tc.quota,
+				Status:      common.UserStatusEnabled,
+				AuthVersion: 1,
+			}).Error)
 			require.NoError(t, DB.Create(&MoziaWalletBalance{UserId: 1062, Source: MoziaWalletSourceGift, Balance: tc.gift}).Error)
+
+			server := miniredis.RunT(t)
 			originalRDB, originalEnabled := common.RDB, common.RedisEnabled
-			client := redis.NewClient(&redis.Options{Addr: "unused", MaxRetries: -1})
-			hook := &quotaCacheCommandRecorder{key: getUserCacheKey(1062), commands: make(chan []interface{}, 4)}
-			client.AddHook(hook)
+			client := redis.NewClient(&redis.Options{Addr: server.Addr(), MaxRetries: -1})
 			common.RDB, common.RedisEnabled = client, true
 			t.Cleanup(func() {
 				common.RDB, common.RedisEnabled = originalRDB, originalEnabled
 				_ = client.Close()
 			})
 
-			_, after, err := AdjustMoziaUserQuota(1062, tc.mode, tc.value)
+			_, err := GetUserCache(1062)
 			require.NoError(t, err)
-			select {
-			case args := <-hook.commands:
-				require.Equal(t, []interface{}{"hincrby", hook.key, "Quota", int64(tc.wantDelta)}, args)
-			case <-time.After(5 * time.Second):
-				t.Fatal("admin quota adjustment did not send the cache increment")
-			}
-			cached := tc.cached + tc.wantDelta
+			cacheKey := getUserCacheKey(1062)
+			server.HSet(cacheKey, "Quota", strconv.Itoa(tc.cached))
+
+			adjustment, err := AdjustUserQuota(1062, common.RoleRootUser, tc.mode, tc.value)
+			require.NoError(t, err)
+
+			wantCached := tc.cached + tc.wantDelta
+			assert.Equal(t, strconv.Itoa(wantCached), server.HGet(cacheKey, "Quota"))
+
 			if tc.pendingConsumption > 0 {
-				// Deliver the old committed consumption's cache update after the admin increment.
-				_ = cacheDecrUserQuota(1062, int64(tc.pendingConsumption))
-				require.Equal(t, []interface{}{"hincrby", hook.key, "Quota", -int64(tc.pendingConsumption)}, <-hook.commands)
-				cached -= tc.pendingConsumption
+				require.NoError(t, cacheDecrUserQuota(1062, int64(tc.pendingConsumption)))
+				wantCached -= tc.pendingConsumption
 			}
-			assert.Equal(t, after, cached)
-			assert.Equal(t, after, getMoziaUserQuota(t, 1062))
+			assert.Equal(t, strconv.Itoa(wantCached), server.HGet(cacheKey, "Quota"))
+			assert.Equal(t, adjustment.After, wantCached)
+			assert.Equal(t, adjustment.After, getMoziaUserQuota(t, 1062))
 		})
 	}
 }

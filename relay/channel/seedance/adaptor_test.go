@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayhelper "github.com/QuantumNous/new-api/relay/helper"
@@ -233,19 +234,20 @@ func TestBuildRequestBodyMiniMaxH3TopLevelParametersBeatMetadata(t *testing.T) {
 
 func TestValidateRequestRequiresExplicitPositiveDuration(t *testing.T) {
 	tests := []struct {
-		name string
-		body string
+		name     string
+		body     string
+		wantCode string
 	}{
-		{name: "missing", body: `{"model":"m","prompt":"hello"}`},
-		{name: "zero", body: `{"model":"m","prompt":"hello","duration":0}`},
-		{name: "negative", body: `{"model":"m","prompt":"hello","duration":-5}`},
+		{name: "missing", body: `{"model":"m","prompt":"hello"}`, wantCode: "invalid_duration"},
+		{name: "zero", body: `{"model":"m","prompt":"hello","duration":0}`, wantCode: "invalid_duration"},
+		{name: "negative", body: `{"model":"m","prompt":"hello","duration":-5}`, wantCode: "invalid_seconds"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			adaptor, c, info := prepareRequestWithoutValidation(t, tc.body)
 			taskErr := adaptor.ValidateRequestAndSetAction(c, info)
 			require.NotNil(t, taskErr)
-			assert.Equal(t, "invalid_duration", taskErr.Code)
+			assert.Equal(t, tc.wantCode, taskErr.Code)
 			assert.Equal(t, http.StatusBadRequest, taskErr.StatusCode)
 		})
 	}
@@ -417,7 +419,7 @@ func TestTaskAdaptorsPollTheirConfiguredResource(t *testing.T) {
 			t.Cleanup(server.Close)
 			tc.adaptor.Init(&relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: server.URL}})
 
-			resp, err := tc.adaptor.FetchTask(server.URL+"/v1", "masked-key", map[string]any{"task_id": "upstream-task"}, "")
+			resp, err := tc.adaptor.FetchTask(server.URL+"/v1", "masked-key", &model.Task{PrivateData: model.TaskPrivateData{UpstreamTaskID: "upstream-task"}}, "")
 
 			require.NoError(t, err)
 			require.NotNil(t, resp)
@@ -459,12 +461,15 @@ func TestDoResponseAcceptsTaskIDOrID(t *testing.T) {
 				OriginModelName: "public-model",
 			}
 
-			taskID, _, taskErr := (&TaskAdaptor{}).DoResponse(c, resp, info)
+			submitted, taskErr := (&TaskAdaptor{}).ParseResponse(c, resp, info)
 
 			require.Nil(t, taskErr)
-			assert.Equal(t, "upstream-task", taskID)
-			assert.Equal(t, http.StatusOK, writer.Code)
-			assert.Contains(t, writer.Body.String(), `"id":"task_public"`)
+			require.NotNil(t, submitted)
+			assert.Equal(t, "upstream-task", submitted.UpstreamTaskID)
+			assert.Empty(t, writer.Body.String())
+			video, ok := submitted.ClientResponse.(*dto.OpenAIVideo)
+			require.True(t, ok)
+			assert.Equal(t, "task_public", video.ID)
 		})
 	}
 }
@@ -512,7 +517,7 @@ func TestParseTaskResultNormalizesProviderStatuses(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.status, func(t *testing.T) {
-			got, err := (&TaskAdaptor{}).ParseTaskResult([]byte(`{"status":"` + tc.status + `","progress":30}`))
+			got, err := (&TaskAdaptor{}).ParseTaskResult(nil, nil, []byte(`{"status":"` + tc.status + `","progress":30}`))
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, model.TaskStatus(got.Status))
 			assert.Equal(t, "30%", got.Progress)
@@ -530,7 +535,7 @@ func TestParseTaskResultSupportsCommonSuccessURLShapes(t *testing.T) {
 	}
 	for _, body := range tests {
 		t.Run(body, func(t *testing.T) {
-			got, err := (&TaskAdaptor{}).ParseTaskResult([]byte(body))
+			got, err := (&TaskAdaptor{}).ParseTaskResult(nil, nil, []byte(body))
 			require.NoError(t, err)
 			assert.Equal(t, string(model.TaskStatusSuccess), got.Status)
 			assert.Equal(t, "https://cdn.example/result.mp4", got.Url)
@@ -545,7 +550,7 @@ func TestParseTaskResultAllowsContentEndpointFallback(t *testing.T) {
 	}
 	for _, body := range tests {
 		t.Run(body, func(t *testing.T) {
-			got, err := NewSeedanceVideosTaskAdaptor().ParseTaskResult([]byte(body))
+			got, err := NewSeedanceVideosTaskAdaptor().ParseTaskResult(nil, nil, []byte(body))
 
 			require.NoError(t, err)
 			assert.Equal(t, string(model.TaskStatusSuccess), got.Status)
@@ -565,7 +570,7 @@ func TestParseTaskResultTreatsTerminalErrorsAsFailure(t *testing.T) {
 	for _, status := range []string{"failed", "error", "timeout", "timed_out", "expired", "cancelled", "canceled"} {
 		t.Run(status, func(t *testing.T) {
 			body := `{"status":"` + status + `","error":{"message":"provider failed"}}`
-			got, err := (&TaskAdaptor{}).ParseTaskResult([]byte(body))
+			got, err := (&TaskAdaptor{}).ParseTaskResult(nil, nil, []byte(body))
 			require.NoError(t, err)
 			assert.Equal(t, string(model.TaskStatusFailure), got.Status)
 			assert.Equal(t, "provider failed", got.Reason)
