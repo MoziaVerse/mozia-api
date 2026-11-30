@@ -80,6 +80,7 @@ groups:
             /
             clamp_min(sum(rate(mozia_relay_requests_total[5m])), 0.001)
           ) > 1
+          and sum(increase(mozia_relay_requests_total{error_class=~"gateway_5xx|panic"}[5m])) >= 2
           and sum(increase(mozia_relay_requests_total[5m])) >= 20
         for: 2m
         labels:
@@ -87,23 +88,24 @@ groups:
           dashboard: mozia_sla
         annotations:
           summary: "网关自身 5xx/Panic 错误率超标 ({{ printf \"%.2f\" $value }}%)"
-          description: "过去 5 分钟 mozia-api 网关内部 5xx/Panic 占比超过 1%，直接影响大客户 SLA，请立即排查！"
+          description: "过去 5 分钟 mozia-api 网关内部 5xx/Panic 占比超过 1%（且至少 2 次），直接影响大客户 SLA，请立即排查！"
 
       - alert: MoziaHighUpstreamFailureRate
         expr: |
           100 * (
-            sum by (model) (rate(mozia_relay_requests_total{error_class=~"upstream_.*"}[5m]))
+            sum by (model) (rate(mozia_relay_requests_total{error_class=~"upstream_5xx|upstream_429"}[5m]))
             /
             clamp_min(sum by (model) (rate(mozia_relay_requests_total[5m])), 0.001)
-          ) > 5
+          ) > 1
+          and sum by (model) (increase(mozia_relay_requests_total{error_class=~"upstream_5xx|upstream_429"}[5m])) >= 2
           and sum by (model) (increase(mozia_relay_requests_total[5m])) >= 20
-        for: 3m
+        for: 2m
         labels:
           severity: warning
           dashboard: mozia_sla
         annotations:
           summary: "模型 {{ $labels.model }} 上游最终失败率偏高 ({{ printf \"%.2f\" $value }}%)"
-          description: "模型 {{ $labels.model }} 经过重试后仍返回给客户的上游错误率超过 5%，请检查渠道池健康度。"
+          description: "模型 {{ $labels.model }} 经过重试后仍返回给客户的上游 5xx/429 错误率超过 1%（且至少 2 次），请核对上游服务质量与渠道池健康度。"
 
       - alert: MoziaHighChannelRetryRate
         expr: |
@@ -111,15 +113,16 @@ groups:
             sum by (model) (rate(mozia_relay_channel_attempts_total{is_retry="true"}[5m]))
             /
             clamp_min(sum by (model) (rate(mozia_relay_channel_attempts_total{is_retry="false"}[5m])), 0.001)
-          ) > 20
+          ) > 5
+          and sum by (model) (increase(mozia_relay_channel_attempts_total{is_retry="true"}[5m])) >= 3
           and sum by (model) (increase(mozia_relay_channel_attempts_total{is_retry="false"}[5m])) >= 20
-        for: 5m
+        for: 3m
         labels:
           severity: warning
           dashboard: mozia_sla
         annotations:
           summary: "模型 {{ $labels.model }} 渠道重试率飙升 ({{ printf \"%.1f\" $value }}%)"
-          description: "虽然重试可能兜底成功，但主渠道频繁报错已触发超过 20% 的重试，请提前排查劣质上游渠道。"
+          description: "虽然重试可能兜底成功，但主渠道频繁报错已触发超过 5% 的重试（且至少 3 次），请提前排查主上游质量。"
 
       - alert: MoziaHighTTFT
         expr: |
@@ -183,6 +186,22 @@ groups:
           summary: "单点渠道风险预警 ({{ $labels.group }}/{{ $labels.model }} 仅剩 1 个渠道)"
           description: "活跃模型 {{ $labels.model }} 当前仅剩 1 个启用渠道，已无冗余容灾，请提前补充备用渠道。"
 
+      - alert: MoziaChannelUpstreamErrors
+        expr: |
+          100 * (
+            sum by (channel_id, channel_name, model) (rate(mozia_relay_channel_attempts_total{result=~"upstream_5xx|upstream_429|network_error"}[5m]))
+            /
+            clamp_min(sum by (channel_id, channel_name, model) (rate(mozia_relay_channel_attempts_total[5m])), 0.001)
+          ) > 2
+          and sum by (channel_id, channel_name, model) (increase(mozia_relay_channel_attempts_total{result=~"upstream_5xx|upstream_429|network_error"}[5m])) >= 3
+        for: 2m
+        labels:
+          severity: warning
+          dashboard: mozia_sla
+        annotations:
+          summary: "上游渠道质量异常 (#{{ $labels.channel_id }} {{ $labels.channel_name }} / {{ $labels.model }}: {{ printf \"%.2f\" $value }}%)"
+          description: "渠道 #{{ $labels.channel_id }} ({{ $labels.channel_name }}) 调用模型 {{ $labels.model }} 过去 5 分钟上游 5xx/429/网络失败率超过 2%（且至少 3 次，即使已被重试兜底），建议立即核对上游服务质量或排查节点状态。"
+
       - alert: MoziaChannelAutoDisabled
         expr: sum by (channel_id, channel_name) (increase(mozia_channel_auto_disable_total[5m])) > 0
         for: 0m
@@ -228,10 +247,11 @@ groups:
       - alert: MoziaVIPHighErrorRate
         expr: |
           100 * (
-            sum by (customer, user_id) (rate(mozia_vip_requests_total{outcome="error",error_class!="client_4xx"}[5m]))
+            sum by (customer, user_id) (rate(mozia_vip_requests_total{outcome="error",error_class=~"gateway_5xx|panic|upstream_5xx|upstream_429|stream_error"}[5m]))
             /
             clamp_min(sum by (customer, user_id) (rate(mozia_vip_requests_total[5m])), 0.001)
-          ) > 2
+          ) > 1
+          and sum by (customer, user_id) (increase(mozia_vip_requests_total{outcome="error",error_class=~"gateway_5xx|panic|upstream_5xx|upstream_429|stream_error"}[5m])) >= 2
           and sum by (customer, user_id) (increase(mozia_vip_requests_total[5m])) >= 10
         for: 2m
         labels:
@@ -239,23 +259,24 @@ groups:
           dashboard: mozia_sla
         annotations:
           summary: "重点大客户服务错误率超标 ({{ $labels.customer }}: {{ printf \"%.2f\" $value }}%)"
-          description: "大客户 {{ $labels.customer }} (user_id={{ $labels.user_id }}) 过去 5 分钟服务端/上游错误率超过 2%，请立刻介入保障！"
+          description: "大客户 {{ $labels.customer }} (user_id={{ $labels.user_id }}) 过去 5 分钟服务端/上游真故障错误率（5xx/429/断流，不含客户 4xx）超过 1%（且至少 2 次），请立刻介入保障并核对上游！"
 
       - alert: MoziaVIPClient4xxSpike
         expr: |
           100 * (
-            sum by (customer, user_id) (rate(mozia_vip_requests_total{error_class="client_4xx"}[5m]))
+            sum by (customer, user_id) (rate(mozia_vip_requests_total{error_class=~"client_4xx|upstream_other"}[5m]))
             /
             clamp_min(sum by (customer, user_id) (rate(mozia_vip_requests_total[5m])), 0.001)
-          ) > 20
-          and sum by (customer, user_id) (increase(mozia_vip_requests_total[5m])) >= 20
+          ) > 10
+          and sum by (customer, user_id) (increase(mozia_vip_requests_total{error_class=~"client_4xx|upstream_other"}[5m])) >= 3
+          and sum by (customer, user_id) (increase(mozia_vip_requests_total[5m])) >= 10
         for: 5m
         labels:
           severity: warning
           dashboard: mozia_sla
         annotations:
           summary: "重点大客户 4xx 报错飙升 ({{ $labels.customer }}: {{ printf \"%.1f\" $value }}%)"
-          description: "大客户 {{ $labels.customer }} (user_id={{ $labels.user_id }}) 客户端 4xx 占比超过 20%（可能是余额不足、参数错误或 Key 异常），建议主动联系客户排查。"
+          description: "大客户 {{ $labels.customer }} (user_id={{ $labels.user_id }}) 客户端 4xx / 上游退回 400 参数错误占比超过 10%（且至少 3 次），属客户侧传参或余额问题，建议主动联系客户协助排查。"
 
       - alert: MoziaVIPHighTTFT
         expr: |
