@@ -25,6 +25,7 @@ import { api } from '@/lib/api'
 import type {
   ApiEnvelope,
   ManagedAdminPage,
+  MoziaTaskPluginChannelMigrationResult,
   MoziaUserModelRatio,
   MoziaUserModelRatioPayload,
 } from './types'
@@ -107,5 +108,23 @@ export async function saveManagedAdminPermissions(
     `/api/authz/admins/${userId}`,
     { permissions }
   )
+  return unwrapResponse(response.data)
+}
+
+export async function getMoziaTaskPluginChannelMigrationPreview() {
+  const response =
+    await api.get<ApiEnvelope<MoziaTaskPluginChannelMigrationResult>>(
+      '/api/mozia/channels/migrate-task-plugins'
+    )
+  return unwrapResponse(response.data)
+}
+
+export async function migrateMoziaTaskPluginChannels(payload: {
+  channel_ids?: number[]
+  dry_run?: boolean
+}) {
+  const response = await api.post<
+    ApiEnvelope<MoziaTaskPluginChannelMigrationResult>
+  >('/api/mozia/channels/migrate-task-plugins', payload)
   return unwrapResponse(response.data)
 }

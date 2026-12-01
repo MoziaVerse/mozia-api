@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -149,22 +148,6 @@ func TestModelPriceHelperTieredUsesPreloadedRequestInput(t *testing.T) {
 	require.Equal(t, common.QuotaPerUnit, info.TieredBillingSnapshot.QuotaPerUnit)
 }
 
-func TestHasModelBillingConfigRecognizesTaskBilling(t *testing.T) {
-	saved := map[string]string{}
-	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
-		saved[key] = value
-		return nil
-	}))
-	t.Cleanup(func() {
-		require.NoError(t, config.GlobalConfig.LoadFromDB(saved))
-	})
-
-	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
-		billing_setting.TaskBillingOptionKey: `{"task-only-model":{"version":1,"mode":"per_request"}}`,
-	}))
-	assert.True(t, HasModelBillingConfig("task-only-model"))
-}
-
 func TestModelPriceHelpersApplyUserModelRatioToRatioAndFixedPricing(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -212,31 +195,6 @@ func TestModelPriceHelpersApplyUserModelRatioToRatioAndFixedPricing(t *testing.T
 	require.True(t, ok)
 	assert.Equal(t, int(modelPrice*common.QuotaPerUnit*0.36), fixedPrice.Quota)
 	assert.True(t, fixedPrice.GroupRatioInfo.HasUserModelRatio)
-}
-
-func TestModelPriceHelperPerCallUsesReferenceVideoPrice(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	originalPrices := ratio_setting.ModelPrice2JSONString()
-	originalReferencePrices := ratio_setting.ReferenceVideoPrice2JSONString()
-	t.Cleanup(func() {
-		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(originalPrices))
-		require.NoError(t, ratio_setting.UpdateReferenceVideoPriceByJSONString(originalReferencePrices))
-	})
-	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"dual-price-video-model":0.1}`))
-	require.NoError(t, ratio_setting.UpdateReferenceVideoPriceByJSONString(`{"dual-price-video-model":0.2}`))
-
-	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
-	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(`{"reference_video":"https://example.com/ref.mp4"}`))
-	ctx.Request.Header.Set("Content-Type", "application/json")
-	priceData, err := ModelPriceHelperPerCall(ctx, &relaycommon.RelayInfo{
-		OriginModelName: "dual-price-video-model",
-		UserGroup:       "default",
-		UsingGroup:      "default",
-	})
-
-	require.NoError(t, err)
-	assert.Equal(t, 0.2, priceData.ModelPrice)
-	assert.Equal(t, int(0.2*common.QuotaPerUnit), priceData.Quota)
 }
 
 func TestFixedPricePreConsumeAndRealtimeRejection(t *testing.T) {

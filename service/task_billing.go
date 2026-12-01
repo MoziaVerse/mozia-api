@@ -26,13 +26,10 @@ import (
 func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model.Task) {
 	tokenName := c.GetString("token_name")
 	logContent := []*common.Message{common.NewMessage("Action {{action}}", map[string]any{"action": info.Action})}
-	if info.PriceData.TaskBillingMode != "" {
-		logContent = append(logContent, common.NewMessage(fmt.Sprintf("任务参数计费：%s", info.PriceData.TaskBillingMode)))
-	} else if common.StringsContains(constant.TaskPricePatches, info.OriginModelName) {
+	if common.StringsContains(constant.TaskPricePatches, info.OriginModelName) {
 		// 支持任务仅按次计费
 		logContent = append(logContent, common.NewMessage("Billed per request"))
-	}
-	if !common.StringsContains(constant.TaskPricePatches, info.OriginModelName) || info.PriceData.TaskBillingMode != "" {
+	} else {
 		var contents []string
 		if otherRatios := info.PriceData.OtherRatios(); len(otherRatios) > 0 {
 			for key, ra := range otherRatios {
@@ -50,9 +47,6 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 			logContent = append(logContent, common.NewMessage("Billing parameters: {{params}}", map[string]any{"params": strings.Join(contents, ", ")}))
 		}
 	}
-	if surcharge := info.PriceData.TaskBillingSurcharge; surcharge != nil {
-		logContent = append(logContent, common.NewMessage(fmt.Sprintf("附加费用：%s: %d 张，免费 %d 张，计费 %d 张，附加 %.2f", surcharge.Name, surcharge.Count, surcharge.FreeCount, surcharge.BillableCount, surcharge.Price)))
-	}
 	other := model.NewLogOther()
 	other.SetPublic("is_task", true)
 	other.SetPublic("request_path", c.Request.URL.Path)
@@ -60,17 +54,6 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 		other.SetPublic("task_sync", true)
 	}
 	other.SetPublic("model_price", info.PriceData.ModelPrice)
-	if info.PriceData.TaskBillingMode != "" {
-		other.SetPublic("task_billing_mode", info.PriceData.TaskBillingMode)
-		other.SetPublic("task_billing_version", info.PriceData.TaskBillingVersion)
-	}
-	if info.PriceData.TaskBillingSurcharge != nil {
-		other.SetPublic("task_billing_surcharge", info.PriceData.TaskBillingSurcharge)
-	}
-	if info.PriceData.TaskTokenPrice != nil {
-		other.SetPublic("task_token_price", info.PriceData.TaskTokenPrice)
-		other.SetPublic("task_token_quota_per_unit", info.PriceData.TaskTokenQuotaPerUnit)
-	}
 	if info.PriceData.ModelRatio > 0 {
 		other.SetPublic("model_ratio", info.PriceData.ModelRatio)
 	}
@@ -206,17 +189,6 @@ func taskBillingOther(task *model.Task) *model.LogOther {
 					common.SysError(common.LogText("task billing other ratio key rejected: %s", k))
 				}
 			}
-		}
-		if bc.TaskBillingMode != "" {
-			other.SetPublic("task_billing_mode", bc.TaskBillingMode)
-			other.SetPublic("task_billing_version", bc.TaskBillingVersion)
-		}
-		if bc.TaskBillingSurcharge != nil {
-			other.SetPublic("task_billing_surcharge", bc.TaskBillingSurcharge)
-		}
-		if bc.TaskTokenPrice != nil {
-			other.SetPublic("task_token_price", bc.TaskTokenPrice)
-			other.SetPublic("task_token_quota_per_unit", bc.TaskTokenQuotaPerUnit)
 		}
 		if snap := bc.TieredSnapshot; snap != nil {
 			other.SetPublic("billing_mode", "tiered_expr")
@@ -627,46 +599,6 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 		logger.LogError(ctx, fmt.Sprintf("序列化 reseller task usage 失败 task %s: %s", task.TaskID, err.Error()))
 	}
 	recalculateTaskQuota(ctx, task, actualQuota, reason, usageJSON, clamp)
-	return true
-}
-
-// RecalculateTaskQuotaByTokenPrice settles token_parametric tasks from the
-// provider's actual token count and the immutable request-selected unit price.
-func RecalculateTaskQuotaByTokenPrice(ctx context.Context, task *model.Task, totalTokens int) bool {
-	if task == nil || totalTokens <= 0 || task.PrivateData.BillingContext == nil {
-		return false
-	}
-	bc := task.PrivateData.BillingContext
-	if bc.TaskTokenPrice == nil || bc.TaskTokenPrice.UnitPrice <= 0 || bc.TaskTokenQuotaPerUnit <= 0 || bc.GroupRatio <= 0 {
-		logger.LogWarn(ctx, fmt.Sprintf("任务 %s 缺少完整的参数化 token 计费快照，保留预扣额度", task.TaskID))
-		return false
-	}
-	quotaPerUnit := bc.TaskTokenQuotaPerUnit
-	actualQuota := max(1, billingexpr.QuotaRound(float64(totalTokens)/1_000_000*bc.TaskTokenPrice.UnitPrice*quotaPerUnit*bc.GroupRatio))
-	reason := common.NewMessage(fmt.Sprintf(
-		"参数化 token 重算：tokens=%d, resolution=%s, referenceVideo=%t, unitPrice=%.6f, groupRatio=%.4f",
-		totalTokens,
-		bc.TaskTokenPrice.Resolution,
-		bc.TaskTokenPrice.ReferenceVideo,
-		bc.TaskTokenPrice.UnitPrice,
-		bc.GroupRatio,
-	))
-	usageJSON := ""
-	if encoded, err := common.Marshal(map[string]any{
-		"kind":            "task_token_parametric",
-		"total_tokens":    totalTokens,
-		"resolution":      bc.TaskTokenPrice.Resolution,
-		"reference_video": bc.TaskTokenPrice.ReferenceVideo,
-		"unit_price":      bc.TaskTokenPrice.UnitPrice,
-		"quota_per_unit":  quotaPerUnit,
-		"group_ratio":     bc.GroupRatio,
-		"actual_quota":    actualQuota,
-	}); err == nil {
-		usageJSON = string(encoded)
-	} else {
-		logger.LogError(ctx, fmt.Sprintf("序列化参数化 token 用量失败 task %s: %s", task.TaskID, err.Error()))
-	}
-	recalculateTaskQuota(ctx, task, actualQuota, reason, usageJSON)
 	return true
 }
 

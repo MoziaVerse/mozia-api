@@ -415,6 +415,15 @@ func migrateDB() error {
 	if err := MigrateMoziaLegacyWalletToGift(); err != nil {
 		return fmt.Errorf("migrate mozia legacy wallet to gift: %w", err)
 	}
+	if common.GetEnvOrDefaultBool("MOZIA_AUTO_MIGRATE_PLUGIN_CHANNELS", false) {
+		migrationResult, err := MigrateLegacyMoziaTaskPluginChannels(nil, false)
+		if err != nil {
+			return fmt.Errorf("auto-migrate mozia task plugin channels: %w", err)
+		}
+		if migrationResult.MigratedCount > 0 {
+			common.SysLog(fmt.Sprintf("migrated %d legacy Mozia task channels to type-61 task plugins", migrationResult.MigratedCount))
+		}
+	}
 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
 		if err := ensureSubscriptionPlanTableSQLite(); err != nil {
 			return err

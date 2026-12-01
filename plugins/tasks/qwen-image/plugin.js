@@ -8,25 +8,31 @@ export const meta = {
   },
   version: "1.0.0",
   author: { name: "Mozia" },
-  models: [
-    "qwen/qwen-image",
-    "qwen/qwen-image-edit",
-    "Qwen-Image-2512",
-    "Qwen-Image-Edit-2511",
-  ],
+  models: ["qwen/qwen-image", "qwen/qwen-image-edit", "Qwen-Image-2512", "Qwen-Image-Edit-2511"],
   fetchMode: "per_task",
   upstreams: ["vendor", "new_api"],
   usageSchema: {
     image_count: {
       type: "number",
       unit: "count",
-      description: { en: "Generated image count", zh: "生成图片张数" },
+      unitLabel: { en: "image", zh: "张", "zh-TW": "張" },
+      description: { en: "Image generation unit price", zh: "图片生成单价" },
+    },
+    input_images: {
+      type: "number",
+      unit: "count",
+      unitLabel: { en: "image", zh: "张", "zh-TW": "張" },
+      description: { en: "Input image unit price", zh: "输入图片单价" },
     },
   },
-  usageExamples: [{ label: "1 image", facts: { image_count: 1 } }],
+  usageExamples: [
+    { label: "1 image", facts: { image_count: 1, input_images: 0 } },
+    { label: "Edit with 2 reference images", facts: { image_count: 1, input_images: 2 } },
+  ],
   protocols: ["openai_image"],
 };
 
+const MAX_IMAGE_OUTPUTS = 128;
 const MAX_EDIT_REFERENCE_IMAGES = 8;
 
 const KNOWN_SCALAR_KEYS = [
@@ -151,7 +157,9 @@ function normalizeImageIntent(ctx) {
 
     if (raw.n !== undefined && raw.n !== null) {
       const n = parseStrictInteger(raw.n, "n");
-      if (n <= 0) throw new Error("n must be greater than zero");
+      if (n <= 0 || n > MAX_IMAGE_OUTPUTS) {
+        throw new Error("n must be between 1 and " + MAX_IMAGE_OUTPUTS);
+      }
       normalized.n = n;
     } else {
       normalized.n = 1;
@@ -232,7 +240,9 @@ function normalizeImageIntent(ctx) {
     const rawN = singleValue("n");
     if (rawN !== undefined && trimmed(rawN) !== "") {
       const n = parseStrictInteger(rawN, "n");
-      if (n <= 0) throw new Error("n must be greater than zero");
+      if (n <= 0 || n > MAX_IMAGE_OUTPUTS) {
+        throw new Error("n must be between 1 and " + MAX_IMAGE_OUTPUTS);
+      }
       normalized.n = n;
     } else {
       normalized.n = 1;
@@ -568,8 +578,12 @@ export function parseTaskResult(ctx, body) {
 
 export function extractUsage(ctx) {
   const req = plainObject(ctx && ctx.requestBody) || {};
-  const n = Number.isInteger(req.n) && req.n > 0 ? req.n : 1;
-  return { image_count: n };
+  const n = Number.isInteger(req.n) && req.n > 0 ? Math.min(req.n, MAX_IMAGE_OUTPUTS) : 1;
+  if (ctx && ctx.usagePurpose === "billing_ratios") {
+    return { image_count: n };
+  }
+  const inputImages = (Array.isArray(req.urls) ? req.urls.length : 0) + (Array.isArray(req.imageRefs) ? req.imageRefs.length : 0);
+  return { image_count: n, input_images: Math.min(inputImages, MAX_IMAGE_OUTPUTS) };
 }
 
 export function extractUsageOnSubmit(ctx, body) {

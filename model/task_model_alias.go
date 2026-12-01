@@ -96,6 +96,10 @@ func rebuildTaskAliasView() {
 	taskAliasViewPtr.Store(buildTaskAliasView(jsplugin.DefaultRegistry.Generation()))
 }
 
+func InvalidateTaskAliasView() {
+	taskAliasViewPtr.Store(nil)
+}
+
 type taskAliasDraft struct {
 	spellings []string
 	byPlugin  map[string]map[string]struct{}
@@ -180,22 +184,29 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 			declareds[declared] = struct{}{}
 		}
 
-		// Dedicated video task channels (Artsapi 206, MoziaH3 207, or task-plugin
-		// channels bound to them) allow operators to expose arbitrary model IDs in
-		// channel.Models without hardcoding every endpoint name in plugin.js.
+		// Dedicated task channels (Seedance 204, Artsapi 206, MoziaH3 207, or
+		// task-plugin channels bound to Mozia plugins) allow operators to expose
+		// arbitrary model IDs in channel.Models without hardcoding every endpoint
+		// name in plugin.js.
 		dedicatedKey := ""
 		switch channel.Type {
+		case constant.ChannelTypeMoziaSeedanceVideos:
+			dedicatedKey = "seedance"
 		case constant.ChannelTypeMoziaArtsapi:
 			dedicatedKey = "artsapi"
 		case constant.ChannelTypeMoziaH3:
 			dedicatedKey = "moziah3"
 		case constant.ChannelTypeTaskPlugin:
 			setting := channel.GetSetting()
-			switch {
-			case setting.BindsTaskPlugin("artsapi") && !setting.BindsTaskPlugin("moziah3"):
-				dedicatedKey = "artsapi"
-			case setting.BindsTaskPlugin("moziah3") && !setting.BindsTaskPlugin("artsapi"):
-				dedicatedKey = "moziah3"
+			for _, candidateKey := range []string{"seedance", "artsapi", "moziah3", "qwen-image"} {
+				if !setting.BindsTaskPlugin(candidateKey) {
+					continue
+				}
+				if dedicatedKey != "" {
+					dedicatedKey = ""
+					break
+				}
+				dedicatedKey = candidateKey
 			}
 		}
 		if dedicatedKey == "" || generation == nil {

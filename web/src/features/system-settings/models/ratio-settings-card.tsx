@@ -125,12 +125,9 @@ const createModelSchema = (t: Translate) =>
     ImageRatio: createJsonStringField(t),
     AudioRatio: createJsonStringField(t),
     AudioCompletionRatio: createJsonStringField(t),
-    VideoInputRatio: createJsonStringField(t),
-    ReferenceVideoPrice: createJsonStringField(t),
     ExposeRatioEnabled: z.boolean(),
     BillingMode: createJsonStringField(t),
     BillingExpr: createJsonStringField(t),
-    TaskBilling: createJsonStringField(t),
     OfficialPricing: createJsonStringField(t),
     PluginBillingExpr: createJsonStringField(t),
   })
@@ -238,12 +235,9 @@ export function RatioSettingsCard({
     AudioCompletionRatio: normalizeJsonString(
       modelDefaults.AudioCompletionRatio
     ),
-    VideoInputRatio: normalizeJsonString(modelDefaults.VideoInputRatio),
-    ReferenceVideoPrice: normalizeJsonString(modelDefaults.ReferenceVideoPrice),
     ExposeRatioEnabled: modelDefaults.ExposeRatioEnabled,
     BillingMode: normalizeJsonString(modelDefaults.BillingMode),
     BillingExpr: normalizeJsonString(modelDefaults.BillingExpr),
-    TaskBilling: normalizeJsonString(modelDefaults.TaskBilling),
     OfficialPricing: normalizeJsonString(modelDefaults.OfficialPricing),
     PluginBillingExpr: normalizeJsonString(modelDefaults.PluginBillingExpr),
   })
@@ -281,13 +275,8 @@ export function RatioSettingsCard({
       AudioCompletionRatio: formatJsonForTextarea(
         modelDefaults.AudioCompletionRatio
       ),
-      VideoInputRatio: formatJsonForTextarea(modelDefaults.VideoInputRatio),
-      ReferenceVideoPrice: formatJsonForTextarea(
-        modelDefaults.ReferenceVideoPrice
-      ),
       BillingMode: formatJsonForTextarea(modelDefaults.BillingMode),
       BillingExpr: formatJsonForTextarea(modelDefaults.BillingExpr),
-      TaskBilling: formatJsonForTextarea(modelDefaults.TaskBilling),
       OfficialPricing: formatJsonForTextarea(modelDefaults.OfficialPricing),
       PluginBillingExpr: formatJsonForTextarea(modelDefaults.PluginBillingExpr),
     },
@@ -321,14 +310,9 @@ export function RatioSettingsCard({
       AudioCompletionRatio: normalizeJsonString(
         modelDefaults.AudioCompletionRatio
       ),
-      VideoInputRatio: normalizeJsonString(modelDefaults.VideoInputRatio),
-      ReferenceVideoPrice: normalizeJsonString(
-        modelDefaults.ReferenceVideoPrice
-      ),
       ExposeRatioEnabled: modelDefaults.ExposeRatioEnabled,
       BillingMode: normalizeJsonString(modelDefaults.BillingMode),
       BillingExpr: normalizeJsonString(modelDefaults.BillingExpr),
-      TaskBilling: normalizeJsonString(modelDefaults.TaskBilling),
       OfficialPricing: normalizeJsonString(modelDefaults.OfficialPricing),
       PluginBillingExpr: normalizeJsonString(modelDefaults.PluginBillingExpr),
     }
@@ -346,13 +330,8 @@ export function RatioSettingsCard({
       AudioCompletionRatio: formatJsonForTextarea(
         modelDefaults.AudioCompletionRatio
       ),
-      VideoInputRatio: formatJsonForTextarea(modelDefaults.VideoInputRatio),
-      ReferenceVideoPrice: formatJsonForTextarea(
-        modelDefaults.ReferenceVideoPrice
-      ),
       BillingMode: formatJsonForTextarea(modelDefaults.BillingMode),
       BillingExpr: formatJsonForTextarea(modelDefaults.BillingExpr),
-      TaskBilling: formatJsonForTextarea(modelDefaults.TaskBilling),
       OfficialPricing: formatJsonForTextarea(modelDefaults.OfficialPricing),
       PluginBillingExpr: formatJsonForTextarea(modelDefaults.PluginBillingExpr),
     })
@@ -396,12 +375,9 @@ export function RatioSettingsCard({
         ImageRatio: normalizeJsonString(values.ImageRatio),
         AudioRatio: normalizeJsonString(values.AudioRatio),
         AudioCompletionRatio: normalizeJsonString(values.AudioCompletionRatio),
-        VideoInputRatio: normalizeJsonString(values.VideoInputRatio),
-        ReferenceVideoPrice: normalizeJsonString(values.ReferenceVideoPrice),
         ExposeRatioEnabled: values.ExposeRatioEnabled,
         BillingMode: normalizeJsonString(values.BillingMode),
         BillingExpr: normalizeJsonString(values.BillingExpr),
-        TaskBilling: normalizeJsonString(values.TaskBilling),
         OfficialPricing: normalizeJsonString(values.OfficialPricing),
         PluginBillingExpr: normalizeJsonString(values.PluginBillingExpr),
       }
@@ -413,20 +389,7 @@ export function RatioSettingsCard({
           pricingOptions(modelNormalizedDefaults.current),
           pricingOptions(normalized)
         )
-        const extraOptionKeys: Array<
-          [
-            (
-              | 'VideoInputRatio'
-              | 'ReferenceVideoPrice'
-              | 'TaskBilling'
-              | 'OfficialPricing'
-            ),
-            string,
-          ]
-        > = [
-          ['VideoInputRatio', 'VideoInputRatio'],
-          ['ReferenceVideoPrice', 'ReferenceVideoPrice'],
-          ['TaskBilling', 'billing_setting.task_billing'],
+        const extraOptionKeys: Array<['OfficialPricing', string]> = [
           ['OfficialPricing', 'billing_setting.official_pricing'],
         ]
         const extraUpdates = extraOptionKeys.filter(

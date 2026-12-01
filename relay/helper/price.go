@@ -268,11 +268,6 @@ func ModelPriceHelperPerCall(c *gin.Context, info *relaycommon.RelayInfo) (hostt
 			}
 		}
 	}
-	if usePrice && relaycommon.TaskRequestHasReferenceVideo(c) {
-		if referenceVideoPrice, ok := ratio_setting.GetReferenceVideoPrice(info.OriginModelName); ok {
-			modelPrice = referenceVideoPrice
-		}
-	}
 
 	var quota int
 	freeModel := false
@@ -321,9 +316,6 @@ func HasModelBillingConfig(modelName string) bool {
 		return true
 	}
 	if _, ok, _ := ratio_setting.GetModelRatio(modelName); ok {
-		return true
-	}
-	if _, ok := billing_setting.GetTaskBilling(modelName); ok {
 		return true
 	}
 	if billing_setting.GetBillingMode(modelName) != billing_setting.BillingModeTieredExpr {

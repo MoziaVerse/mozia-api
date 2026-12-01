@@ -538,14 +538,25 @@ func (d *pluginRouteDispatcher) handOffVolcengineSubmit(c *gin.Context) {
 	}
 	if err := common.UnmarshalBodyReusable(c, &payload); err == nil && strings.TrimSpace(payload.Model) != "" && model.DB != nil {
 		modelName := strings.TrimSpace(payload.Model)
-		artsapiChannelIDs := model.DB.Model(&model.Channel{}).
-			Select("id").
-			Where("type = ? AND status = ?", constant.ChannelTypeMoziaArtsapi, common.ChannelStatusEnabled)
-		var count int64
-		if dbErr := model.DB.Model(&model.Ability{}).
-			Where("model = ? AND enabled = ? AND channel_id IN (?)", modelName, true, artsapiChannelIDs).
-			Count(&count).Error; dbErr == nil && count > 0 {
-			return
+		var candidates []model.Channel
+		if dbErr := model.DB.Model(&model.Channel{}).
+			Select("id", "type", "setting").
+			Where("status = ? AND type IN ?", common.ChannelStatusEnabled, []int{constant.ChannelTypeMoziaArtsapi, constant.ChannelTypeTaskPlugin}).
+			Find(&candidates).Error; dbErr == nil {
+			artsapiChannelIDs := make([]int, 0, len(candidates))
+			for i := range candidates {
+				if candidates[i].Type == constant.ChannelTypeMoziaArtsapi || candidates[i].GetSetting().BindsTaskPlugin("artsapi") {
+					artsapiChannelIDs = append(artsapiChannelIDs, candidates[i].Id)
+				}
+			}
+			if len(artsapiChannelIDs) > 0 {
+				var count int64
+				if countErr := model.DB.Model(&model.Ability{}).
+					Where("model = ? AND enabled = ? AND channel_id IN ?", modelName, true, artsapiChannelIDs).
+					Count(&count).Error; countErr == nil && count > 0 {
+					return
+				}
+			}
 		}
 	}
 	d.dispatch(c)

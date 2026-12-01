@@ -35,11 +35,8 @@ var completionRatioMetaOptionKeys = []string{
 	"ImageRatio",
 	"AudioRatio",
 	"AudioCompletionRatio",
-	"VideoInputRatio",
-	"ReferenceVideoPrice",
 	billing_setting.BillingModeOptionKey,
 	billing_setting.BillingExprOptionKey,
-	billing_setting.TaskBillingOptionKey,
 	billing_setting.OfficialPricingOptionKey,
 }
 
@@ -169,8 +166,6 @@ func UpdateModelPricingOption(c *gin.Context) {
 
 func validateModelPricingOptionValue(key, value string) error {
 	switch key {
-	case billing_setting.TaskBillingOptionKey:
-		return billing_setting.ValidateTaskBillingJSONString(value)
 	case billing_setting.BillingModeOptionKey:
 		return billing_setting.ValidateBillingModeJSONString(value)
 	case billing_setting.BillingExprOptionKey:
@@ -211,9 +206,6 @@ func validateModelPricingOptionValue(key, value string) error {
 		}
 		if math.IsNaN(number) || math.IsInf(number, 0) || number < 0 {
 			return fmt.Errorf("price or ratio for model %q must be non-negative", modelName)
-		}
-		if key == "VideoInputRatio" && number == 0 {
-			return fmt.Errorf("reference video ratio for model %q must be positive", modelName)
 		}
 	}
 	return nil
@@ -514,37 +506,10 @@ func UpdateOption(c *gin.Context) {
 			common.ApiErrorT(c, "Failed to set the audio completion ratio: {{error}}", map[string]any{"error": err.Error()})
 			return
 		}
-	case "VideoInputRatio":
-		err = ratio_setting.UpdateVideoInputRatioByJSONString(option.Value.(string))
-		if err != nil {
-			c.JSON(http.StatusOK, gin.H{
-				"success": false,
-				"message": "参考视频倍率设置失败: " + err.Error(),
-			})
-			return
-		}
-	case "ReferenceVideoPrice":
-		err = ratio_setting.UpdateReferenceVideoPriceByJSONString(option.Value.(string))
-		if err != nil {
-			c.JSON(http.StatusOK, gin.H{
-				"success": false,
-				"message": "参考视频单价设置失败: " + err.Error(),
-			})
-			return
-		}
 	case "CreateCacheRatio":
 		err = ratio_setting.UpdateCreateCacheRatioByJSONString(option.Value.(string))
 		if err != nil {
 			common.ApiErrorT(c, "Failed to set the cache creation ratio: {{error}}", map[string]any{"error": err.Error()})
-			return
-		}
-	case billing_setting.TaskBillingOptionKey:
-		err = billing_setting.ValidateTaskBillingJSONString(option.Value.(string))
-		if err != nil {
-			c.JSON(http.StatusOK, gin.H{
-				"success": false,
-				"message": "任务参数计费配置失败: " + err.Error(),
-			})
 			return
 		}
 	case billing_setting.OfficialPricingOptionKey:

@@ -76,12 +76,9 @@ type BaseModelFormValues = {
   ImageRatio: string
   AudioRatio: string
   AudioCompletionRatio: string
-  VideoInputRatio?: string
-  ReferenceVideoPrice?: string
   ExposeRatioEnabled: boolean
   BillingMode: string
   BillingExpr: string
-  TaskBilling?: string
   OfficialPricing?: string
   PluginBillingExpr: string
 }
@@ -107,9 +104,6 @@ type ModelJsonFieldName =
   | 'ImageRatio'
   | 'AudioRatio'
   | 'AudioCompletionRatio'
-  | 'VideoInputRatio'
-  | 'ReferenceVideoPrice'
-  | 'TaskBilling'
   | 'OfficialPricing'
 
 const modelJsonFields: Array<{
@@ -162,24 +156,6 @@ const modelJsonFields: Array<{
     descriptionKey: 'Ratio applied to audio completions for streaming models.',
   },
   {
-    name: 'VideoInputRatio',
-    labelKey: 'Reference video token ratio',
-    descriptionKey:
-      'JSON map of model → multiplier applied when a request includes reference video input.',
-  },
-  {
-    name: 'ReferenceVideoPrice',
-    labelKey: 'Reference video price',
-    descriptionKey:
-      'JSON map of model → USD surcharge or price for reference video tasks.',
-  },
-  {
-    name: 'TaskBilling',
-    labelKey: 'Task parameter billing',
-    descriptionKey:
-      'JSON map of model → task parameter billing rule (per-second, multi-parameter, or token-parametric).',
-  },
-  {
     name: 'OfficialPricing',
     labelKey: 'Official pricing comparison',
     descriptionKey:
@@ -219,12 +195,7 @@ function ModelJsonTextareaField(props: {
   )
 }
 
-const extraJsonFieldNames = [
-  'VideoInputRatio',
-  'ReferenceVideoPrice',
-  'TaskBilling',
-  'OfficialPricing',
-] as const
+const extraJsonFieldNames = ['OfficialPricing'] as const
 
 function ModelRatioFormComponent<
   TValues extends BaseModelFormValues = BaseModelFormValues,
@@ -356,19 +327,6 @@ function ModelRatioFormComponent<
       BillingMode: formatJsonForTextarea(savedValues.BillingMode),
       BillingExpr: formatJsonForTextarea(savedValues.BillingExpr),
       PluginBillingExpr: formatJsonForTextarea(savedValues.PluginBillingExpr),
-    }
-    if (savedValues.VideoInputRatio !== undefined) {
-      nextValues.VideoInputRatio = formatJsonForTextarea(
-        savedValues.VideoInputRatio
-      )
-    }
-    if (savedValues.ReferenceVideoPrice !== undefined) {
-      nextValues.ReferenceVideoPrice = formatJsonForTextarea(
-        savedValues.ReferenceVideoPrice
-      )
-    }
-    if (savedValues.TaskBilling !== undefined) {
-      nextValues.TaskBilling = formatJsonForTextarea(savedValues.TaskBilling)
     }
     if (savedValues.OfficialPricing !== undefined) {
       nextValues.OfficialPricing = formatJsonForTextarea(

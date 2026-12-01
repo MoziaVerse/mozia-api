@@ -29,6 +29,7 @@ import type { AuthUser } from '@/stores/auth-store'
 
 import { MoziaQuotaPolicySection } from './model-quota-policy-section'
 import { MoziaOperationsPermissionsSection } from './operations-permissions-section'
+import { MoziaTaskPluginChannelMigrationSection } from './task-plugin-channel-migration-section'
 import { MoziaUserModelRatioSection } from './user-model-ratio-section'
 import { MoziaWalletBalancesSection } from './wallet-balances-section'
 
@@ -54,6 +55,11 @@ const MOZIA_SETTINGS_SECTIONS = [
     id: 'user-model-ratios',
     titleKey: 'User Billing Ratios',
     build: () => createElement(MoziaUserModelRatioSection),
+  },
+  {
+    id: 'task-plugin-channels',
+    titleKey: 'Task Plugin Channel Migration',
+    build: () => createElement(MoziaTaskPluginChannelMigrationSection),
   },
 ] as const
 
@@ -101,6 +107,10 @@ export function canAccessMoziaSettingsSection(
     ],
     'user-model-ratios': [
       ADMIN_PERMISSION_RESOURCES.USER_RATIO,
+      ADMIN_PERMISSION_ACTIONS.READ,
+    ],
+    'task-plugin-channels': [
+      ADMIN_PERMISSION_RESOURCES.CHANNEL,
       ADMIN_PERMISSION_ACTIONS.READ,
     ],
   }

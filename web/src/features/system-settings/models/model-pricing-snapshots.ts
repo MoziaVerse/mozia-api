@@ -31,12 +31,8 @@ export type ModelPricingSnapshotInput = {
   imageRatio: string
   audioRatio: string
   audioCompletionRatio: string
-  videoInputRatio?: string
-  referenceVideoPrice?: string
   billingMode: string
   billingExpr: string
-  taskBilling?: string
-  officialPricing?: string
   pluginBillingExpr?: string
 }
 
@@ -51,13 +47,9 @@ export type ModelPricingSnapshot = {
   imageRatio?: string
   audioRatio?: string
   audioCompletionRatio?: string
-  videoInputRatio?: string
-  referenceVideoPrice?: string
   billingMode?: string
   billingExpr?: string
   requestRuleExpr?: string
-  taskBilling?: string
-  officialPricing?: string
   hasConflict: boolean
 }
 
@@ -72,32 +64,9 @@ export type ModelRow = ModelPricingSnapshot & {
 export const hasPricingValue = (value?: string) =>
   value !== undefined && value !== ''
 
-type TaskBillingRuleSummary = {
-  mode?: string
-  surcharge?: {
-    free_count?: number
-    unit_price?: number
-  }
-  token_prices?: {
-    values?: Record<string, unknown>
-  }
-}
-
-const getTaskBillingRuleSummary = (
-  taskBilling?: string
-): TaskBillingRuleSummary =>
-  safeJsonParse<TaskBillingRuleSummary>(taskBilling || '', {
-    fallback: {},
-    context: 'task parameter billing summary',
-    silent: true,
-  })
-
 export const isBasePricingUnset = (snapshot?: ModelPricingSnapshot) =>
   !snapshot ||
   (snapshot.billingMode !== 'tiered_expr' &&
-    snapshot.billingMode !== 'per_second' &&
-    snapshot.billingMode !== 'parametric' &&
-    snapshot.billingMode !== 'token_parametric' &&
     !hasPricingValue(snapshot.price) &&
     !hasPricingValue(snapshot.ratio))
 
@@ -115,26 +84,9 @@ const ratioToPrice = (ratio?: string, denominator?: string) => {
 }
 
 export const getModeLabel = (mode?: string) => {
-  if (mode === 'token_parametric') return 'Multi-parameter Token'
-  if (mode === 'per_second') return 'Per-second'
-  if (mode === 'parametric') return 'Multi-parameter'
   if (mode === 'per-request') return 'Per-request (deprecated)'
   if (mode === 'tiered_expr') return 'Expression'
   return 'Per-token (deprecated)'
-}
-
-export const getModeVariant = (
-  mode?: string
-): 'warning' | 'info' | 'success' => {
-  if (
-    mode === 'per_second' ||
-    mode === 'parametric' ||
-    mode === 'token_parametric'
-  )
-    return 'warning'
-  if (mode === 'per-request') return 'warning'
-  if (mode === 'tiered_expr') return 'info'
-  return 'success'
 }
 
 const getExpressionSummary = (
@@ -156,27 +108,7 @@ export const getPriceSummary = (
     return getExpressionSummary(row, t)
   }
   if (row.billingMode === 'per-request') {
-    if (!row.price) return t('Unset price')
-    return row.referenceVideoPrice
-      ? `$${row.price} / ${t('request')} · ${t('Reference video')} $${row.referenceVideoPrice}`
-      : `$${row.price} / ${t('request')}`
-  }
-  if (row.billingMode === 'token_parametric') {
-    const count = Object.keys(
-      getTaskBillingRuleSummary(row.taskBilling).token_prices?.values || {}
-    ).length
-    return `${t('Multi-parameter Token')} · ${count}`
-  }
-  if (row.billingMode === 'per_second' || row.billingMode === 'parametric') {
-    if (!row.price) return t('Unset price')
-    const rule = getTaskBillingRuleSummary(row.taskBilling)
-    const baseSummary =
-      rule.mode === 'per_second'
-        ? `$${row.price} / ${t('second')}`
-        : `$${row.price} / ${t('parameter')}`
-    return row.referenceVideoPrice
-      ? `${baseSummary} · ${t('Reference video')} $${row.referenceVideoPrice}`
-      : baseSummary
+    return row.price ? `$${row.price} / ${t('request')}` : t('Unset price')
   }
 
   const inputPrice = ratioToPrice(row.ratio)
@@ -197,26 +129,11 @@ export const getPriceDetail = (
   if (row.billingMode === 'per-request') {
     return t('Fixed request price')
   }
-  if (row.billingMode === 'token_parametric') {
-    return t('USD price per 1M tokens.')
-  }
-  if (row.billingMode === 'per_second' || row.billingMode === 'parametric') {
-    const surcharge = getTaskBillingRuleSummary(row.taskBilling).surcharge
-    if (
-      typeof surcharge?.free_count === 'number' &&
-      typeof surcharge.unit_price === 'number'
-    ) {
-      return `${surcharge.free_count} ${t('free items')} · $${surcharge.unit_price} / ${t('additional item')}`
-    }
-    return t('Task parameter billing')
-  }
 
   const inputPrice = ratioToPrice(row.ratio)
   if (!inputPrice) return t('No base input price')
 
   const details = [
-    row.videoInputRatio &&
-      `${t('Reference video')} $${ratioToPrice(row.videoInputRatio, inputPrice)}`,
     row.completionRatio &&
       `${t('Output')} $${ratioToPrice(row.completionRatio, inputPrice)}`,
     row.cacheRatio &&
@@ -239,12 +156,8 @@ export const buildModelSnapshots = ({
   imageRatio,
   audioRatio,
   audioCompletionRatio,
-  videoInputRatio = '{}',
-  referenceVideoPrice = '{}',
   billingMode,
   billingExpr,
-  taskBilling = '{}',
-  officialPricing = '{}',
   pluginBillingExpr = '{}',
 }: ModelPricingSnapshotInput): ModelPricingSnapshot[] => {
   const priceMap = safeJsonParse<Record<string, number>>(modelPrice, {
@@ -279,14 +192,6 @@ export const buildModelSnapshots = ({
     audioCompletionRatio,
     { fallback: {}, context: 'audio completion ratios' }
   )
-  const videoInputMap = safeJsonParse<Record<string, number>>(videoInputRatio, {
-    fallback: {},
-    context: 'reference video input ratios',
-  })
-  const referenceVideoPriceMap = safeJsonParse<Record<string, number>>(
-    referenceVideoPrice,
-    { fallback: {}, context: 'reference video prices' }
-  )
   const billingModeMap = safeJsonParse<Record<string, string>>(billingMode, {
     fallback: {},
     context: 'billing mode',
@@ -295,20 +200,6 @@ export const buildModelSnapshots = ({
     fallback: {},
     context: 'billing expression',
   })
-  const taskBillingMap = safeJsonParse<Record<string, TaskBillingRuleSummary>>(
-    taskBilling,
-    {
-      fallback: {},
-      context: 'task parameter billing',
-    }
-  )
-  const officialPricingMap = safeJsonParse<Record<string, unknown>>(
-    officialPricing,
-    {
-      fallback: {},
-      context: 'official pricing display',
-    }
-  )
 
   const pluginExprMap = safeJsonParse<Record<string, string>>(
     pluginBillingExpr,
@@ -334,12 +225,8 @@ export const buildModelSnapshots = ({
     ...Object.keys(imageMap),
     ...Object.keys(audioMap),
     ...Object.keys(audioCompletionMap),
-    ...Object.keys(videoInputMap),
-    ...Object.keys(referenceVideoPriceMap),
     ...Object.keys(billingModeMap),
     ...Object.keys(billingExprMap),
-    ...Object.keys(taskBillingMap),
-    ...Object.keys(officialPricingMap),
   ])
 
   return [...modelNames].map((name) => {
@@ -351,38 +238,8 @@ export const buildModelSnapshots = ({
     const image = imageMap[name]?.toString() || ''
     const audio = audioMap[name]?.toString() || ''
     const audioCompletion = audioCompletionMap[name]?.toString() || ''
-    const videoInput = videoInputMap[name]?.toString() || ''
-    const referenceVideo = referenceVideoPriceMap[name]?.toString() || ''
-    const officialPricingForModel = officialPricingMap[name]
-      ? JSON.stringify(officialPricingMap[name], null, 2)
-      : ''
 
     const modeForModel = billingModeMap[name]
-    const taskBillingRule = taskBillingMap[name]
-    if (taskBillingRule) {
-      const taskMode =
-        taskBillingRule.mode === 'per_second' ||
-        taskBillingRule.mode === 'token_parametric'
-          ? taskBillingRule.mode
-          : 'parametric'
-      return {
-        name,
-        billingMode: taskMode,
-        taskBilling: JSON.stringify(taskBillingRule, null, 2),
-        price,
-        ratio,
-        cacheRatio: cache,
-        createCacheRatio: createCache,
-        completionRatio: completion,
-        imageRatio: image,
-        audioRatio: audio,
-        audioCompletionRatio: audioCompletion,
-        videoInputRatio: videoInput,
-        referenceVideoPrice: referenceVideo,
-        officialPricing: officialPricingForModel,
-        hasConflict: false,
-      }
-    }
     if (modeForModel === 'tiered_expr') {
       const fullExpr = billingExprMap[name] || ''
       const { billingExpr: pureExpr, requestRuleExpr } =
@@ -401,9 +258,6 @@ export const buildModelSnapshots = ({
         imageRatio: image,
         audioRatio: audio,
         audioCompletionRatio: audioCompletion,
-        videoInputRatio: videoInput,
-        referenceVideoPrice: referenceVideo,
-        officialPricing: officialPricingForModel,
         hasConflict: false,
       }
     }
@@ -419,9 +273,6 @@ export const buildModelSnapshots = ({
       imageRatio: image,
       audioRatio: audio,
       audioCompletionRatio: audioCompletion,
-      videoInputRatio: videoInput,
-      referenceVideoPrice: referenceVideo,
-      officialPricing: officialPricingForModel,
       billingMode: price !== '' ? 'per-request' : 'per-token',
       hasConflict:
         price !== '' &&
@@ -431,8 +282,7 @@ export const buildModelSnapshots = ({
           createCache !== '' ||
           image !== '' ||
           audio !== '' ||
-          audioCompletion !== '' ||
-          videoInput !== ''),
+          audioCompletion !== ''),
     }
   })
 }
@@ -448,13 +298,9 @@ export const getSnapshotSignature = (snapshot?: ModelPricingSnapshot) => {
     imageRatio: snapshot.imageRatio || '',
     audioRatio: snapshot.audioRatio || '',
     audioCompletionRatio: snapshot.audioCompletionRatio || '',
-    videoInputRatio: snapshot.videoInputRatio || '',
-    referenceVideoPrice: snapshot.referenceVideoPrice || '',
     billingMode: snapshot.billingMode || 'per-token',
     billingExpr: snapshot.billingExpr || '',
     requestRuleExpr: snapshot.requestRuleExpr || '',
-    taskBilling: snapshot.taskBilling || '',
-    officialPricing: snapshot.officialPricing || '',
     pluginBillingExpr: Object.entries(snapshot.pluginBillingExpr ?? {}).sort(
       ([a], [b]) => a.localeCompare(b)
     ),

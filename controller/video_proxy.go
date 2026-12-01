@@ -240,21 +240,26 @@ func buildNonPluginVideoContentRequest(c *gin.Context, task *model.Task) *relayc
 					Credentialless: false,
 				}
 			}
-		case constant.ChannelTypeMoziaSeedanceVideos, constant.ChannelTypeMoziaH3:
-			videoURL, fromChannelBase := resolveMoziaVideoContentURL(channel.Type, baseURL, task)
-			if fromChannelBase {
-				return &relaychannel.TaskContentRequest{
-					URL:            videoURL,
-					Method:         c.Request.Method,
-					Headers:        map[string]string{"Authorization": "Bearer " + channel.Key},
-					Credentialless: false,
+		default:
+			setting := channel.GetSetting()
+			if channel.Type == constant.ChannelTypeMoziaSeedanceVideos ||
+				channel.Type == constant.ChannelTypeMoziaH3 ||
+				(channel.Type == constant.ChannelTypeTaskPlugin && (setting.BindsTaskPlugin("seedance") || setting.BindsTaskPlugin("moziah3"))) {
+				videoURL, fromChannelBase := resolveMoziaVideoContentURL(channel.Type, baseURL, task)
+				if fromChannelBase {
+					return &relaychannel.TaskContentRequest{
+						URL:            videoURL,
+						Method:         c.Request.Method,
+						Headers:        map[string]string{"Authorization": "Bearer " + channel.Key},
+						Credentialless: false,
+					}
 				}
-			}
-			if videoURL != "" {
-				return &relaychannel.TaskContentRequest{
-					URL:            videoURL,
-					Method:         c.Request.Method,
-					Credentialless: true,
+				if videoURL != "" {
+					return &relaychannel.TaskContentRequest{
+						URL:            videoURL,
+						Method:         c.Request.Method,
+						Credentialless: true,
+					}
 				}
 			}
 		}
@@ -377,7 +382,8 @@ func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.T
 	setting := channel.GetSetting()
 	proxy := strings.TrimSpace(setting.Proxy)
 	isMoziaVideoChannel := channel.Type == constant.ChannelTypeMoziaSeedanceVideos ||
-		channel.Type == constant.ChannelTypeMoziaH3
+		channel.Type == constant.ChannelTypeMoziaH3 ||
+		(channel.Type == constant.ChannelTypeTaskPlugin && (setting.BindsTaskPlugin("seedance") || setting.BindsTaskPlugin("moziah3")))
 	var trustedOrigin *url.URL
 	if (taskHasPluginExecution(task) || isMoziaVideoChannel) && !descriptor.Credentialless {
 		baseURL := channel.GetBaseURL()

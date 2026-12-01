@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/QuantumNous/new-api/pkg/taskbilling"
 	"github.com/shopspring/decimal"
 )
 
@@ -39,11 +38,6 @@ type PriceData struct {
 	AudioRatio            float64
 	AudioCompletionRatio  float64
 	otherRatios           map[string]float64
-	TaskBillingSurcharge  *taskbilling.SurchargeResult
-	TaskTokenPrice        *taskbilling.TokenPriceResult
-	TaskTokenQuotaPerUnit float64
-	TaskBillingMode       string
-	TaskBillingVersion    int
 	UsePrice              bool
 	Quota                 int // 按次计费的最终额度（MJ / Task）
 	QuotaToPreConsume     int // 按量计费的预消耗额度

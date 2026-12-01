@@ -574,4 +574,11 @@ func SetMoziaManagerRouter(router *gin.Engine) {
 		modelPricingRoute.PUT("/channel-costs", middleware.RequirePermission(authz.ModelPricingWrite), controller.UpsertChannelCostPricing)
 		modelPricingRoute.DELETE("/channel-costs/:id", middleware.RequirePermission(authz.ModelPricingWrite), controller.DeleteChannelCostPricing)
 	}
+
+	moziaChannelRoute := moziaRouter.Group("/channels")
+	moziaChannelRoute.Use(middleware.AdminAuth())
+	{
+		moziaChannelRoute.GET("/migrate-task-plugins", middleware.RequirePermission(authz.ChannelRead), controller.PreviewMoziaTaskPluginChannelMigration)
+		moziaChannelRoute.POST("/migrate-task-plugins", middleware.RequirePermission(authz.ChannelWrite), controller.MigrateMoziaTaskPluginChannels)
+	}
 }

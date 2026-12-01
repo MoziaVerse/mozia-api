@@ -71,7 +71,7 @@ function parseErrorMessage(rawText, status) {
         }
         if (typeof obj.message === "string" && trimmed(obj.message)) return trimmed(obj.message);
       }
-    } catch (_) {
+    } catch (e) {
       // Plain-text upstream error body.
     }
     return text.slice(0, 1024);

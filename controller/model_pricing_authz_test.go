@@ -38,9 +38,7 @@ func TestGetModelPricingOptionsExposesOnlyPricingKeys(t *testing.T) {
 	common.OptionMapRWMutex.Lock()
 	original := common.OptionMap
 	common.OptionMap = map[string]string{
-		"ModelPrice":          `{ "gpt-test": 1 }`,
-		"VideoInputRatio":     `{ "video-test": 0.6 }`,
-		"ReferenceVideoPrice": `{ "video-test": 0.08 }`,
+		"ModelPrice": `{ "gpt-test": 1 }`,
 		billing_setting.OfficialPricingOptionKey: `{
 			"video-test": {
 				"currency": "USD",
@@ -51,7 +49,6 @@ func TestGetModelPricingOptionsExposesOnlyPricingKeys(t *testing.T) {
 		}`,
 		"billing_setting.billing_mode": `{ "tiered-test": "tiered_expr" }`,
 		"billing_setting.billing_expr": `{ "tiered-test": "tier(\"base\", p * 1.5 + c * 6)" }`,
-		"billing_setting.task_billing": `{ "video-test": { "version": 1, "mode": "per_request" } }`,
 		"SMTPToken":                    "must-not-leak",
 	}
 	common.OptionMapRWMutex.Unlock()
@@ -80,9 +77,7 @@ func TestGetModelPricingOptionsExposesOnlyPricingKeys(t *testing.T) {
 		values[option.Key] = option.Value
 	}
 	for key, expected := range map[string]string{
-		"billing_setting.task_billing": `{ "video-test": { "version": 1, "mode": "per_request" } }`,
-		"VideoInputRatio":              `{ "video-test": 0.6 }`,
-		"ReferenceVideoPrice":          `{ "video-test": 0.08 }`,
+		"ModelPrice":                   `{ "gpt-test": 1 }`,
 		"billing_setting.billing_mode": `{ "tiered-test": "tiered_expr" }`,
 		"billing_setting.billing_expr": `{ "tiered-test": "tier(\"base\", p * 1.5 + c * 6)" }`,
 	} {
@@ -115,8 +110,6 @@ func TestUpdateModelPricingOptionRejectsInvalidBillingExpression(t *testing.T) {
 
 func TestValidateModelPricingOptionValue(t *testing.T) {
 	assert.NoError(t, validateModelPricingOptionValue("ModelPrice", `{"video-model":0.9}`))
-	assert.NoError(t, validateModelPricingOptionValue("VideoInputRatio", `{"video-model":1.5}`))
-	assert.Error(t, validateModelPricingOptionValue("VideoInputRatio", `{"video-model":0}`))
 	assert.Error(t, validateModelPricingOptionValue("ModelRatio", `{"video-model":-1}`))
 	assert.Error(t, validateModelPricingOptionValue(billing_setting.BillingExprOptionKey, `{"video-model":"p *"}`))
 	assert.Error(t, validateModelPricingOptionValue(billing_setting.OfficialPricingOptionKey, `{}`))

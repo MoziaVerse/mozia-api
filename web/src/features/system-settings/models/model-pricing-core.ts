@@ -51,21 +51,13 @@ export const createModelPricingSchema = (t: (key: string) => string) =>
     imageRatio: z.string().optional(),
     audioRatio: z.string().optional(),
     audioCompletionRatio: z.string().optional(),
-    videoInputRatio: z.string().optional(),
-    referenceVideoPrice: z.string().optional(),
   })
 
 export type ModelPricingFormValues = z.infer<
   ReturnType<typeof createModelPricingSchema>
 >
 
-export type PricingMode =
-  | 'per-token'
-  | 'per-request'
-  | 'tiered_expr'
-  | 'per_second'
-  | 'parametric'
-  | 'token_parametric'
+export type PricingMode = 'per-token' | 'per-request' | 'tiered_expr'
 
 export type LaneKey =
   | 'completion'
@@ -74,7 +66,6 @@ export type LaneKey =
   | 'image'
   | 'audioInput'
   | 'audioOutput'
-  | 'videoInput'
 
 export type ModelRatioData = {
   pluginBillingExpr?: Record<string, string>
@@ -87,13 +78,9 @@ export type ModelRatioData = {
   imageRatio?: string
   audioRatio?: string
   audioCompletionRatio?: string
-  videoInputRatio?: string
-  referenceVideoPrice?: string
   billingMode?: PricingMode
   billingExpr?: string
   requestRuleExpr?: string
-  taskBilling?: string
-  officialPricing?: string
 }
 
 export function usesTaskModelPricing(
@@ -144,7 +131,6 @@ export const EMPTY_LANE_PRICES: Record<LaneKey, string> = {
   image: '',
   audioInput: '',
   audioOutput: '',
-  videoInput: '',
 }
 
 export const EMPTY_LANE_ENABLED: Record<LaneKey, boolean> = {
@@ -154,7 +140,6 @@ export const EMPTY_LANE_ENABLED: Record<LaneKey, boolean> = {
   image: false,
   audioInput: false,
   audioOutput: false,
-  videoInput: false,
 }
 
 export const ratioFieldByLane: Record<LaneKey, keyof ModelPricingFormValues> = {
@@ -164,7 +149,6 @@ export const ratioFieldByLane: Record<LaneKey, keyof ModelPricingFormValues> = {
   image: 'imageRatio',
   audioInput: 'audioRatio',
   audioOutput: 'audioCompletionRatio',
-  videoInput: 'videoInputRatio',
 }
 
 export const laneConfigs: Array<{
@@ -208,13 +192,6 @@ export const laneConfigs: Array<{
     titleKey: 'Audio output price',
     descriptionKey: 'Token price for audio output.',
     placeholder: '15.11',
-  },
-  {
-    key: 'videoInput',
-    titleKey: 'Reference video token price',
-    descriptionKey:
-      'Token price used when the video generation request includes a reference video.',
-    placeholder: '28',
   },
 ]
 
@@ -265,7 +242,6 @@ export function createInitialLaneState(data?: ModelRatioData | null) {
     image: deriveLanePrice(data.imageRatio, promptPrice),
     audioInput: audioInputPrice,
     audioOutput: deriveLanePrice(data.audioCompletionRatio, audioInputPrice),
-    videoInput: deriveLanePrice(data.videoInputRatio, promptPrice),
   }
 
   return {
@@ -278,7 +254,6 @@ export function createInitialLaneState(data?: ModelRatioData | null) {
       image: hasValue(data.imageRatio),
       audioInput: hasValue(data.audioRatio),
       audioOutput: hasValue(data.audioCompletionRatio),
-      videoInput: hasValue(data.videoInputRatio),
     },
   }
 }
@@ -321,46 +296,7 @@ export function buildPreviewRows(
           ? formatPricingAmount(values.price, currency)
           : t('Empty'),
       },
-      ...(hasValue(values.referenceVideoPrice)
-        ? [
-            {
-              key: 'referenceVideoPrice',
-              label: t('Reference video price'),
-              value: formatPricingAmount(values.referenceVideoPrice!, currency),
-            },
-          ]
-        : []),
       ...pricingAdjustmentRows(billingDetails, t),
-    ]
-  }
-
-  if (mode === 'per_second' || mode === 'parametric') {
-    return [
-      {
-        key: 'price',
-        label: 'ModelPrice',
-        value: values.price || t('Empty'),
-      },
-      {
-        key: 'rule',
-        label: t('Task parameter billing'),
-        value: t('Configured'),
-      },
-      {
-        key: 'referenceVideoPrice',
-        label: t('Reference video price'),
-        value: values.referenceVideoPrice || t('Empty'),
-      },
-    ]
-  }
-
-  if (mode === 'token_parametric') {
-    return [
-      {
-        key: 'rule',
-        label: t('Multi-parameter Token'),
-        value: t('Configured'),
-      },
     ]
   }
 
@@ -440,14 +376,6 @@ export function buildPreviewRows(
       label: t('Audio output price'),
       value: audioOutputValue,
     },
-    {
-      key: 'videoInput',
-      label: t('Reference video token price'),
-      value:
-        laneEnabled.videoInput && lanePrices.videoInput
-          ? `$${lanePrices.videoInput}`
-          : t('Empty'),
-    },
   ]
   if (
     cacheWriteMode === 'claude_ttl' &&
@@ -487,10 +415,7 @@ export function buildPreviewRows(
       (row) =>
         (row.key !== 'image' || imageRatio !== 1) &&
         (row.key !== 'cache' || cacheRatio !== 1) &&
-        (row.key !== 'createCache' || showCacheWrite) &&
-        (row.key !== 'videoInput' ||
-          laneEnabled.videoInput ||
-          hasValue(values.videoInputRatio))
+        (row.key !== 'createCache' || showCacheWrite)
     ),
     ...pricingAdjustmentRows(billingDetails, t),
   ]

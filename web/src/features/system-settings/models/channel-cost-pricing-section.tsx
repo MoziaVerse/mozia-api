@@ -22,6 +22,7 @@ import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { ComboboxInput } from '@/components/ui/combobox-input'
@@ -35,6 +36,13 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import {
   Table,
   TableBody,
@@ -56,14 +64,6 @@ import {
   type ChannelCostMode,
   type ChannelCostRecord,
 } from './channel-cost-pricing-api'
-import {
-  buildTaskBillingConfig,
-  createTaskBillingDraft,
-  parseTaskBillingDraft,
-  validateTaskBillingDraft,
-  type TaskBillingDraft,
-} from './task-billing-config'
-import { TaskBillingEditor } from './task-billing-editor'
 
 const TOKEN_ITEMS = [
   'input',
@@ -75,14 +75,7 @@ const TOKEN_ITEMS = [
   'audio_output',
 ] as const
 
-const MODES: ChannelCostMode[] = [
-  'per_token',
-  'per_request',
-  'per_second',
-  'parametric',
-  'token_parametric',
-  'tiered_expr',
-]
+const MODES: ChannelCostMode[] = ['per_token', 'per_request', 'tiered_expr']
 
 type Draft = {
   id?: number
@@ -92,9 +85,7 @@ type Draft = {
   mode: ChannelCostMode
   prices: Record<string, string>
   basePrice: string
-  referenceVideoPrice: string
   billingExpr: string
-  taskBilling: TaskBillingDraft
   note: string
 }
 
@@ -105,53 +96,37 @@ const emptyDraft = (): Draft => ({
   mode: 'per_token',
   prices: {},
   basePrice: '',
-  referenceVideoPrice: '',
   billingExpr: '',
-  taskBilling: createTaskBillingDraft(),
   note: '',
 })
 
-const recordToDraft = (record: ChannelCostRecord): Draft => {
-  const taskBilling = parseTaskBillingDraft(
-    record.config.task_billing ? JSON.stringify(record.config.task_billing) : ''
-  )
-  if (record.mode === 'parametric') taskBilling.mode = 'parametric'
-  return {
-    id: record.id,
-    channelId: String(record.channel_id),
-    modelName: record.model_name,
-    currency: record.currency,
-    mode: record.mode,
-    prices: Object.fromEntries(
-      Object.entries(record.config.items ?? {}).map(([key, value]) => [
-        key,
-        String(value),
-      ])
-    ),
-    basePrice:
-      record.config.base_price === undefined
-        ? ''
-        : String(record.config.base_price),
-    referenceVideoPrice:
-      record.config.reference_video_price === undefined
-        ? ''
-        : String(record.config.reference_video_price),
-    billingExpr: record.config.billing_expr ?? '',
-    taskBilling,
-    note: record.note,
-  }
-}
+const recordToDraft = (record: ChannelCostRecord): Draft => ({
+  id: record.id,
+  channelId: String(record.channel_id),
+  modelName: record.model_name,
+  currency: record.currency,
+  mode: MODES.includes(record.mode) ? record.mode : 'per_token',
+  prices: Object.fromEntries(
+    Object.entries(record.config.items ?? {}).map(([key, value]) => [
+      key,
+      String(value),
+    ])
+  ),
+  basePrice:
+    record.config.base_price === undefined
+      ? ''
+      : String(record.config.base_price),
+  billingExpr: record.config.billing_expr ?? '',
+  note: record.note,
+})
 
 const modeLabel = (mode: ChannelCostMode) => {
   const labels: Record<ChannelCostMode, string> = {
     per_token: 'Per token',
     per_request: 'Per request',
-    per_second: 'Per second',
-    parametric: 'Parametric',
-    token_parametric: 'Multi-parameter Token',
     tiered_expr: 'Tiered expression',
   }
-  return labels[mode]
+  return labels[mode] ?? 'Not configured'
 }
 
 const parsePrice = (value: string) => {
@@ -174,26 +149,15 @@ const buildConfig = (draft: Draft): ChannelCostConfig => {
   if (draft.mode === 'tiered_expr') {
     return { billing_expr: draft.billingExpr.trim() }
   }
-  if (draft.mode === 'token_parametric') {
-    return { task_billing: buildTaskBillingConfig(draft.taskBilling) }
-  }
   const basePrice = parsePrice(draft.basePrice)
-  const referenceVideoPrice = parsePrice(draft.referenceVideoPrice)
-  return {
-    ...(basePrice === null ? {} : { base_price: basePrice }),
-    ...(referenceVideoPrice === null
-      ? {}
-      : { reference_video_price: referenceVideoPrice }),
-    ...(draft.mode === 'per_second' || draft.mode === 'parametric'
-      ? { task_billing: buildTaskBillingConfig(draft.taskBilling) }
-      : {}),
-  }
+  return basePrice === null ? {} : { base_price: basePrice }
 }
 
 export function ChannelCostPricingSection() {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const [draft, setDraft] = useState<Draft | null>(null)
+  const [deleteTargetId, setDeleteTargetId] = useState<number | null>(null)
   const [search, setSearch] = useState('')
   const query = useQuery({
     queryKey: ['channel-cost-pricing'],
@@ -211,6 +175,7 @@ export function ChannelCostPricingSection() {
     mutationFn: deleteChannelCost,
     onSuccess: () => {
       toast.success(t('Channel cost deleted'))
+      setDeleteTargetId(null)
       queryClient.invalidateQueries({ queryKey: ['channel-cost-pricing'] })
     },
   })
@@ -268,19 +233,6 @@ export function ChannelCostPricingSection() {
     setDraft(next)
   }
 
-  const changeMode = (mode: ChannelCostMode) => {
-    if (!draft) return
-    const taskBilling = { ...draft.taskBilling }
-    if (
-      mode === 'per_second' ||
-      mode === 'parametric' ||
-      mode === 'token_parametric'
-    ) {
-      taskBilling.mode = mode
-    }
-    setDraft({ ...draft, mode, taskBilling })
-  }
-
   const save = () => {
     if (!draft) return
     if (!draft.channelId || !draft.modelName.trim()) {
@@ -306,23 +258,15 @@ export function ChannelCostPricingSection() {
       }
     }
     if (
-      draft.mode !== 'token_parametric' &&
-      draft.referenceVideoPrice.trim() &&
-      parsePrice(draft.referenceVideoPrice) === null
+      draft.mode === 'per_request' &&
+      parsePrice(draft.basePrice) === null
     ) {
       toast.error(t('Prices must be non-negative numbers.'))
       return
     }
-    if (
-      draft.mode === 'per_second' ||
-      draft.mode === 'parametric' ||
-      draft.mode === 'token_parametric'
-    ) {
-      const error = validateTaskBillingDraft(draft.taskBilling)
-      if (error) {
-        toast.error(t(error))
-        return
-      }
+    if (draft.mode === 'tiered_expr' && !draft.billingExpr.trim()) {
+      toast.error(t('Value is required'))
+      return
     }
     mutation.mutate({
       channel_id: Number(draft.channelId),
@@ -422,13 +366,7 @@ export function ChannelCostPricingSection() {
                           variant='ghost'
                           aria-label={t('Delete')}
                           disabled={deleteMutation.isPending}
-                          onClick={() => {
-                            if (
-                              window.confirm(t('Delete this channel cost?'))
-                            ) {
-                              deleteMutation.mutate(cost.id)
-                            }
-                          }}
+                          onClick={() => setDeleteTargetId(cost.id)}
                         >
                           <Trash2 />
                         </Button>
@@ -533,20 +471,25 @@ export function ChannelCostPricingSection() {
               <div className='grid gap-4 sm:grid-cols-2'>
                 <div className='grid gap-2'>
                   <Label htmlFor='channel-cost-currency'>{t('Currency')}</Label>
-                  <select
-                    id='channel-cost-currency'
-                    className='border-input bg-background h-9 rounded-md border px-3 text-sm'
+                  <Select
                     value={draft.currency}
-                    onChange={(event) =>
-                      setDraft({
-                        ...draft,
-                        currency: event.target.value as 'CNY' | 'USD',
-                      })
-                    }
+                    onValueChange={(value) => {
+                      if (value === 'CNY' || value === 'USD') {
+                        setDraft({ ...draft, currency: value })
+                      }
+                    }}
                   >
-                    <option value='CNY'>CNY (¥)</option>
-                    <option value='USD'>USD ($)</option>
-                  </select>
+                    <SelectTrigger
+                      id='channel-cost-currency'
+                      className='h-9 w-full'
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value='CNY'>CNY (¥)</SelectItem>
+                      <SelectItem value='USD'>USD ($)</SelectItem>
+                    </SelectContent>
+                  </Select>
                 </div>
                 <div className='grid gap-2'>
                   <Label htmlFor='channel-cost-note'>{t('Note')}</Label>
@@ -562,7 +505,15 @@ export function ChannelCostPricingSection() {
               </div>
               <Tabs
                 value={draft.mode}
-                onValueChange={(value) => changeMode(value as ChannelCostMode)}
+                onValueChange={(value) => {
+                  if (
+                    value === 'per_token' ||
+                    value === 'per_request' ||
+                    value === 'tiered_expr'
+                  ) {
+                    setDraft({ ...draft, mode: value })
+                  }
+                }}
               >
                 <TabsList className='h-auto flex-wrap justify-start'>
                   {MODES.map((mode) => (
@@ -605,66 +556,29 @@ export function ChannelCostPricingSection() {
                     ))}
                   </div>
                 )}
-                {(draft.mode === 'per_request' ||
-                  draft.mode === 'per_second' ||
-                  draft.mode === 'parametric') && (
-                  <div className='grid gap-4 sm:grid-cols-2'>
-                    <div className='grid gap-2'>
-                      <Label htmlFor='channel-cost-base-price'>
-                        {t('Base price')}
-                      </Label>
-                      <div className='relative'>
-                        <span className='text-muted-foreground absolute top-1/2 left-3 -translate-y-1/2'>
-                          {currencySymbol}
-                        </span>
-                        <Input
-                          id='channel-cost-base-price'
-                          className='pl-8'
-                          inputMode='decimal'
-                          value={draft.basePrice}
-                          onChange={(event) =>
-                            setDraft({
-                              ...draft,
-                              basePrice: event.target.value,
-                            })
-                          }
-                        />
-                      </div>
-                    </div>
-                    <div className='grid gap-2'>
-                      <Label htmlFor='channel-cost-reference-video'>
-                        {t('Reference video price')}
-                      </Label>
-                      <div className='relative'>
-                        <span className='text-muted-foreground absolute top-1/2 left-3 -translate-y-1/2'>
-                          {currencySymbol}
-                        </span>
-                        <Input
-                          id='channel-cost-reference-video'
-                          className='pl-8'
-                          inputMode='decimal'
-                          value={draft.referenceVideoPrice}
-                          placeholder={t('Optional')}
-                          onChange={(event) =>
-                            setDraft({
-                              ...draft,
-                              referenceVideoPrice: event.target.value,
-                            })
-                          }
-                        />
-                      </div>
+                {draft.mode === 'per_request' && (
+                  <div className='grid gap-2 sm:max-w-sm'>
+                    <Label htmlFor='channel-cost-base-price'>
+                      {t('Base price')}
+                    </Label>
+                    <div className='relative'>
+                      <span className='text-muted-foreground absolute top-1/2 left-3 -translate-y-1/2'>
+                        {currencySymbol}
+                      </span>
+                      <Input
+                        id='channel-cost-base-price'
+                        className='pl-8'
+                        inputMode='decimal'
+                        value={draft.basePrice}
+                        onChange={(event) =>
+                          setDraft({
+                            ...draft,
+                            basePrice: event.target.value,
+                          })
+                        }
+                      />
                     </div>
                   </div>
-                )}
-                {(draft.mode === 'per_second' ||
-                  draft.mode === 'parametric' ||
-                  draft.mode === 'token_parametric') && (
-                  <TaskBillingEditor
-                    draft={draft.taskBilling}
-                    onChange={(taskBilling) =>
-                      setDraft({ ...draft, taskBilling })
-                    }
-                  />
                 )}
                 {draft.mode === 'tiered_expr' && (
                   <div className='grid gap-2'>
@@ -701,6 +615,23 @@ export function ChannelCostPricingSection() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ConfirmDialog
+        open={deleteTargetId !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTargetId(null)
+        }}
+        title={t('Delete this channel cost?')}
+        desc={t('This procurement cost reference will be permanently removed.')}
+        destructive
+        isLoading={deleteMutation.isPending}
+        handleConfirm={() => {
+          if (deleteTargetId !== null) {
+            deleteMutation.mutate(deleteTargetId)
+          }
+        }}
+        confirmText={t('Delete')}
+      />
     </SettingsSection>
   )
 }

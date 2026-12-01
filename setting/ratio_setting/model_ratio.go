@@ -1,9 +1,7 @@
 package ratio_setting
 
 import (
-	"fmt"
 	"maps"
-	"math"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -648,8 +646,6 @@ var defaultImageRatio = map[string]float64{
 var imageRatioMap = types.NewRWMap[string, float64]()
 var audioRatioMap = types.NewRWMap[string, float64]()
 var audioCompletionRatioMap = types.NewRWMap[string, float64]()
-var videoInputRatioMap = types.NewRWMap[string, float64]()
-var referenceVideoPriceMap = types.NewRWMap[string, float64]()
 
 func ImageRatio2JSONString() string {
 	return imageRatioMap.MarshalJSONString()
@@ -685,58 +681,6 @@ func UpdateAudioCompletionRatioByJSONString(jsonStr string) error {
 	return types.LoadFromJsonStringWithCallback(audioCompletionRatioMap, jsonStr, InvalidateExposedDataCache)
 }
 
-func VideoInputRatio2JSONString() string {
-	return videoInputRatioMap.MarshalJSONString()
-}
-
-func UpdateVideoInputRatioByJSONString(jsonStr string) error {
-	ratios := make(map[string]float64)
-	if err := common.UnmarshalJsonStr(jsonStr, &ratios); err != nil {
-		return err
-	}
-	for model, ratio := range ratios {
-		if strings.TrimSpace(model) == "" {
-			return fmt.Errorf("reference video ratio model name is required")
-		}
-		if math.IsNaN(ratio) || math.IsInf(ratio, 0) || ratio <= 0 {
-			return fmt.Errorf("reference video ratio for model %q must be positive", model)
-		}
-	}
-	return types.LoadFromJsonStringWithCallback(videoInputRatioMap, jsonStr, InvalidateExposedDataCache)
-}
-
-func GetVideoInputRatio(name string) (float64, bool) {
-	name = FormatMatchingModelName(name)
-	ratio, ok := videoInputRatioMap.Get(name)
-	return ratio, ok
-}
-
-func ReferenceVideoPrice2JSONString() string {
-	return referenceVideoPriceMap.MarshalJSONString()
-}
-
-func UpdateReferenceVideoPriceByJSONString(jsonStr string) error {
-	prices := make(map[string]float64)
-	if err := common.UnmarshalJsonStr(jsonStr, &prices); err != nil {
-		return err
-	}
-	for model, price := range prices {
-		if strings.TrimSpace(model) == "" {
-			return fmt.Errorf("reference video price model name is required")
-		}
-		if math.IsNaN(price) || math.IsInf(price, 0) || price < 0 {
-			return fmt.Errorf("reference video price for model %q must be non-negative", model)
-		}
-	}
-	return types.LoadFromJsonStringWithCallback(referenceVideoPriceMap, jsonStr, InvalidateExposedDataCache)
-}
-
-func GetReferenceVideoPrice(name string) (float64, bool) {
-	name = FormatMatchingModelName(name)
-	price, ok := referenceVideoPriceMap.Get(name)
-	return price, ok
-}
-
 func GetModelRatioCopy() map[string]float64 {
 	return modelRatioMap.ReadAll()
 }
@@ -759,10 +703,6 @@ func GetAudioRatioCopy() map[string]float64 {
 
 func GetAudioCompletionRatioCopy() map[string]float64 {
 	return audioCompletionRatioMap.ReadAll()
-}
-
-func GetVideoInputRatioCopy() map[string]float64 {
-	return videoInputRatioMap.ReadAll()
 }
 
 // RoutingMatchModelName returns the name used for channel-ability and token-limit

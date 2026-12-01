@@ -19,20 +19,12 @@ For commercial licensing, please contact support@quantumnous.com
 import type { Channel } from '@/features/channels/types'
 import { api } from '@/lib/api'
 
-export type ChannelCostMode =
-  | 'per_token'
-  | 'per_request'
-  | 'per_second'
-  | 'parametric'
-  | 'token_parametric'
-  | 'tiered_expr'
+export type ChannelCostMode = 'per_token' | 'per_request' | 'tiered_expr'
 
 export type ChannelCostConfig = {
   items?: Record<string, number>
   base_price?: number
-  reference_video_price?: number
   billing_expr?: string
-  task_billing?: Record<string, unknown>
 }
 
 export type ChannelCostRecord = {

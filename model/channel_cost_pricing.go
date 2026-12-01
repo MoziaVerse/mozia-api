@@ -7,27 +7,24 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/pkg/taskbilling"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 
 	"gorm.io/gorm"
 )
 
 const (
-	ChannelCostModePerToken        = "per_token"
-	ChannelCostModePerRequest      = "per_request"
-	ChannelCostModePerSecond       = "per_second"
-	ChannelCostModeParametric      = "parametric"
-	ChannelCostModeTokenParametric = "token_parametric"
-	ChannelCostModeTieredExpr      = "tiered_expr"
+	ChannelCostModePerToken   = "per_token"
+	ChannelCostModePerRequest = "per_request"
+	ChannelCostModeTieredExpr = "tiered_expr"
 )
 
 type ChannelCostConfig struct {
-	Items               map[string]float64  `json:"items,omitempty"`
-	BasePrice           *float64            `json:"base_price,omitempty"`
-	ReferenceVideoPrice *float64            `json:"reference_video_price,omitempty"`
-	BillingExpr         string              `json:"billing_expr,omitempty"`
-	TaskBilling         *taskbilling.Config `json:"task_billing,omitempty"`
+	Items       map[string]float64 `json:"items,omitempty"`
+	BasePrice   *float64           `json:"base_price,omitempty"`
+	BillingExpr string             `json:"billing_expr,omitempty"`
 }
 
 type ChannelCostPricing struct {
@@ -59,7 +56,7 @@ func validateChannelCostPricing(db *gorm.DB, cost *ChannelCostPricing) error {
 		return fmt.Errorf("note is too long")
 	}
 	var channel Channel
-	if err := db.Select("id", "models", "deployment_type").First(&channel, cost.ChannelId).Error; err != nil {
+	if err := db.Select("id", "type", "models", "deployment_type", "setting").First(&channel, cost.ChannelId).Error; err != nil {
 		return fmt.Errorf("channel does not exist: %w", err)
 	}
 	if !slices.Contains(channel.GetModels(), cost.ModelName) {
@@ -74,11 +71,6 @@ func validateChannelCostPricing(db *gorm.DB, cost *ChannelCostPricing) error {
 			return fmt.Errorf("%s must be a non-negative number", name)
 		}
 		return nil
-	}
-	if cost.Config.ReferenceVideoPrice != nil {
-		if err := validatePrice("reference video price", cost.Config.ReferenceVideoPrice); err != nil {
-			return err
-		}
 	}
 
 	switch cost.Mode {
@@ -98,32 +90,67 @@ func validateChannelCostPricing(db *gorm.DB, cost *ChannelCostPricing) error {
 		if err := validatePrice("base price", cost.Config.BasePrice); err != nil {
 			return err
 		}
-	case ChannelCostModePerSecond, ChannelCostModeParametric, ChannelCostModeTokenParametric:
-		if cost.Mode != ChannelCostModeTokenParametric {
-			if err := validatePrice("base price", cost.Config.BasePrice); err != nil {
-				return err
-			}
-		}
-		if cost.Config.TaskBilling == nil {
-			return fmt.Errorf("task billing configuration is required")
-		}
-		expectedMode := cost.Mode
-		if cost.Config.TaskBilling.Mode != expectedMode {
-			return fmt.Errorf("task billing mode must be %s", expectedMode)
-		}
-		if err := taskbilling.Validate(*cost.Config.TaskBilling); err != nil {
-			return err
-		}
 	case ChannelCostModeTieredExpr:
 		cost.Config.BillingExpr = strings.TrimSpace(cost.Config.BillingExpr)
 		if cost.Config.BillingExpr == "" {
 			return fmt.Errorf("billing expression is required")
 		}
-		if err := billing_setting.SmokeTestExpr(cost.Config.BillingExpr); err != nil {
+		if err := validateChannelCostBillingExpr(&channel, cost.ModelName, cost.Config.BillingExpr); err != nil {
 			return fmt.Errorf("invalid billing expression: %w", err)
 		}
 	default:
 		return fmt.Errorf("unsupported pricing mode %q", cost.Mode)
+	}
+	return nil
+}
+
+func validateChannelCostBillingExpr(channel *Channel, modelName, expr string) error {
+	usedUsageKeys := billingexpr.UsedUsageKeys(expr)
+	if len(usedUsageKeys) == 0 && !billingexpr.UsedVars(expr)["u"] {
+		return billing_setting.SmokeTestExpr(expr)
+	}
+	if billingexpr.UsesFixedPricing(expr) {
+		return fmt.Errorf("fixed pricing is not supported in task usage expressions")
+	}
+	if billingexpr.UsesChatQuantities(expr) {
+		return fmt.Errorf("task usage expressions cannot reference chat token quantities")
+	}
+
+	if generation := jsplugin.DefaultRegistry.Generation(); generation != nil && channel != nil {
+		var plugin *jsplugin.LoadedPlugin
+		if channel.Type == constant.ChannelTypeTaskPlugin {
+			if key := strings.TrimSpace(channel.GetSetting().TaskPluginKey); key != "" {
+				plugin, _ = generation.Get(key)
+			}
+		} else {
+			plugins := generation.PluginsByChannelType(channel.Type)
+			if len(plugins) > 0 {
+				plugin = plugins[0]
+			}
+		}
+		if plugin != nil {
+			schema, _ := plugin.Meta.UsageForModel(modelName)
+			if len(schema) > 0 {
+				return billing_setting.SmokeTestTaskExpr(expr, schema)
+			}
+		}
+	}
+
+	if _, err := billingexpr.CompileFromCache(expr); err != nil {
+		return err
+	}
+	for _, sampleValue := range []float64{0, 1} {
+		usage := make(map[string]any, len(usedUsageKeys))
+		for key := range usedUsageKeys {
+			usage[key] = sampleValue
+		}
+		result, _, err := billingexpr.RunExprWithRequest(expr, billingexpr.TokenParams{}, billingexpr.RequestInput{Usage: usage})
+		if err != nil {
+			return err
+		}
+		if math.IsNaN(result) || math.IsInf(result, 0) || result < 0 {
+			return fmt.Errorf("expression evaluated to invalid cost %v", result)
+		}
 	}
 	return nil
 }

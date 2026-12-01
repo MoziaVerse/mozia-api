@@ -372,6 +372,8 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/mozia/model-pricing/channel-costs":        accessTokenScopeRule(service.AccessTokenScopeOf(authz.ModelPricingRead)),
 	"PUT /api/mozia/model-pricing/channel-costs":        accessTokenScopeRule(service.AccessTokenScopeOf(authz.ModelPricingWrite)),
 	"DELETE /api/mozia/model-pricing/channel-costs/:id": accessTokenScopeRule(service.AccessTokenScopeOf(authz.ModelPricingWrite)),
+	"GET /api/mozia/channels/migrate-task-plugins":      accessTokenScopeRule(service.AccessTokenScopeOf(authz.ChannelRead)),
+	"POST /api/mozia/channels/migrate-task-plugins":     accessTokenScopeRule(service.AccessTokenScopeOf(authz.ChannelWrite)),
 
 	// router/relay-router.go
 	"POST /pg/chat/completions": accessTokenSessionRule,

@@ -1,20 +1,31 @@
 const DEFAULT_UPSTREAM_MODEL = "MiniMax/MiniMax-H3";
-const DECLARED_MODELS = [
-  "minimax/minimax-h3-t2va",
-  "minimax/minimax-h3-fl2va",
-  "minimax/minimax-h3-ref2va",
-];
+const DECLARED_MODELS = ["minimax/minimax-h3-t2va", "minimax/minimax-h3-fl2va", "minimax/minimax-h3-ref2va"];
 const MIN_DURATION = 4;
 const MAX_DURATION = 15;
+const MAX_CONDITION_ITEMS = 128;
+
+const IMAGE_UNIT_LABEL = { en: "image", zh: "张", "zh-TW": "張" };
 
 const SECONDS_FIELD = {
   type: "number",
   unit: "second",
-  description: { en: "Output video duration in seconds", zh: "输出视频时长（秒）" },
+  description: { en: "Video generation unit price", zh: "视频生成单价" },
+};
+
+const INPUT_IMAGES_FIELD = {
+  type: "number",
+  unit: "count",
+  unitLabel: IMAGE_UNIT_LABEL,
+  description: { en: "Input image unit price", zh: "输入图片单价" },
 };
 
 const TASK_FIELD = {
   enum: ["t2va", "fl2va", "ref2va"],
+  enumLabels: {
+    t2va: { en: "Text to video (t2va)", zh: "文生视频（t2va）" },
+    fl2va: { en: "First/last frame (fl2va)", zh: "首尾帧生视频（fl2va）" },
+    ref2va: { en: "Reference to video (ref2va)", zh: "参考生视频（ref2va）" },
+  },
   description: { en: "H3 generation task mode", zh: "H3 生成任务模式" },
 };
 
@@ -34,12 +45,13 @@ export const meta = {
   upstreams: ["vendor", "new_api"],
   usageSchema: {
     seconds: SECONDS_FIELD,
+    input_images: INPUT_IMAGES_FIELD,
     task: TASK_FIELD,
   },
   usageExamples: [
-    { label: "t2va 5s", facts: { seconds: 5, task: "t2va" } },
-    { label: "fl2va 8s", facts: { seconds: 8, task: "fl2va" } },
-    { label: "ref2va 10s", facts: { seconds: 10, task: "ref2va" } },
+    { label: "t2va · 5s", facts: { seconds: 5, input_images: 0, task: "t2va" } },
+    { label: "fl2va · 8s · 2 images", facts: { seconds: 8, input_images: 2, task: "fl2va" } },
+    { label: "ref2va · 10s · 6 images", facts: { seconds: 10, input_images: 6, task: "ref2va" } },
   ],
   routes: [
     { method: "POST", path: "/v1/video/generations", type: "submit", decode: "createVideo", render: "videoCreated" },
@@ -218,21 +230,11 @@ function normalizeH3Request(ctx) {
     throw new Error("conditions cannot be mixed with content or images");
   }
 
-  const hasReferenceMedia =
-    summary.referenceImages.length > 0 || summary.referenceVideos.length > 0 || summary.referenceAudios.length > 0;
+  const hasReferenceMedia = summary.referenceImages.length > 0 || summary.referenceVideos.length > 0 || summary.referenceAudios.length > 0;
   const preliminaryHasConditions =
-    hasExplicitConditions ||
-    Boolean(summary.firstFrame) ||
-    Boolean(summary.lastFrame) ||
-    hasReferenceMedia ||
-    rawImages.length > 0;
+    hasExplicitConditions || Boolean(summary.firstFrame) || Boolean(summary.lastFrame) || hasReferenceMedia || rawImages.length > 0;
 
-  let taskMode = inferTaskMode(
-    merged.task,
-    [ctx.model, ctx.upstreamModel, merged.model],
-    preliminaryHasConditions,
-    hasReferenceMedia,
-  );
+  let taskMode = inferTaskMode(merged.task, [ctx.model, ctx.upstreamModel, merged.model], preliminaryHasConditions, hasReferenceMedia);
   if (taskMode !== "t2va" && taskMode !== "fl2va" && taskMode !== "ref2va") {
     throw new Error("MoziaH3 task must be t2va, fl2va or ref2va");
   }
@@ -338,33 +340,30 @@ function normalizeH3Request(ctx) {
     body.seed = Math.trunc(Number(merged.seed));
   }
   body.num_outputs_per_prompt =
-    merged.num_outputs_per_prompt !== undefined && merged.num_outputs_per_prompt !== null
-      ? Math.trunc(Number(merged.num_outputs_per_prompt))
-      : 1;
+    merged.num_outputs_per_prompt !== undefined && merged.num_outputs_per_prompt !== null ? Math.trunc(Number(merged.num_outputs_per_prompt)) : 1;
   body.num_inference_steps =
-    merged.num_inference_steps !== undefined && merged.num_inference_steps !== null
-      ? Math.trunc(Number(merged.num_inference_steps))
-      : 20;
-  body.flow_shift =
-    merged.flow_shift !== undefined && merged.flow_shift !== null ? Number(merged.flow_shift) : 12.0;
+    merged.num_inference_steps !== undefined && merged.num_inference_steps !== null ? Math.trunc(Number(merged.num_inference_steps)) : 20;
+  body.flow_shift = merged.flow_shift !== undefined && merged.flow_shift !== null ? Number(merged.flow_shift) : 12.0;
   body.audio_flow_shift =
-    merged.audio_flow_shift !== undefined && merged.audio_flow_shift !== null
-      ? Number(merged.audio_flow_shift)
-      : taskMode === "ref2va"
-        ? 3.0
-        : 2.0;
+    merged.audio_flow_shift !== undefined && merged.audio_flow_shift !== null ? Number(merged.audio_flow_shift) : taskMode === "ref2va" ? 3.0 : 2.0;
   body.quality = trimmed(merged.quality) || "lossless";
-  body.output_compression =
-    merged.output_compression !== undefined && merged.output_compression !== null
-      ? Math.trunc(Number(merged.output_compression))
-      : 100;
+  body.output_compression = merged.output_compression !== undefined && merged.output_compression !== null ? Math.trunc(Number(merged.output_compression)) : 100;
   if (typeof merged.preserve_reference_audio === "boolean") {
     body.preserve_reference_audio = merged.preserve_reference_audio;
+  }
+
+  if (conditions.length > MAX_CONDITION_ITEMS) {
+    throw new Error("MoziaH3 supports at most " + MAX_CONDITION_ITEMS + " condition items");
+  }
+  let inputImages = 0;
+  for (const cond of conditions) {
+    if (cond.type === "image") inputImages++;
   }
 
   return {
     body: body,
     duration: durationNum,
+    inputImages: inputImages,
     taskMode: taskMode,
     action: conditions.length > 0 ? "image_to_video" : "text_to_video",
   };
@@ -572,13 +571,14 @@ export function extractUsage(ctx) {
   }
   return {
     seconds: normalized.duration,
+    input_images: normalized.inputImages,
     task: normalized.taskMode,
   };
 }
 
-export function extractUsageOnComplete(task) {
-  const data = plainObject(task && task.data);
-  const dur = data ? positiveDuration(data.seconds) ?? positiveDuration(data.duration) : null;
+export function extractUsageOnComplete(task, _result, body) {
+  const data = plainObject(body) || plainObject(task && task.data);
+  const dur = data ? (positiveDuration(data.seconds) ?? positiveDuration(data.duration)) : null;
   if (dur !== null) return { seconds: dur };
   return {};
 }

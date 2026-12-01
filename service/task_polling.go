@@ -17,7 +17,6 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
-	"github.com/QuantumNous/new-api/pkg/taskbilling"
 	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 
@@ -814,16 +813,6 @@ func settleTaskBillingOnComplete(ctx context.Context, adaptor TaskPollingAdaptor
 	if bc := task.PrivateData.BillingContext; bc != nil && bc.PerCallBilling {
 		logger.LogInfo(ctx, common.LogText("task %s is billed per request, skipping difference settlement", task.TaskID))
 		return false
-	}
-	if bc := task.PrivateData.BillingContext; bc != nil && bc.TaskBillingMode == taskbilling.ModeTokenParametric {
-		if task.Status == model.TaskStatusFailure {
-			return false
-		}
-		if taskResult.TotalTokens > 0 {
-			return RecalculateTaskQuotaByTokenPrice(ctx, task, taskResult.TotalTokens)
-		}
-		logger.LogWarn(ctx, fmt.Sprintf("任务 %s 使用参数化 token 计费，但上游未返回 total_tokens，保留预扣额度", task.TaskID))
-		return true
 	}
 	// 优先让 adaptor 决定最终额度。
 	if actualQuota := adaptor.AdjustBillingOnComplete(task, taskResult); actualQuota > 0 {

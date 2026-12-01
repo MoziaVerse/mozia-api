@@ -1,3 +1,6 @@
+const MAX_DURATION_SECONDS = 3600;
+const RESOLUTIONS = ["480p", "720p", "768p", "1080p", "4k"];
+
 export const meta = {
   apiVersion: 1,
   key: "seedance",
@@ -16,22 +19,51 @@ export const meta = {
     seconds: {
       type: "number",
       unit: "second",
-      description: { en: "Requested output video duration", zh: "请求视频时长（秒）" },
+      description: { en: "Video generation unit price", zh: "视频生成单价" },
     },
     completion_tokens: {
       type: "number",
       unit: "token",
-      description: { en: "Upstream completion tokens billed", zh: "上游生成的 completion tokens" },
+      description: { en: "Completion token unit price", zh: "输出 Token 单价" },
     },
     total_tokens: {
       type: "number",
       unit: "token",
-      description: { en: "Upstream total tokens billed", zh: "上游消耗的 total tokens" },
+      description: { en: "Billing token unit price", zh: "计费 Token 单价" },
+    },
+    resolution: {
+      enum: RESOLUTIONS,
+      enumLabels: {
+        "480p": { en: "480p", zh: "480p" },
+        "720p": { en: "720p", zh: "720p" },
+        "768p": { en: "768p", zh: "768p" },
+        "1080p": { en: "1080p", zh: "1080p" },
+        "4k": { en: "4k", zh: "4k" },
+      },
+      description: { en: "Output video resolution", zh: "输出视频分辨率" },
+    },
+    video_input: {
+      enum: ["none", "video"],
+      enumLabels: {
+        none: { en: "No reference video", zh: "无参考视频" },
+        video: { en: "With reference video", zh: "有参考视频" },
+      },
+      description: { en: "Reference video input", zh: "参考视频输入" },
     },
   },
   usageExamples: [
-    { label: "5s video", facts: { seconds: 5, completion_tokens: 0, total_tokens: 0 } },
-    { label: "10s video", facts: { seconds: 10, completion_tokens: 0, total_tokens: 0 } },
+    {
+      label: "720p · 5s",
+      facts: { seconds: 5, completion_tokens: 108000, total_tokens: 108000, resolution: "720p", video_input: "none" },
+    },
+    {
+      label: "720p · 5s · with reference video",
+      facts: { seconds: 5, completion_tokens: 108000, total_tokens: 108000, resolution: "720p", video_input: "video" },
+    },
+    {
+      label: "1080p · 10s",
+      facts: { seconds: 10, completion_tokens: 486000, total_tokens: 486000, resolution: "1080p", video_input: "none" },
+    },
   ],
   protocols: [{ name: "openai_responses", supports: ["stream", "sync", "background"] }, "openai_video"],
 };
@@ -124,13 +156,7 @@ function parseContentSummary(promptField, content) {
     referenceVideos: referenceVideos,
     referenceAudios: referenceAudios,
     legacyImages: legacyImages,
-    hasMedia: Boolean(
-      firstFrameUrl ||
-        lastFrameUrl ||
-        referenceImages.length ||
-        referenceVideos.length ||
-        referenceAudios.length,
-    ),
+    hasMedia: Boolean(firstFrameUrl || lastFrameUrl || referenceImages.length || referenceVideos.length || referenceAudios.length),
   };
 }
 
@@ -143,18 +169,52 @@ function resolveDuration(req) {
     if (!Number.isInteger(parsed) || parsed <= 0) {
       throw new Error("duration is required and must be a positive number of seconds");
     }
+    if (parsed > MAX_DURATION_SECONDS) {
+      throw new Error("duration must not exceed " + MAX_DURATION_SECONDS + " seconds");
+    }
     return parsed;
   }
   throw new Error("duration is required and must be a positive number of seconds");
 }
 
+function normalizeBillingResolution(merged, modelName) {
+  const raw = trimmed(merged.resolution).toLowerCase();
+  if (RESOLUTIONS.includes(raw)) return raw;
+  if (raw === "2k") return "4k";
+  const size = trimmed(merged.size).toLowerCase().replace("*", "x");
+  if (size === "854x480" || size === "480x854") return "480p";
+  if (size === "1920x1080" || size === "1080x1920") return "1080p";
+  if (size === "3840x2160" || size === "2160x3840") return "4k";
+  if (isMiniMaxH3Model(modelName) || isExternalMiniMaxH3Model(modelName) || size.includes("768")) {
+    return "768p";
+  }
+  return "720p";
+}
+
+function estimateVideoTokens(seconds, resolution) {
+  let dims = [1280, 720];
+  if (resolution === "480p") dims = [854, 480];
+  else if (resolution === "768p") dims = [1344, 768];
+  else if (resolution === "1080p") dims = [1920, 1080];
+  else if (resolution === "4k") dims = [3840, 2160];
+  return Math.round((Math.min(seconds, MAX_DURATION_SECONDS) * dims[0] * dims[1] * 24) / 1024);
+}
+
+function hasReferenceVideoInput(merged, summary) {
+  if (summary && summary.referenceVideos && summary.referenceVideos.length > 0) return true;
+  for (const key of ["reference_video", "reference_videos", "referenceVideos", "video_urls", "videos"]) {
+    const val = merged[key];
+    if (typeof val === "string" && trimmed(val) !== "") return true;
+    if (Array.isArray(val) && val.length > 0) return true;
+    if (plainObject(val) && Object.keys(val).length > 0) return true;
+  }
+  return false;
+}
+
 function isMiniMaxH3Model(modelName) {
   const lower = trimmed(modelName).toLowerCase();
   return (
-    lower === "minimax/minimax-h3-fl2va" ||
-    lower === "minimax/minimax-h3-ref2va" ||
-    lower === "minimax-h3-fl2va-int8" ||
-    lower === "minimax-h3-ref2va-int8"
+    lower === "minimax/minimax-h3-fl2va" || lower === "minimax/minimax-h3-ref2va" || lower === "minimax-h3-fl2va-int8" || lower === "minimax-h3-ref2va-int8"
   );
 }
 
@@ -330,14 +390,13 @@ function buildNormalizedPayload(ctx) {
   payload["async"] = true;
 
   const hasImageInput =
-    summary.hasMedia ||
-    payload.image !== undefined ||
-    (Array.isArray(payload.images) && payload.images.length > 0) ||
-    payload.ref_assets !== undefined;
+    summary.hasMedia || payload.image !== undefined || (Array.isArray(payload.images) && payload.images.length > 0) || payload.ref_assets !== undefined;
 
   return {
     payload: payload,
     duration: duration,
+    resolution: normalizeBillingResolution(merged, modelName),
+    videoInput: hasReferenceVideoInput(merged, summary) ? "video" : "none",
     action: hasImageInput ? "image_to_video" : "text_to_video",
   };
 }
@@ -487,20 +546,32 @@ export function extractUsage(ctx) {
   if (ctx.usagePurpose === "billing_ratios") {
     return { duration: normalized.duration };
   }
+  const estimatedTokens = estimateVideoTokens(normalized.duration, normalized.resolution);
   return {
     seconds: normalized.duration,
-    completion_tokens: 0,
-    total_tokens: 0,
+    completion_tokens: estimatedTokens,
+    total_tokens: estimatedTokens,
+    resolution: normalized.resolution,
+    video_input: normalized.videoInput,
   };
 }
 
-export function extractUsageOnComplete(task, result) {
-  const tokens = extractUsageTokens(task && task.data) || extractUsageTokens(result && result.data);
-  if (!tokens) return {};
-  return {
-    completion_tokens: tokens.completion_tokens,
-    total_tokens: tokens.total_tokens,
-  };
+export function extractUsageOnComplete(task, result, body) {
+  const raw = plainObject(body) || plainObject(task && task.data) || plainObject(result && result.data);
+  const facts = {};
+  const tokens = extractUsageTokens(raw) || extractUsageTokens(task && task.data) || extractUsageTokens(result && result.data);
+  if (tokens) {
+    facts.completion_tokens = tokens.completion_tokens;
+    facts.total_tokens = tokens.total_tokens;
+  }
+  if (raw) {
+    const dur = positiveDuration(raw.duration) ?? positiveDuration(raw.seconds);
+    if (dur !== null && dur <= MAX_DURATION_SECONDS) facts.seconds = dur;
+    const content = plainObject(raw.content);
+    const res = trimmed((content && content.resolution) || raw.resolution).toLowerCase();
+    if (RESOLUTIONS.includes(res)) facts.resolution = res;
+  }
+  return facts;
 }
 
 export function buildQueryRequest(ctx) {
@@ -554,9 +625,7 @@ export function parseTaskResult(_ctx, body) {
 }
 
 export function listArtifacts(task) {
-  return task.status === "SUCCESS"
-    ? [{ key: "video", type: "video", mimeType: "video/mp4" }]
-    : [];
+  return task.status === "SUCCESS" ? [{ key: "video", type: "video", mimeType: "video/mp4" }] : [];
 }
 
 export function buildContentRequest(ctx) {

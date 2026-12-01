@@ -10,7 +10,6 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
-	"github.com/QuantumNous/new-api/pkg/taskbilling"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -56,7 +55,6 @@ type Pricing struct {
 	BillingUsageExamples    []jsplugin.UsageExample              `json:"billing_usage_examples,omitempty"`
 	PricingVersion          string                               `json:"pricing_version,omitempty"`
 	OrdinaryPricing         bool                                 `json:"ordinary_pricing,omitempty"`
-	TaskBilling             *taskbilling.Config                  `json:"task_billing,omitempty"`
 	Access                  *PricingAccess                       `json:"access,omitempty"`
 	DisplayPricing          *PricingDisplay                      `json:"display_pricing,omitempty"`
 	Performance             *PricingPerformance                  `json:"performance,omitempty"`
@@ -502,9 +500,6 @@ func updatePricing() {
 			// An expression reading u() prices tasks only; ordinary requests
 			// reject it.
 			pricing.OrdinaryPricing = (relayed || ordinaryChannelModels[model]) && !(tieredModel && billingexpr.UsedVars(pricing.BillingExpr)["u"])
-		}
-		if taskBilling, ok := billing_setting.GetTaskBilling(model); ok {
-			pricing.TaskBilling = &taskBilling
 		}
 		pricingMap = append(pricingMap, pricing)
 	}

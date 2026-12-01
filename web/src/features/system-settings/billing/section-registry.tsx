@@ -36,12 +36,9 @@ const getModelDefaults = (settings: BillingSettings) => ({
   ImageRatio: settings.ImageRatio,
   AudioRatio: settings.AudioRatio,
   AudioCompletionRatio: settings.AudioCompletionRatio,
-  VideoInputRatio: settings.VideoInputRatio,
-  ReferenceVideoPrice: settings.ReferenceVideoPrice,
   ExposeRatioEnabled: settings.ExposeRatioEnabled,
   BillingMode: settings['billing_setting.billing_mode'],
   BillingExpr: settings['billing_setting.billing_expr'],
-  TaskBilling: settings['billing_setting.task_billing'],
   OfficialPricing: settings['billing_setting.official_pricing'],
   PluginBillingExpr: settings['billing_setting.plugin_billing_expr'],
 })

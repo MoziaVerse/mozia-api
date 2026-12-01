@@ -485,6 +485,7 @@ var reservedRouteNamespaces = []string{
 	"/errors",
 	"/keys",
 	"/models",
+	"/mozia-settings",
 	"/playground",
 	"/profile",
 	"/redemption-codes",

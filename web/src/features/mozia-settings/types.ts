@@ -60,3 +60,25 @@ export type ManagedAdminPage = {
   page: number
   page_size: number
 }
+
+export type MoziaTaskPluginChannelMigrationItem = {
+  channel_id: number
+  name: string
+  status: number
+  from_type: number
+  to_type: number
+  task_plugin_key?: string
+  base_url?: string
+  base_url_backfilled?: boolean
+  models?: string[]
+  migrated: boolean
+  skipped_reason?: string
+}
+
+export type MoziaTaskPluginChannelMigrationResult = {
+  dry_run: boolean
+  candidate_count: number
+  migrated_count: number
+  skipped_count: number
+  items: MoziaTaskPluginChannelMigrationItem[]
+}

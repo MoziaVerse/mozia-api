@@ -20,7 +20,6 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
-	"github.com/QuantumNous/new-api/pkg/taskbilling"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -29,7 +28,6 @@ import (
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
-	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -306,27 +304,13 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		}
 	}
 
-	// 4. 价格计算：显式固定任务计费（TaskBilling）优先，其次插件/模型 tiered_expr，
-	//    最后回退到基础模型价格。重试可能换了插件或渠道，每次尝试都重新定价。
+	// 4. 价格计算：插件/模型 tiered_expr 优先，否则回退到基础模型价格。
+	//    重试可能换了插件或渠道，每次尝试都重新定价。
 	info.OriginModelName = modelName
 	info.TieredBillingSnapshot = nil
-	type taskBillingRequestProvider interface {
-		BillingRequestBody() ([]byte, error)
-	}
-	var billingBody []byte
-	if provider, ok := adaptor.(taskBillingRequestProvider); ok {
-		var err error
-		billingBody, err = provider.BillingRequestBody()
-		if err != nil {
-			return nil, service.TaskErrorWrapperLocal(err, "invalid_task_billing", http.StatusBadRequest)
-		}
-	}
-	taskBillingEvaluation, taskBillingConfig, hasTaskBillingConfig, err := helper.TaskBillingEvaluation(c, modelName, billingBody)
-	if err != nil {
-		return nil, service.TaskErrorWrapperLocal(err, "invalid_task_billing", http.StatusBadRequest)
-	}
 
 	var priceData types.PriceData
+	var err error
 	pluginKey := c.GetString("task_plugin_key")
 	pinnedValue, _ := c.Get(jsplugin.ContextKeyPinnedPlugin)
 	pinnedPlugin, _ := pinnedValue.(jsplugin.PinnedPlugin)
@@ -334,36 +318,17 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		pluginKey = pinnedPlugin.Plugin.Meta.Key
 	}
 	exprStr, overridden, exists := billing_setting.ResolveTaskBillingExpr(pluginKey, modelName, info.UpstreamModelName)
-	useTiered := !hasTaskBillingConfig && (exists || billing_setting.GetBillingMode(modelName) == billing_setting.BillingModeTieredExpr)
+	useTiered := exists || billing_setting.GetBillingMode(modelName) == billing_setting.BillingModeTieredExpr
 	// A plugin that also relays the model charges its chat requests with the
 	// model-level price. Its tasks share only a per-call price or a usage
 	// expression; any other price would charge them a chat price.
 	relaysModel := pinnedPlugin.Plugin != nil && pinnedPlugin.Plugin.Meta.RelaysModel(modelName)
-	if !hasTaskBillingConfig && exists && !billing_setting.TaskPriceExpr(exprStr, overridden, relaysModel) {
+	if exists && !billing_setting.TaskPriceExpr(exprStr, overridden, relaysModel) {
 		err = errors.New(i18n.T(c, i18n.MsgRelayTaskPriceNotConfigured, map[string]any{"Model": modelName, "Plugin": pluginKey}))
 		return nil, service.TaskErrorWrapper(err, "model_price_error", http.StatusBadRequest, common.UpstreamAddresses(c)...)
 	}
 
-	if hasTaskBillingConfig && taskBillingConfig.Mode == taskbilling.ModeTokenParametric {
-		if taskBillingEvaluation.TokenPrice == nil {
-			return nil, service.TaskErrorWrapperLocal(
-				fmt.Errorf("token_parametric task billing did not select a token price"),
-				"invalid_task_billing",
-				http.StatusBadRequest,
-			)
-		}
-		groupRatioInfo := helper.HandleGroupRatio(c, info)
-		quota := configuredTaskTokenPreconsumeQuota(taskBillingEvaluation.TokenPrice.UnitPrice, groupRatioInfo.GroupRatio)
-		priceData = types.PriceData{
-			FreeModel:             quota == 0,
-			Quota:                 quota,
-			GroupRatioInfo:        groupRatioInfo,
-			TaskTokenPrice:        taskBillingEvaluation.TokenPrice,
-			TaskTokenQuotaPerUnit: common.QuotaPerUnit,
-			TaskBillingMode:       taskBillingConfig.Mode,
-			TaskBillingVersion:    taskBillingConfig.Version,
-		}
-	} else if useTiered {
+	if useTiered {
 		provider, supported := adaptor.(channel.TaskUsageFactsProvider)
 		if billingexpr.UsesFixedPricing(exprStr) {
 			return nil, service.TaskErrorWrapper(fmt.Errorf("fixed pricing is not supported for task usage expressions"), "model_price_error", http.StatusBadRequest, common.UpstreamAddresses(c)...)
@@ -401,7 +366,7 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{BillingMode: billing_setting.BillingModeTieredExpr, ModelName: modelName, ExprString: exprStr, ExprHash: billingexpr.ExprHashString(exprStr), GroupRatio: groupRatioInfo.GroupRatio, EstimatedQuotaBeforeGroup: cost * common.QuotaPerUnit, EstimatedQuotaAfterGroup: quota, EstimatedTier: trace.MatchedTier, QuotaPerUnit: common.QuotaPerUnit, ExprVersion: billingexpr.ExprVersion(exprStr), TaskUsageBilling: true, UsageFacts: facts}
 	} else {
 		priceData, err = helper.ModelPriceHelperPerCall(c, info)
-		if err == nil && !hasTaskBillingConfig && relaysModel && !priceData.UsePrice {
+		if err == nil && relaysModel && !priceData.UsePrice {
 			err = errors.New(i18n.T(c, i18n.MsgRelayTaskPriceNotConfigured, map[string]any{"Model": modelName, "Plugin": pluginKey}))
 		}
 		if err != nil {
@@ -422,24 +387,8 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		}
 	}
 
-	// 5. 显式固定任务计费优先；未配置且非 tiered_expr 时让适配器根据用户请求提供 OtherRatios。
-	if hasTaskBillingConfig {
-		if taskBillingConfig.Mode != taskbilling.ModeTokenParametric && !info.PriceData.UsePrice {
-			return nil, service.TaskErrorWrapperLocal(
-				fmt.Errorf("task billing for model %s requires a ModelPrice", modelName),
-				"invalid_task_billing",
-				http.StatusBadRequest,
-			)
-		}
-		if taskBillingConfig.Mode != taskbilling.ModeTokenParametric {
-			info.PriceData.TaskBillingMode = taskBillingConfig.Mode
-			info.PriceData.TaskBillingVersion = taskBillingConfig.Version
-			for k, v := range taskBillingEvaluation.Ratios {
-				info.PriceData.AddOtherRatio(k, v)
-			}
-			info.PriceData.TaskBillingSurcharge = taskBillingEvaluation.Surcharge
-		}
-	} else if info.TieredBillingSnapshot == nil {
+	// 5. 非 tiered_expr 时让适配器根据用户请求提供 OtherRatios。
+	if info.TieredBillingSnapshot == nil {
 		var estimatedRatios map[string]float64
 		if validatedProvider, ok := adaptor.(channel.TaskValidatedBillingProvider); ok {
 			estimatedRatios, err = validatedProvider.EstimateBillingValidated(c, info)
@@ -454,22 +403,10 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 				info.PriceData.AddOtherRatio(k, v)
 			}
 		}
-		if !info.PriceData.UsePrice && relaycommon.TaskRequestHasReferenceVideo(c) {
-			if ratio, ok := ratio_setting.GetVideoInputRatio(modelName); ok {
-				info.PriceData.AddOtherRatio("video_input", ratio)
-			}
-		}
 	}
 
 	// 6. 将 OtherRatios 应用到基础额度（饱和转换，防止溢出成负数）
-	if hasTaskBillingConfig && taskBillingConfig.Mode != taskbilling.ModeTokenParametric {
-		quota, clamp := configuredTaskBillingQuota(info.PriceData)
-		info.PriceData.Quota = quota
-		noteTaskQuotaClamp(info, clamp)
-		if info.PriceData.Quota > 0 {
-			info.PriceData.FreeModel = false
-		}
-	} else if !hasTaskBillingConfig && info.TieredBillingSnapshot == nil && !common.StringsContains(constant.TaskPricePatches, modelName) {
+	if info.TieredBillingSnapshot == nil && !common.StringsContains(constant.TaskPricePatches, modelName) {
 		quotaWithRatios := info.PriceData.ApplyOtherRatiosToFloat(float64(info.PriceData.Quota))
 		quota, clamp := common.QuotaFromFloatChecked(quotaWithRatios)
 		info.PriceData.Quota = quota
@@ -548,7 +485,7 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 				noteTaskQuotaClamp(info, settlement.Clamp)
 			}
 		}
-	} else if !hasTaskBillingConfig {
+	} else {
 		if adjustedRatios := adaptor.AdjustBillingOnSubmit(info, parsed.TaskData); len(adjustedRatios) > 0 {
 			if adjustedQuota, ok := recalcQuotaFromRatios(info, adjustedRatios); ok {
 				// 基于调整后的 ratios 重新计算 quota
@@ -623,24 +560,6 @@ func applyTaskParamOverride(c *gin.Context, info *relaycommon.RelayInfo) (func()
 		c.Request.ContentLength = originalContentLength
 	}
 	return restore, nil
-}
-
-// configuredTaskBillingQuota applies additive prices before the normal group
-// ratio: (ModelPrice × ratios + additive price) × QuotaPerUnit × GroupRatio.
-func configuredTaskBillingQuota(priceData types.PriceData) (int, *common.QuotaClamp) {
-	price := priceData.ApplyOtherRatiosToFloat(priceData.ModelPrice)
-	if priceData.TaskBillingSurcharge != nil {
-		price += priceData.TaskBillingSurcharge.Price
-	}
-	return common.QuotaFromFloatChecked(price * common.QuotaPerUnit * priceData.GroupRatioInfo.GroupRatio)
-}
-
-func configuredTaskTokenPreconsumeQuota(unitPrice, groupRatio float64) int {
-	if unitPrice <= 0 || groupRatio <= 0 {
-		return 0
-	}
-	const estimatedTaskTokens = 250_000
-	return max(1, billingexpr.QuotaRound(unitPrice*estimatedTaskTokens/1_000_000*common.QuotaPerUnit*groupRatio))
 }
 
 // recalcQuotaFromRatios 根据 adjustedRatios 重新计算 quota。
