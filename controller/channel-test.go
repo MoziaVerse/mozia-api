@@ -111,12 +111,9 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		constant.ChannelTypeKling,
 		constant.ChannelTypeJimeng,
 		constant.ChannelTypeDoubaoVideo,
-		constant.ChannelTypeMoziaGlobalaiopc,
-		constant.ChannelTypeMoziaSeedanceGen,
 		constant.ChannelTypeMoziaSeedanceVideos,
 		constant.ChannelTypeMoziaArtsapi,
 		constant.ChannelTypeMoziaH3,
-		constant.ChannelTypeMoziaH3VDN,
 		constant.ChannelTypeVidu,
 		constant.ChannelTypeTaskPlugin,
 	}
@@ -290,12 +287,6 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 
 	info.IsChannelTest = true
 	info.InitChannelMeta(c)
-	defer func() {
-		service.FinishSupplierAttempt(c, info, testOutcome.newAPIError, false)
-		if routing := service.SupplierRoutingState(c); routing != nil && routing.Cancel != nil {
-			routing.Cancel()
-		}
-	}()
 
 	err = attachTestBillingRequestInput(info, request)
 	if err != nil {
@@ -491,10 +482,6 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	c.Request.Body = io.NopCloser(bytes.NewBuffer(jsonData))
 	resp, err := adaptor.DoRequest(c, info, requestBody)
 	if err != nil {
-		var admission *service.SupplierAdmissionError
-		if errors.As(err, &admission) {
-			return testResult{context: c, localErr: err, newAPIError: service.SupplierRoutingError(err)}
-		}
 		return testResult{
 			context:     c,
 			localErr:    err,

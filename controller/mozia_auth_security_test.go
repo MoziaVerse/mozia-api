@@ -116,7 +116,7 @@ func TestSSOServiceCredentialRejectsPersonalTokensAndSupportsIdempotentTopUp(t *
 
 func TestMegaCatalogCredentialAndRootSessionBoundaries(t *testing.T) {
 	db := setupManageUserTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.VendorFiling{}, &model.OpenRouterModelMeta{}, &model.Option{}))
+	require.NoError(t, db.AutoMigrate(&model.VendorFiling{}, &model.Option{}))
 	t.Setenv("MOZIA_MEGA_CATALOG_SERVICE_TOKEN", "mega-catalog-secret-token")
 
 	legacyPAT := "legacy-root-catalog-pat"
@@ -162,15 +162,11 @@ func TestMegaCatalogCredentialAndRootSessionBoundaries(t *testing.T) {
 	engine.Use(middleware.AccessTokenAudit())
 	vf := engine.Group("/api/mozia/vendor-filing", middleware.MegaCatalogOrRootSessionAuth())
 	vf.GET("/", GetAllVendorFilings)
-	or := engine.Group("/api/mozia/openrouter-model", middleware.MegaCatalogOrRootSessionAuth())
-	or.GET("/", GetAllOpenRouterModelMetas)
-	redirect := engine.Group("/api/mozia/user-model-redirect", middleware.RootSessionOnlyAuth())
-	redirect.GET("/", GetMoziaUserModelRedirects)
 	authzGroup := engine.Group("/api/authz", middleware.RootAuth())
 	authzGroup.GET("/admins", GetManagedAdmins)
 
-	// Mega service token accesses ONLY vendor-filing and openrouter-model.
-	for _, path := range []string{"/api/mozia/vendor-filing/", "/api/mozia/openrouter-model/"} {
+	// Mega catalog service token accesses ONLY vendor-filing.
+	for _, path := range []string{"/api/mozia/vendor-filing/"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		req.Header.Set("Authorization", "Bearer mega-catalog-secret-token")
 		rec := httptest.NewRecorder()
@@ -194,8 +190,8 @@ func TestMegaCatalogCredentialAndRootSessionBoundaries(t *testing.T) {
 		}
 	}
 
-	// Mega catalog credential MUST NOT access user-model-redirect or /api/authz/*.
-	for _, forbiddenPath := range []string{"/api/mozia/user-model-redirect/", "/api/authz/admins"} {
+	// Mega catalog credential MUST NOT access /api/authz/*.
+	for _, forbiddenPath := range []string{"/api/authz/admins"} {
 		req := httptest.NewRequest(http.MethodGet, forbiddenPath, nil)
 		req.Header.Set("Authorization", "Bearer mega-catalog-secret-token")
 		rec := httptest.NewRecorder()

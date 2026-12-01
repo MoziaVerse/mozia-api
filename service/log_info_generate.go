@@ -93,10 +93,6 @@ func AppendRelayLogAdminInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo,
 	if common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens) {
 		other.SetAdmin("local_count_tokens", true)
 	}
-	if ruleID := common.GetContextKeyString(ctx, constant.ContextKeyConditionalRouteID); ruleID != "" {
-		other.SetAdmin("routing_rule_id", ruleID)
-		other.SetAdmin("routing_target_channel_id", common.GetContextKeyInt(ctx, constant.ContextKeyRouteChannelID))
-	}
 
 	AppendChannelAffinityAdminInfo(ctx, other)
 	if events := RequestPolicy(ctx).Events(); len(events) > 0 {
@@ -126,11 +122,6 @@ func GenerateTextOtherInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, m
 	if relayInfo.IsModelMapped {
 		other.SetPublic("is_model_mapped", true)
 		other.SetPublic("upstream_model_name", relayInfo.UpstreamModelName)
-	}
-	requestedModel := common.GetContextKeyString(ctx, constant.ContextKeyRequestedModel)
-	if requestedModel != "" {
-		other.SetPublic("requested_model", requestedModel)
-		other.SetPublic("effective_model", relayInfo.OriginModelName)
 	}
 
 	isSystemPromptOverwritten := common.GetContextKeyBool(ctx, constant.ContextKeySystemPromptOverride)

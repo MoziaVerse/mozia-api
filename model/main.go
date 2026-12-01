@@ -218,7 +218,7 @@ func InitDB() (err error) {
 			if err := EnsureLegacyAccessTokenRetireAt(common.GetTimestamp()); err != nil {
 				common.SysError(common.LogText("initialize legacy access token deadline: %s", err.Error()))
 			}
-			return RegisterSupplierChannelGuards(DB)
+			return nil
 		}
 		if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
 			//_, _ = sqlDB.Exec("ALTER TABLE channels MODIFY model_mapping TEXT;") // TODO: delete this line when most users have upgraded
@@ -228,7 +228,7 @@ func InitDB() (err error) {
 		if err != nil {
 			return err
 		}
-		return RegisterSupplierChannelGuards(DB)
+		return nil
 	} else {
 		common.FatalLog(err)
 	}
@@ -363,7 +363,6 @@ func migrateDB() error {
 		&Model{},
 		&Vendor{},
 		&VendorFiling{},
-		&OpenRouterModelMeta{},
 		&MoziaWalletBalance{},
 		&MoziaWalletTransaction{},
 		&MoziaWalletReservation{},
@@ -392,7 +391,6 @@ func migrateDB() error {
 		&ResellerPriceRule{},
 		&ResellerRequestSettlement{},
 		&ChannelCostPricing{},
-		&Supplier{}, &SupplierPool{}, &SupplierBinding{}, &SupplierRoutingRule{}, &RoutingRevision{}, &SupplierAttempt{},
 		&SystemInstance{},
 		&SystemTask{},
 		&SystemTaskLock{},
@@ -421,7 +419,7 @@ func migrateDB() error {
 			return err
 		}
 	}
-	return MigrateSupplierResources()
+	return nil
 }
 
 func migrateLOGDB() error {

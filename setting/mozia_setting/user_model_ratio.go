@@ -49,15 +49,13 @@ func (r UserModelRatio) Expired(now int64) bool {
 const expiredRuleRetention = 7 * 24 * time.Hour
 
 type MoziaSetting struct {
-	UserModelRatios    *types.RWMap[string, UserModelRatio] `json:"user_model_ratios"`
-	UserModelRedirects *userModelRedirectRules              `json:"user_thinking_disabled_redirects"`
+	UserModelRatios *types.RWMap[string, UserModelRatio] `json:"user_model_ratios"`
 }
 
 var userModelRatioMap = types.NewRWMap[string, UserModelRatio]()
 
 var moziaSetting = MoziaSetting{
-	UserModelRatios:    userModelRatioMap,
-	UserModelRedirects: userModelRedirectMap,
+	UserModelRatios: userModelRatioMap,
 }
 
 func init() {

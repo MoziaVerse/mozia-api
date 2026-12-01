@@ -20,7 +20,6 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/setting/mozia_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/MoeForge/moego/ojson"
@@ -28,9 +27,8 @@ import (
 )
 
 type ModelRequest struct {
-	Model        string `json:"model"`
-	Group        string `json:"group,omitempty"`
-	ThinkingType string `json:"-"`
+	Model string `json:"model"`
+	Group string `json:"group,omitempty"`
 }
 
 func Distribute() func(c *gin.Context) {
@@ -52,8 +50,7 @@ func Distribute() func(c *gin.Context) {
 			abortWithOpenAiMessage(c, invalidRequestStatus(err), i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": err.Error()}))
 			return
 		}
-		c.Set("call_analytics_requested_model", modelRequest.Model)
-		// Check the requested public ID before redirects and specific-channel routing.
+		// Check the requested public ID before specific-channel routing.
 		// Task fetches remain available after authorization is revoked; submissions
 		// whose model is resolved later (such as remix) are checked at submission.
 		if shouldSelectChannel {
@@ -62,80 +59,60 @@ func Distribute() func(c *gin.Context) {
 				return
 			}
 		}
-		pin, pinned, _ := constraints.ResolvedPin()
-		checkTokenModelAccess := func(targetModel string, forbiddenMsg string) bool {
-			if !common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled) {
-				return true
-			}
-			s, ok := common.GetContextKey(c, constant.ContextKeyTokenModelLimit)
-			if !ok {
-				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorTokenNoModelAccess))
-				return false
-			}
-			tokenModelLimit, ok := s.(map[string]bool)
-			if !ok {
-				tokenModelLimit = map[string]bool{}
-			}
-			if !TokenModelLimitAllows(tokenModelLimit, targetModel) {
-				abortWithOpenAiMessage(c, http.StatusForbidden, forbiddenMsg)
-				return false
-			}
-			return true
-		}
+		_, pinned, _ := constraints.ResolvedPin()
 		if !pinned {
-			if !checkTokenModelAccess(modelRequest.Model, i18n.T(c, i18n.MsgDistributorTokenModelForbidden, map[string]any{"Model": modelRequest.Model})) {
-				return
-			}
-		}
-		if shouldSelectChannel {
-			if modelRequest.Model == "" {
-				abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorModelNameRequired))
-				return
-			}
-			sourceModel := modelRequest.Model
-			if err := applyUserModelRedirect(c, modelRequest); err != nil {
-				abortWithOpenAiMessage(c, http.StatusBadRequest, err.Error())
-				return
-			}
-			c.Set("call_analytics_effective_model", modelRequest.Model)
-			if common.GetContextKeyString(c, constant.ContextKeyRequestedModel) != "" {
-				if pinned && !checkTokenModelAccess(sourceModel, i18n.T(c, i18n.MsgDistributorTokenModelForbidden, map[string]any{"Model": sourceModel})) {
+			// Select a channel for the user
+			// check token model mapping
+			modelLimitEnable := common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled)
+			if modelLimitEnable {
+				s, ok := common.GetContextKey(c, constant.ContextKeyTokenModelLimit)
+				if !ok {
+					// token model limit is empty, all models are not allowed
+					abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorTokenNoModelAccess))
 					return
 				}
-				if !checkTokenModelAccess(modelRequest.Model, "token has no access to routing target model") {
-					return
+				var tokenModelLimit map[string]bool
+				tokenModelLimit, ok = s.(map[string]bool)
+				if !ok {
+					tokenModelLimit = map[string]bool{}
 				}
-				if apiErr := service.EnforceResellerModelAccess(c.GetInt("id"), modelRequest.Model); apiErr != nil {
-					abortWithOpenAiMessage(c, apiErr.StatusCode, apiErr.Error(), apiErr.GetErrorCode())
-					return
-				}
-				if target := common.GetContextKeyInt(c, constant.ContextKeyRouteChannelID); target > 0 && pinned && pin.ChannelId != target {
-					abortWithOpenAiMessage(c, http.StatusForbidden, "specified channel conflicts with routing rule")
+				if !TokenModelLimitAllows(tokenModelLimit, modelRequest.Model) {
+					abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorTokenModelForbidden, map[string]any{"Model": modelRequest.Model}))
 					return
 				}
 			}
-			if !pinned && strings.HasPrefix(c.Request.URL.Path, "/pg/chat/completions") {
-				usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
-				playgroundRequest := &dto.PlayGroundRequest{}
-				err = common.UnmarshalBodyReusable(c, playgroundRequest)
-				if err != nil {
-					abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorInvalidPlayground, map[string]any{"Error": err.Error()}))
+
+			if shouldSelectChannel {
+				if modelRequest.Model == "" {
+					abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorModelNameRequired))
 					return
 				}
-				if playgroundRequest.Group != "" {
-					if !service.GroupInUserUsableGroups(usingGroup, playgroundRequest.Group) && playgroundRequest.Group != usingGroup {
-						abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorGroupAccessDenied))
+				// check path is /pg/chat/completions
+				if strings.HasPrefix(c.Request.URL.Path, "/pg/chat/completions") {
+					usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+					playgroundRequest := &dto.PlayGroundRequest{}
+					err = common.UnmarshalBodyReusable(c, playgroundRequest)
+					if err != nil {
+						abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorInvalidPlayground, map[string]any{"Error": err.Error()}))
 						return
 					}
-					common.SetContextKey(c, constant.ContextKeyUsingGroup, playgroundRequest.Group)
+					if playgroundRequest.Group != "" {
+						if !service.GroupInUserUsableGroups(usingGroup, playgroundRequest.Group) && playgroundRequest.Group != usingGroup {
+							abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorGroupAccessDenied))
+							return
+						}
+						common.SetContextKey(c, constant.ContextKeyUsingGroup, playgroundRequest.Group)
+					}
 				}
 			}
+		} else if shouldSelectChannel && modelRequest.Model == "" {
+			abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorModelNameRequired))
+			return
 		}
 		if pinned || shouldSelectChannel {
 			usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
-			routeTarget := common.GetContextKeyInt(c, constant.ContextKeyRouteChannelID)
 			var selectErr *service.ChannelSelectError
-			if value, exists := c.Get(contextKeyTaskPluginEndpointSelection); exists && !pinned && routeTarget == 0 {
+			if value, exists := c.Get(contextKeyTaskPluginEndpointSelection); exists && !pinned {
 				if selected, ok := value.(taskPluginEndpointSelection); ok && selected.Model == modelRequest.Model && selected.Channel != nil && selected.Channel.Status == common.ChannelStatusEnabled {
 					if matches, _ := model.ChannelSatisfiesFilters(selected.Channel, modelRequest.Model, constraints.Filters); matches {
 						channel = selected.Channel
@@ -155,10 +132,9 @@ func Distribute() func(c *gin.Context) {
 				if selectErr.FilterKind == taskdto.FilterTaskPluginIdentity {
 					logTaskPluginChannelDecision(c, selectErr.Channel, modelRequest.Model, "channel_rejected", "identity_mismatch")
 				}
-				displayModel := common.GetStringIfEmpty(common.GetContextKeyString(c, constant.ContextKeyUserVisibleModel), modelRequest.Model)
 				message := selectErr.Message
 				if selectErr.NoAvailableChannel {
-					message = noAvailableChannelMessage(c, usingGroup, displayModel)
+					message = noAvailableChannelMessage(c, usingGroup, modelRequest.Model)
 				} else if selectErr.MessageID != "" {
 					message = i18n.T(c, selectErr.MessageID, selectErr.Params)
 				}
@@ -167,15 +143,6 @@ func Distribute() func(c *gin.Context) {
 			}
 		}
 		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
-		if common.GetContextKeyInt(c, constant.ContextKeyRouteChannelID) > 0 && channel != nil {
-			// Reuse the strict-channel pin contract for retries and supplier admission.
-			service.GetChannelConstraints(c).AddPin(taskdto.ChannelPin{
-				ChannelId: channel.Id,
-				Source:    taskdto.PinSourceToken,
-				Rank:      taskdto.PinRankToken,
-				RetryMode: taskdto.PinRetrySingleAttempt,
-			})
-		}
 		if shouldSelectChannel || channel != nil {
 			if apiErr := SetupContextForSelectedChannel(c, channel, modelRequest.Model); apiErr != nil {
 				abortWithOpenAiMessage(c, apiErr.StatusCode, apiErr.Error(), apiErr.GetErrorCode())
@@ -183,15 +150,8 @@ func Distribute() func(c *gin.Context) {
 			}
 		}
 		c.Next()
-		if routing := service.SupplierRoutingState(c); routing != nil && routing.Current != nil && routing.Current.Status != "success" {
-			return
-		}
 		if channel != nil && c.Writer != nil && c.Writer.Status() < http.StatusBadRequest {
-			successfulID := c.GetInt("supplier_success_channel_id")
-			if successfulID == 0 {
-				successfulID = channel.Id
-			}
-			service.RecordChannelAffinity(c, successfulID)
+			service.RecordChannelAffinity(c, channel.Id)
 		}
 	}
 }
@@ -373,7 +333,7 @@ func getModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
 	if keys.count > 1 {
 		return nil, errors.New("model must be provided once")
 	}
-	values, err := common.ReadBodyJSONFields(storage, "model", "group", "thinking.type")
+	values, err := common.ReadBodyJSONFields(storage, "model", "group")
 	if err != nil {
 		return nil, err
 	}
@@ -385,10 +345,6 @@ func getModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
 	if err != nil {
 		return nil, err
 	}
-	thinkingType := ""
-	if values[2].Exists() && values[2].Type == ojson.String {
-		thinkingType = values[2].String()
-	}
 
 	if _, seekErr := storage.Seek(0, io.SeekStart); seekErr != nil {
 		return nil, seekErr
@@ -396,61 +352,9 @@ func getModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
 	c.Request.Body = io.NopCloser(storage)
 
 	return &ModelRequest{
-		Model:        model,
-		Group:        group,
-		ThinkingType: thinkingType,
+		Model: model,
+		Group: group,
 	}, nil
-}
-
-func applyUserModelRedirect(c *gin.Context, request *ModelRequest) error {
-	if request == nil || len(mozia_setting.GetUserModelRedirects()) == 0 {
-		return nil
-	}
-	var body []byte
-	if strings.HasPrefix(c.GetHeader("Content-Type"), "application/json") {
-		storage, err := common.GetBodyStorage(c)
-		if err != nil {
-			return err
-		}
-		if storage.IsDisk() {
-			reader, err := storage.NewReader()
-			if err != nil {
-				return err
-			}
-			body, err = io.ReadAll(reader)
-			_ = reader.Close()
-			if err != nil {
-				return err
-			}
-		} else {
-			body, err = storage.Bytes()
-			if err != nil {
-				return err
-			}
-		}
-		if !ojson.ValidBytes(body) {
-			return errors.New("invalid JSON request body")
-		}
-		if _, err := storage.Seek(0, io.SeekStart); err != nil {
-			return err
-		}
-		c.Request.Body = io.NopCloser(storage)
-	}
-	rule, ok := mozia_setting.MatchUserModelRedirect(c.GetInt("id"), request.Model, c.Request.URL.Path, request.ThinkingType, body)
-	if !ok {
-		return nil
-	}
-	common.SetContextKey(c, constant.ContextKeyConditionalRouteID, rule.ID)
-	common.SetContextKey(c, constant.ContextKeyRouteChannelID, rule.TargetChannelId)
-	common.SetContextKey(c, constant.ContextKeyRequestedModel, request.Model)
-	if rule.OnlyThinkingDisabled {
-		common.SetContextKey(c, constant.ContextKeyStripRedirectThinking, true)
-	}
-	if rule.Seamless && common.GetUserVisibleModel(c, "") == "" {
-		common.SetContextKey(c, constant.ContextKeyUserVisibleModel, request.Model)
-	}
-	request.Model = rule.TargetModel
-	return nil
 }
 
 // jsonModelKeyCounter counts top-level model keys while JSON validation reads
@@ -696,12 +600,11 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 		if err != nil {
 			return nil, false, err
 		}
-		modelRequest = *req
+		modelRequest.Model = req.Model
+		modelRequest.Group = req.Group
 		common.SetContextKey(c, constant.ContextKeyTokenGroup, modelRequest.Group)
 	}
 
-	// Snapshot the public name before billing suffixes, redirects and channel mappings.
-	common.SetContextKey(c, constant.ContextKeyUserVisibleModel, modelRequest.Model)
 	return &modelRequest, shouldSelectChannel, nil
 }
 

@@ -82,8 +82,6 @@ type TokenCountMeta struct {
 }
 
 type RelayInfo struct {
-	SupplierPriceFrozen bool
-
 	TokenId        int
 	TokenKey       string
 	TokenGroup     string
@@ -250,11 +248,6 @@ type RelayInfo struct {
 	conversionDiagnostics          []types.ConversionDiagnostic
 	conversionDiagnosticKeys       map[conversionDiagnosticKey]struct{}
 	conversionDiagnosticsTruncated bool
-
-	// SuppressReasoningContent is set when the channel enables
-	// hide_reasoning_when_disabled and the client asked to disable thinking;
-	// OpenAI-format responses then drop reasoning_content / reasoning.
-	SuppressReasoningContent bool
 
 	ThinkingContentInfo
 	TokenCountMeta
@@ -1027,7 +1020,6 @@ func (info *RelayInfo) ConvOptions() *convmeta.Options {
 	if info != nil {
 		if info.ChannelMeta != nil {
 			options.ToolLossPolicy = types.ConversionLossPolicy(info.ChannelOtherSettings.ToolLossPolicy)
-			options.Claude.MergeInlineSystemMessage = info.ChannelOtherSettings.MergeInlineSystemMessage
 		}
 		info.convOptions = options
 	}

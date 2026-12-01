@@ -41,9 +41,7 @@ import {
 import { useTranslation } from 'react-i18next'
 
 import type { SidebarBadges, SidebarData } from '@/components/layout/types'
-import { hasPermission } from '@/lib/admin-permissions'
 import { ROLE } from '@/lib/roles'
-import { useAuthStore } from '@/stores/auth-store'
 
 /**
  * Root navigation groups for the application sidebar.
@@ -53,7 +51,6 @@ import { useAuthStore } from '@/stores/auth-store'
  */
 export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
   const { t } = useTranslation()
-  const user = useAuthStore((state) => state.auth.user)
 
   return {
     navGroups: [
@@ -141,25 +138,6 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             url: '/channels',
             icon: Radio,
           },
-          ...(hasPermission(user, 'channel', 'read')
-            ? [
-                {
-                  title: t('Suppliers'),
-                  url: '/suppliers',
-                  icon: Box,
-                },
-                {
-                  title: t('Resource pools'),
-                  url: '/resource-pools',
-                  icon: ServerCog,
-                },
-                {
-                  title: t('Supplier monitoring'),
-                  url: '/supplier-monitor',
-                  icon: Activity,
-                },
-              ]
-            : []),
           {
             title: t('Models'),
             url: '/models/metadata',
@@ -207,15 +185,6 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             // Model pricing lives in System Settings.
             badge: badges.modelPricing,
           },
-          ...(hasPermission(user, 'general_admin', 'access')
-            ? [
-                {
-                  title: t('Call Analytics'),
-                  url: '/call-analytics',
-                  icon: Activity,
-                },
-              ]
-            : []),
           {
             title: t('Mozia Settings'),
             url: '/mozia-settings/model-quota-policies',

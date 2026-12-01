@@ -35,7 +35,7 @@ func TestRootSessionOnlyAndMegaCatalogAuth(t *testing.T) {
 	t.Setenv("RESELLER_SERVICE_WRITE_RATE_LIMIT", "1000")
 
 	router := gin.New()
-	router.GET("/api/mozia/user-model-redirect", RootSessionOnlyAuth(), func(c *gin.Context) {
+	router.GET("/api/mozia/root-only-probe", RootSessionOnlyAuth(), func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"success": true, "id": c.GetInt("id")})
 	})
 	router.GET("/api/mozia/vendor-filing", MegaCatalogOrRootSessionAuth(), func(c *gin.Context) {
@@ -53,14 +53,14 @@ func TestRootSessionOnlyAndMegaCatalogAuth(t *testing.T) {
 	}
 
 	// RootSessionOnlyAuth: accepts live Root login JWT, rejects Admin JWT, PATs, and Mega catalog token.
-	res := call("/api/mozia/user-model-redirect", rootBundle.AccessToken)
+	res := call("/api/mozia/root-only-probe", rootBundle.AccessToken)
 	require.Equal(t, http.StatusOK, res.Code, res.Body.String())
 	assert.JSONEq(t, `{"id":1,"success":true}`, res.Body.String())
 
-	assert.Equal(t, http.StatusForbidden, call("/api/mozia/user-model-redirect", adminBundle.AccessToken).Code)
-	assert.Equal(t, http.StatusForbidden, call("/api/mozia/user-model-redirect", rootLegacy).Code)
-	assert.Equal(t, http.StatusForbidden, call("/api/mozia/user-model-redirect", rootScopedPAT).Code)
-	assert.Equal(t, http.StatusUnauthorized, call("/api/mozia/user-model-redirect", megaCatalogToken).Code)
+	assert.Equal(t, http.StatusForbidden, call("/api/mozia/root-only-probe", adminBundle.AccessToken).Code)
+	assert.Equal(t, http.StatusForbidden, call("/api/mozia/root-only-probe", rootLegacy).Code)
+	assert.Equal(t, http.StatusForbidden, call("/api/mozia/root-only-probe", rootScopedPAT).Code)
+	assert.Equal(t, http.StatusUnauthorized, call("/api/mozia/root-only-probe", megaCatalogToken).Code)
 
 	// MegaCatalogOrRootSessionAuth: accepts Mega catalog service token or live Root login JWT; rejects PATs and Admin JWT.
 	res = call("/api/mozia/vendor-filing", megaCatalogToken)

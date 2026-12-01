@@ -46,11 +46,6 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
 	}
-	if c != nil && !c.IsWebsocket() {
-		if err := service.InitSupplierRouting(c, info); err != nil {
-			return service.SupplierRoutingError(err)
-		}
-	}
 	if newAPIError := service.EnforceResellerModelAccess(info.UserId, info.OriginModelName); newAPIError != nil {
 		return newAPIError
 	}

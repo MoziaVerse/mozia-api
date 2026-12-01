@@ -55,7 +55,7 @@ func RootSessionOnlyAuth() func(c *gin.Context) {
 	}
 }
 
-// MegaCatalogOrRootSessionAuth guards /api/mozia/vendor-filing and /api/mozia/openrouter-model.
+// MegaCatalogOrRootSessionAuth guards /api/mozia/vendor-filing.
 // Per Q10 / D12, it accepts ONLY:
 // 1. Mozia Mega's dedicated catalog service credential (MOZIA_MEGA_CATALOG_SERVICE_TOKEN), or
 // 2. A live Root dashboard login session.

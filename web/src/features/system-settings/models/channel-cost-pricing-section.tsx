@@ -201,33 +201,17 @@ export function ChannelCostPricingSection() {
   })
   const mutation = useMutation({
     mutationFn: saveChannelCost,
-    onSuccess: (result) => {
-      toast.success(
-        t(
-          result.application === 'pending'
-            ? 'Quote saved; routing application pending'
-            : 'Channel cost saved'
-        )
-      )
+    onSuccess: () => {
+      toast.success(t('Channel cost saved'))
       setDraft(null)
       queryClient.invalidateQueries({ queryKey: ['channel-cost-pricing'] })
-      queryClient.invalidateQueries({ queryKey: ['supplier-routing'] })
-      queryClient.invalidateQueries({ queryKey: ['supplier-status'] })
     },
   })
   const deleteMutation = useMutation({
     mutationFn: deleteChannelCost,
-    onSuccess: (result) => {
-      toast.success(
-        t(
-          result.application === 'pending'
-            ? 'Quote saved; routing application pending'
-            : 'Channel cost deleted'
-        )
-      )
+    onSuccess: () => {
+      toast.success(t('Channel cost deleted'))
       queryClient.invalidateQueries({ queryKey: ['channel-cost-pricing'] })
-      queryClient.invalidateQueries({ queryKey: ['supplier-routing'] })
-      queryClient.invalidateQueries({ queryKey: ['supplier-status'] })
     },
   })
 

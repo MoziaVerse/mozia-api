@@ -20,7 +20,6 @@ func SetRouter(router *gin.Engine, assets WebAssets) {
 	SetVideoRouter(router)
 	SetSSOApiRouter(router)
 	SetMoziaManagerRouter(router)
-	SetOpenRouterApiRouter(router)
 	SetTaskRouter(router)
 	pluginDispatcher := SetPluginRouter(router)
 	frontendBaseUrl := os.Getenv("FRONTEND_BASE_URL")

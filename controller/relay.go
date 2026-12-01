@@ -102,8 +102,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	defer func() {
 		if newAPIError != nil {
-			c.Set("call_analytics_error_status", newAPIError.StatusCode)
-			c.Set("call_analytics_error_code", string(newAPIError.GetErrorCode()))
 			service.RecordRequestPolicyTermination(c, newAPIError)
 			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
 			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
@@ -159,7 +157,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		return
 	}
-	stripThinkingForModelRedirect(c, request)
 
 	relayInfo, err = relaycommon.GenRelayInfo(c, relayFormat, request, ws)
 	if err != nil {
@@ -188,17 +185,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		defer stopKeepAlive()
 	}
 
-	defer func() {
-		if routing := service.SupplierRoutingState(c); routing != nil {
-			routing.Cancel()
-		}
-	}()
-	defer func() {
-		if routing := service.SupplierRoutingState(c); routing != nil {
-			service.FinishSupplierAttempt(c, relayInfo, newAPIError, false)
-		}
-	}()
-
 	if newAPIError = relay.PrepareRequestBilling(c, relayInfo); newAPIError != nil {
 		return
 	}
@@ -217,9 +203,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	relayInfo.LastError = nil
 
 	maxAttempts := common.RetryTimes + 1
-	if routing := service.SupplierRoutingState(c); routing != nil {
-		maxAttempts = routing.Rule.MaxAttempts
-	}
 	for attempts := 0; attempts < maxAttempts; attempts++ {
 		if attempts > 0 {
 			retryParam.IncreaseRetry()
@@ -267,9 +250,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		finishReply()
 
-		service.FinishSupplierAttempt(c, relayInfo, newAPIError, false)
 		if newAPIError == nil {
-			c.Set("supplier_success_channel_id", channel.Id)
 			service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)
 			relayInfo.LastError = nil
 			return
@@ -343,15 +324,6 @@ func CountClaudeTokens(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"input_tokens": inputTokens})
 }
 
-func stripThinkingForModelRedirect(c *gin.Context, request dto.Request) {
-	if !common.GetContextKeyBool(c, constant.ContextKeyStripRedirectThinking) {
-		return
-	}
-	if openAIRequest, ok := request.(*dto.GeneralOpenAIRequest); ok {
-		openAIRequest.THINKING = nil
-	}
-}
-
 var upgrader = websocket.Upgrader{
 	Subprotocols: []string{"realtime", "responses"}, // WS 握手支持的协议，如果有使用 Sec-WebSocket-Protocol，则必须在此声明对应的 Protocol
 	CheckOrigin: func(r *http.Request) bool {
@@ -360,37 +332,6 @@ var upgrader = websocket.Upgrader{
 }
 
 func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service.RetryParam) (*model.Channel, *types.NewAPIError) {
-	if routing := service.SupplierRoutingState(c); routing != nil && routing.Shadow && !routing.ShadowRecorded {
-		routing.ShadowRecorded = true
-		if _, err := service.SelectSupplierChannel(c, info, nil); err != nil {
-			logger.LogWarn(c, "supplier shadow recommendation unavailable: "+err.Error())
-		}
-	}
-
-	if routing := service.SupplierRoutingState(c); routing != nil && routing.Managed && !routing.Shadow {
-		var locked *model.Channel
-		_, pinned, _ := service.GetChannelConstraints(c).ResolvedPin()
-		_, specified := c.Get("specific_channel_id")
-		if pinned || specified || service.ShouldSkipRetryAfterChannelAffinityFailure(c) {
-			var err error
-			locked, err = model.CacheGetChannel(c.GetInt("channel_id"))
-			if err != nil {
-				return nil, service.SupplierRoutingError(err)
-			}
-		}
-		ch, err := service.SelectSupplierChannel(c, info, locked)
-		if err != nil {
-			return nil, service.SupplierRoutingError(err)
-		}
-		if apiErr := middleware.SetupContextForSelectedChannel(c, ch, info.OriginModelName); apiErr != nil {
-			return nil, apiErr
-		}
-		service.RequestPolicy(c).BeginAttempt(ch, info.UsingGroup)
-		info.InitChannelMeta(c)
-		helper.RefreshUserModelRatio(c, info)
-		return ch, nil
-	}
-
 	if info.ChannelMeta == nil {
 		autoBan := c.GetBool("auto_ban")
 		autoBanInt := 1
@@ -874,7 +815,6 @@ func executeTaskSubmissionWith(
 
 	stage = "insert"
 	task := model.InitTask(result.Platform, relayInfo)
-	task.Properties.PublicModelName = common.GetUserVisibleModel(c, relayInfo.OriginModelName)
 	task.PrivateData.Execution = service.TaskExecutionSnapshotFromContext(c)
 	task.PrivateData.UpstreamTaskID = result.UpstreamTaskID
 	task.PrivateData.BillingSource = relayInfo.BillingSource
@@ -1016,7 +956,11 @@ func presentTaskSubmission(c *gin.Context, outcome *taskSubmissionOutcome) {
 			if err == nil {
 				viewValue, valueErr := taskPluginProtocolJSONValue(view)
 				if valueErr == nil {
-					if body, callErr := pinned.Plugin.Engine.CallPath(c.Request.Context(), "native", []string{pinned.Route.Render}, requestContext.JSValue(), viewValue); callErr == nil {
+					presenterContext := requestContext.JSValue()
+					if outcome.Task != nil && strings.TrimSpace(outcome.Task.Properties.OriginModelName) != "" {
+						presenterContext["model"] = strings.TrimSpace(outcome.Task.Properties.OriginModelName)
+					}
+					if body, callErr := pinned.Plugin.Engine.CallPath(c.Request.Context(), "native", []string{pinned.Route.Render}, presenterContext, viewValue); callErr == nil {
 						if replyErr := middleware.WriteNativeReply(c, http.StatusOK, body); replyErr == nil {
 							diagnostics.present(outcome.Task, "native_presenter")
 							return
@@ -1150,11 +1094,6 @@ func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, retryTimes int)
 		stop.Reason, stop.Source = "attempt_budget_exhausted", "global"
 	case service.GetChannelConstraints(c).SuppressesRetry():
 		stop.Reason, stop.Source = "pinned_channel", "channel_constraint"
-	case c.GetInt("channel_type") == constant.ChannelTypeMoziaH3VDN:
-		if !taskErr.LocalError && taskErr.Code == "fail_to_fetch_task" && taskErr.StatusCode == http.StatusTooManyRequests {
-			return retry
-		}
-		stop.Reason = "status_not_retryable"
 	case taskErr.StatusCode == http.StatusTooManyRequests, taskErr.StatusCode == 307:
 		return retry
 	case taskErr.StatusCode/100 == 5:

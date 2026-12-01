@@ -28,9 +28,6 @@ export const Route = createFileRoute(
   '/_authenticated/system-settings/models/$section'
 )({
   beforeLoad: ({ params }) => {
-    if (params.section === 'supplier-routing') {
-      throw redirect({ to: '/suppliers' })
-    }
     if (params.section === 'channel-affinity') {
       throw redirect({
         to: '/system-settings/request-policies/$section',

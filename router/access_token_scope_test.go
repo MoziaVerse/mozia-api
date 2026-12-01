@@ -78,9 +78,6 @@ var accessTokenExemptRoutes = []string{
 	"GET /api/v3/contents/generations/tasks/:task_id",
 	"DELETE /api/v3/contents/generations/tasks/:task_id",
 
-	// Public OpenRouter catalog endpoint.
-	"GET /api/openrouter/models",
-
 	// Internal Matrix SSO bridge routes (MOZIA_SSO_SERVICE_TOKEN).
 	"GET /api/sso/user/self",
 	"GET /api/sso/user/wallet",
@@ -181,7 +178,6 @@ func newAccessTokenScopeTestEngine(t *testing.T) *gin.Engine {
 		SetVideoRouter(engine)
 		SetSSOApiRouter(engine)
 		SetMoziaManagerRouter(engine)
-		SetOpenRouterApiRouter(engine)
 		SetTaskRouter(engine)
 	})
 	return engine

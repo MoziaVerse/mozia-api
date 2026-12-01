@@ -136,7 +136,7 @@ func fillTaskLimitUsage(usage *TaskLimitUsage, userId int, scopeMatch func(strin
 	tasks := model.GetUserRecentTasks(userId, nowUnix-86400, taskLimitRecentLimit)
 	streakOpen := true
 	for _, t := range tasks {
-		if scopeMatch != nil && !scopeMatch(t.PublicModelName()) {
+		if scopeMatch != nil && !scopeMatch(t.Properties.OriginModelName) {
 			continue
 		}
 		terminal := t.Status == model.TaskStatusSuccess || t.Status == model.TaskStatusFailure
@@ -388,7 +388,7 @@ func BuildTaskQueueView(userId int, userGroup, tokenGroup, modelPrefix string) *
 	})
 	for _, t := range active {
 		item := TaskQueueItem{
-			TaskID: t.TaskID, Model: t.PublicModelName(), Status: string(t.Status),
+			TaskID: t.TaskID, Model: t.Properties.OriginModelName, Status: string(t.Status),
 			ChannelId: t.ChannelId, SubmitTime: t.SubmitTime, StartTime: t.StartTime,
 		}
 		snap := snapshots[t.ChannelId]

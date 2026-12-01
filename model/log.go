@@ -144,6 +144,10 @@ func FormatRootLogs(logs []*Log) {
 	}
 }
 
+// LogTypeRequestOutcome marks retired call-analytics outcome rows in historical
+// databases so standard usage lists and exports continue to exclude them.
+const LogTypeRequestOutcome = 8
+
 func GetLogByTokenId(tokenId int) (logs []*Log, err error) {
 	order := "id desc"
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
@@ -290,7 +294,6 @@ func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string,
 	if other == nil {
 		other = NewLogOther()
 	}
-	modelName, other = applyUserVisibleModelToLog(c, modelName, other)
 	attachRequestBodyLog(c, other)
 	username := c.GetString("username")
 	requestId := c.GetString(common.RequestIdKey)
@@ -357,11 +360,9 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	// Request plugin report hooks read what the request settled, whether or
 	// not consume logs are kept.
 	common.SetContextKey(c, constant.ContextKeyConsumeLog, &params)
-	ObserveCallConsumption(c, params)
 	if !common.LogConsumeEnabled {
 		return
 	}
-	params.ModelName, params.Other = applyUserVisibleModelToLog(c, params.ModelName, params.Other)
 	logger.LogInfo(c, common.LogText("record consume log: userId=%d, params=%s", userId, common.GetJsonString(params)))
 	username := c.GetString("username")
 	requestId := c.GetString(common.RequestIdKey)
@@ -431,27 +432,6 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 			NodeName:            common.NodeName,
 		})
 	}
-}
-
-func applyUserVisibleModelToLog(c *gin.Context, modelName string, other *LogOther) (string, *LogOther) {
-	visibleModel := common.GetContextKeyString(c, constant.ContextKeyUserVisibleModel)
-	if visibleModel == "" {
-		return modelName, other
-	}
-	if other == nil {
-		other = NewLogOther()
-	}
-	if upstream, ok := other.public["upstream_model_name"]; ok {
-		if _, hasAdmin := other.adminInfo["upstream_model_name"]; !hasAdmin {
-			other.SetAdmin("upstream_model_name", upstream)
-		}
-		delete(other.public, "upstream_model_name")
-	}
-	delete(other.public, "requested_model")
-	delete(other.public, "effective_model")
-	other.SetAdmin("requested_model", visibleModel)
-	other.SetAdmin("effective_model", modelName)
-	return visibleModel, other
 }
 
 type RecordTaskBillingLogParams struct {

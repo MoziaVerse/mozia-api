@@ -1,7 +1,6 @@
 package relay
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -40,8 +39,6 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 	if request.WebSearchOptions != nil {
 		c.Set("chat_completion_web_search_context_size", request.WebSearchOptions.SearchContextSize)
 	}
-
-	info.SuppressReasoningContent = info.ChannelSetting.HideReasoningWhenDisabled && request.IsThinkingDisabled()
 
 	err = helper.ModelMappedHelper(c, info, request)
 	if err != nil {
@@ -165,10 +162,6 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 	var httpResp *http.Response
 	resp, err := adaptor.DoRequest(c, info, requestBody)
 	if err != nil {
-		var admission *service.SupplierAdmissionError
-		if errors.As(err, &admission) {
-			return service.SupplierRoutingError(err)
-		}
 		return types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
 	}
 

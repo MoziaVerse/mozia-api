@@ -340,11 +340,6 @@ func SetApiRouter(router *gin.Engine) {
 		logRoute := apiRouter.Group("/log")
 		logRoute.GET("/", middleware.AdminAuth(), middleware.RequirePermission(authz.GeneralAdminAccess), controller.GetAllLogs)
 		logRoute.GET("/stat", middleware.AdminAuth(), middleware.RequirePermission(authz.GeneralAdminAccess), controller.GetLogsStat)
-		logRoute.GET("/analytics", middleware.AdminAuth(), middleware.RequirePermission(authz.GeneralAdminAccess), controller.GetCallAnalytics)
-		logRoute.GET("/analytics/requests", middleware.AdminAuth(), middleware.RequirePermission(authz.GeneralAdminAccess), controller.GetCallAnalyticsRequestPage)
-		// Use business report paths so tracking filters do not block the dashboard.
-		logRoute.GET("/call-report", middleware.AdminAuth(), middleware.RequirePermission(authz.GeneralAdminAccess), controller.GetCallAnalytics)
-		logRoute.GET("/call-report/requests", middleware.AdminAuth(), middleware.RequirePermission(authz.GeneralAdminAccess), controller.GetCallAnalyticsRequestPage)
 		logRoute.GET("/self/stat", middleware.UserAuth(), controller.GetLogsSelfStat)
 		logRoute.GET("/channel_affinity_usage_cache", middleware.AdminAuth(), middleware.RequirePermission(authz.GeneralAdminAccess), controller.GetChannelAffinityUsageCacheStats)
 		logRoute.GET("/search", middleware.AdminAuth(), middleware.RequirePermission(authz.GeneralAdminAccess), controller.SearchAllLogs)
@@ -528,18 +523,6 @@ func SetMoziaManagerRouter(router *gin.Engine) {
 		vendorFilingRoute.DELETE("/:id", controller.DeleteVendorFiling)
 	}
 
-	// 内部管理平台专用：OpenRouter 模型元数据管理（仅超级管理员会话或 Mega 专用目录凭证）
-	openRouterMetaRoute := moziaRouter.Group("/openrouter-model")
-	openRouterMetaRoute.Use(middleware.MegaCatalogOrRootSessionAuth())
-	{
-		openRouterMetaRoute.GET("/", controller.GetAllOpenRouterModelMetas)
-		openRouterMetaRoute.GET("/prefill", controller.GetOpenRouterModelMetaPrefill)
-		openRouterMetaRoute.GET("/:id", controller.GetOpenRouterModelMeta)
-		openRouterMetaRoute.POST("/", controller.CreateOpenRouterModelMeta)
-		openRouterMetaRoute.PUT("/", controller.UpdateOpenRouterModelMeta)
-		openRouterMetaRoute.DELETE("/:id", controller.DeleteOpenRouterModelMeta)
-	}
-
 	walletRoute := moziaRouter.Group("/wallet")
 	walletRoute.Use(middleware.AdminAuth())
 	{
@@ -578,15 +561,6 @@ func SetMoziaManagerRouter(router *gin.Engine) {
 		userModelRatioRoute.DELETE("/:user_id", middleware.RequirePermission(authz.UserRatioWrite), controller.DeleteMoziaUserModelRatio)
 	}
 
-	userModelRedirectRoute := moziaRouter.Group("/user-model-redirect")
-	userModelRedirectRoute.Use(middleware.RootSessionOnlyAuth())
-	{
-		userModelRedirectRoute.GET("/", controller.GetMoziaUserModelRedirects)
-		userModelRedirectRoute.GET("/targets", controller.GetMoziaRoutingTargets)
-		userModelRedirectRoute.POST("/", controller.UpsertMoziaUserModelRedirect)
-		userModelRedirectRoute.DELETE("/:user_id", controller.DeleteMoziaUserModelRedirect)
-	}
-
 	modelPricingRoute := moziaRouter.Group("/model-pricing")
 	modelPricingRoute.Use(middleware.AdminAuth())
 	{
@@ -598,16 +572,5 @@ func SetMoziaManagerRouter(router *gin.Engine) {
 		modelPricingRoute.GET("/channel-costs", middleware.RequirePermission(authz.ModelPricingRead), controller.GetChannelCostPricing)
 		modelPricingRoute.PUT("/channel-costs", middleware.RequirePermission(authz.ModelPricingWrite), controller.UpsertChannelCostPricing)
 		modelPricingRoute.DELETE("/channel-costs/:id", middleware.RequirePermission(authz.ModelPricingWrite), controller.DeleteChannelCostPricing)
-	}
-}
-
-// SetOpenRouterApiRouter 注册 OpenRouter 对外接口。独立分组以避免与上游通用
-// API 中间件叠加，方便后续扩展 OpenRouter 侧的额外端点。
-func SetOpenRouterApiRouter(router *gin.Engine) {
-	openRouter := router.Group("/api/openrouter")
-	openRouter.Use(middleware.RouteTag("openrouter"))
-	openRouter.Use(gzip.Gzip(gzip.DefaultCompression))
-	{
-		openRouter.GET("/models", controller.ListOpenRouterModels)
 	}
 }

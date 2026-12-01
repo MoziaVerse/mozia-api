@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -124,27 +123,6 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 	userGroup := common.GetContextKeyString(param.Ctx, constant.ContextKeyUserGroup)
 	filters := GetChannelConstraints(param.Ctx).Filters
 	affinityRetryOffset := param.Ctx.GetInt(ginKeyChannelAffinityRetryOffset)
-	if target := common.GetContextKeyInt(param.Ctx, constant.ContextKeyRouteChannelID); target > 0 {
-		groups := []string{param.TokenGroup}
-		if param.TokenGroup == "auto" {
-			groups = GetRequestAutoGroups(param.Ctx, userGroup)
-		}
-		for _, group := range groups {
-			candidates, err := model.GetSatisfiedChannelCandidates(group, param.ModelName, filters)
-			if err != nil {
-				return nil, group, err
-			}
-			for _, candidate := range candidates {
-				if candidate.Id == target {
-					if param.TokenGroup == "auto" {
-						common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroup, group)
-					}
-					return candidate, group, nil
-				}
-			}
-		}
-		return nil, param.TokenGroup, errors.New("routing target channel is unavailable for this model, group or endpoint")
-	}
 
 	if param.TokenGroup == "auto" {
 		autoGroups := GetRequestAutoGroups(param.Ctx, userGroup)
@@ -324,44 +302,34 @@ type ChannelSelectError struct {
 // callers. The caller still applies SetupContextForSelectedChannel.
 func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam) (*model.Channel, string, *ChannelSelectError) {
 	constraints := GetChannelConstraints(c)
-	routeTarget := common.GetContextKeyInt(c, constant.ContextKeyRouteChannelID)
-	displayModel := common.GetStringIfEmpty(common.GetContextKeyString(c, constant.ContextKeyUserVisibleModel), modelName)
 	if pin, found, overridden := constraints.ResolvedPin(); found {
-		if routeTarget > 0 && pin.ChannelId != routeTarget {
+		for _, lost := range overridden {
+			logger.LogWarn(c, common.LogText(
+				"channel pin overridden: winning_source=%s winning_channel_id=%d overridden_source=%s overridden_channel_id=%d",
+				pin.Source, pin.ChannelId, lost.Source, lost.ChannelId,
+			))
+		}
+		channel, err := model.CacheGetChannel(pin.ChannelId)
+		if err != nil {
+			return nil, "", pinnedChannelUnavailable(pin, http.StatusBadRequest, i18n.MsgDistributorInvalidChannelId)
+		}
+		if channel.Status != common.ChannelStatusEnabled {
+			return nil, "", pinnedChannelUnavailable(pin, http.StatusForbidden, i18n.MsgDistributorChannelDisabled)
+		}
+		if ok, kind := model.ChannelSatisfiesFilters(channel, modelName, constraints.Filters); !ok {
 			return nil, "", &ChannelSelectError{
-				StatusCode: http.StatusForbidden,
-				Message:    "specified channel conflicts with routing rule",
+				StatusCode: http.StatusBadRequest, Code: types.ErrorCode(kind), MessageID: i18n.MsgDistributorNoAvailableChannel,
+				Params:     map[string]any{"Group": common.GetContextKeyString(c, constant.ContextKeyUsingGroup), "Model": modelName},
+				FilterKind: kind, Channel: channel,
 			}
 		}
-		if routeTarget == 0 {
-			for _, lost := range overridden {
-				logger.LogWarn(c, common.LogText(
-					"channel pin overridden: winning_source=%s winning_channel_id=%d overridden_source=%s overridden_channel_id=%d",
-					pin.Source, pin.ChannelId, lost.Source, lost.ChannelId,
-				))
-			}
-			channel, err := model.CacheGetChannel(pin.ChannelId)
-			if err != nil {
-				return nil, "", pinnedChannelUnavailable(pin, http.StatusBadRequest, i18n.MsgDistributorInvalidChannelId)
-			}
-			if channel.Status != common.ChannelStatusEnabled {
-				return nil, "", pinnedChannelUnavailable(pin, http.StatusForbidden, i18n.MsgDistributorChannelDisabled)
-			}
-			if ok, kind := model.ChannelSatisfiesFilters(channel, modelName, constraints.Filters); !ok {
-				return nil, "", &ChannelSelectError{
-					StatusCode: http.StatusBadRequest, Code: types.ErrorCode(kind), MessageID: i18n.MsgDistributorNoAvailableChannel,
-					Params:     map[string]any{"Group": common.GetContextKeyString(c, constant.ContextKeyUsingGroup), "Model": displayModel},
-					FilterKind: kind, Channel: channel,
-				}
-			}
-			return channel, "", nil
-		}
+		return channel, "", nil
 	}
 
 	usingGroup := retry.TokenGroup
 	var channel *model.Channel
 	var selectGroup string
-	if retry.GetRetry() == 0 && routeTarget == 0 {
+	if retry.GetRetry() == 0 {
 		if preferredChannelID, found := GetPreferredChannelByAffinity(c, modelName, usingGroup); found {
 			affinityUsable := false
 			preferred, err := model.CacheGetChannel(preferredChannelID)
@@ -406,23 +374,22 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			if usingGroup == "auto" {
 				showGroup = fmt.Sprintf("auto(%s)", selectGroup)
 			}
-			displayError := strings.ReplaceAll(err.Error(), modelName, displayModel)
 			return nil, selectGroup, &ChannelSelectError{
 				StatusCode: http.StatusServiceUnavailable, Code: types.ErrorCodeModelNotFound, MessageID: i18n.MsgDistributorGetChannelFailed,
-				Params: map[string]any{"Group": showGroup, "Model": displayModel, "Error": displayError},
+				Params: map[string]any{"Group": showGroup, "Model": modelName, "Error": err.Error()},
 			}
 		}
 		if channel == nil {
 			return nil, selectGroup, &ChannelSelectError{
 				StatusCode: http.StatusServiceUnavailable, Code: types.ErrorCodeModelNotFound, MessageID: i18n.MsgDistributorNoAvailableChannel,
-				Params: map[string]any{"Group": usingGroup, "Model": displayModel}, NoAvailableChannel: true,
+				Params: map[string]any{"Group": usingGroup, "Model": modelName}, NoAvailableChannel: true,
 			}
 		}
 	}
 	if ok, kind := model.ChannelSatisfiesFilters(channel, modelName, constraints.Filters); !ok {
 		return nil, selectGroup, &ChannelSelectError{
 			StatusCode: http.StatusServiceUnavailable, Code: types.ErrorCodeModelNotFound, MessageID: i18n.MsgDistributorNoAvailableChannel,
-			Params:     map[string]any{"Group": common.GetContextKeyString(c, constant.ContextKeyUsingGroup), "Model": displayModel},
+			Params:     map[string]any{"Group": common.GetContextKeyString(c, constant.ContextKeyUsingGroup), "Model": modelName},
 			FilterKind: kind, Channel: channel, NoAvailableChannel: true,
 		}
 	}

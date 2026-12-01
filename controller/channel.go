@@ -1280,28 +1280,6 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 
-	if originChannel.SupplierID != 0 {
-		if _, changed := requestData["model_mapping"]; changed && channel.GetModelMapping() != originChannel.GetModelMapping() {
-			common.ApiErrorMsg(c, "Unbind supplier routing before changing the accepted model mapping")
-			return
-		}
-		if channel.Type != 0 && channel.Type != constant.ChannelTypeOpenAI {
-			common.ApiErrorMsg(c, "Unbind supplier routing before changing the channel protocol")
-			return
-		}
-		channel.SupplierID = originChannel.SupplierID
-		if _, changed := requestData["settings"]; changed {
-			settings := channel.GetOtherSettings()
-			settings.SupplierPools = originChannel.GetOtherSettings().SupplierPools
-			settings.SupplierDeclarations = originChannel.GetOtherSettings().SupplierDeclarations
-			data, marshalErr := common.Marshal(settings)
-			if marshalErr != nil {
-				common.ApiError(c, marshalErr)
-				return
-			}
-			channel.OtherSettings = string(data)
-		}
-	}
 	// Always copy the original ChannelInfo so that fields like IsMultiKey and MultiKeySize are retained.
 	channel.ChannelInfo = originChannel.ChannelInfo
 
@@ -1462,16 +1440,7 @@ func UpdateChannel(c *gin.Context) {
 		}
 		keyAfter = stored.Key
 	}
-	var procurement gin.H
-	if channel.DeploymentType != "" && channel.DeploymentType != originChannel.DeploymentType {
-		var result *service.SupplierResourceResult
-		result, err = service.UpdateSupplierChannel(c.Request.Context(), &channel.Channel, c.GetInt("id"))
-		if result != nil {
-			procurement = gin.H{"application": result.Application, "revision": result.Revision}
-		}
-	} else {
-		err = channel.Update()
-	}
+	err = channel.Update()
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1515,10 +1484,9 @@ func UpdateChannel(c *gin.Context) {
 	channel.Key = ""
 	clearChannelInfo(&channel.Channel)
 	c.JSON(http.StatusOK, gin.H{
-		"success":     true,
-		"message":     "",
-		"data":        channel,
-		"procurement": procurement,
+		"success": true,
+		"message": "",
+		"data":    channel,
 	})
 	return
 }
@@ -1853,7 +1821,6 @@ func GetTagModels(c *gin.Context) {
 //	name           - replacement name for the clone
 //	reset_balance  - bool, when true will reset balance & used_quota to 0 (default true)
 //	disabled       - bool, when true the clone starts manually disabled (default false)
-//	material_only  - bool, when true creates a model-free Cool material channel
 func CopyChannel(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
@@ -1873,11 +1840,6 @@ func CopyChannel(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": "invalid disabled"})
 		return
 	}
-	materialOnly, err := strconv.ParseBool(c.DefaultQuery("material_only", "false"))
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{"success": false, "message": "invalid material_only"})
-		return
-	}
 
 	// fetch original channel with key
 	origin, err := model.GetChannelById(id, true)
@@ -1891,10 +1853,6 @@ func CopyChannel(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": "task plugin channels require the task_plugin.bind permission"})
 		return
 	}
-	if materialOnly && origin.Type != constant.ChannelTypeMoziaCool {
-		c.JSON(http.StatusOK, gin.H{"success": false, "message": "material_only requires a Cool channel"})
-		return
-	}
 
 	// clone channel
 	clone := *origin // shallow copy is sufficient as we will overwrite primitives
@@ -1906,12 +1864,6 @@ func CopyChannel(c *gin.Context) {
 	}
 	clone.TestTime = 0
 	clone.ResponseTime = 0
-	if materialOnly {
-		clone.Models = ""
-		clone.ModelMapping = nil
-		clone.TestModel = nil
-		clone.AutoBan = common.GetPointer(0)
-	}
 	if disabled {
 		clone.Status = common.ChannelStatusManuallyDisabled
 	}
@@ -1935,10 +1887,9 @@ func CopyChannel(c *gin.Context) {
 	}
 	model.InitChannelCache()
 	recordManageAudit(c, "channel.copy", map[string]any{
-		"sourceId":      id,
-		"id":            clone.Id,
-		"name":          clone.Name,
-		"material_only": materialOnly,
+		"sourceId": id,
+		"id":       clone.Id,
+		"name":     clone.Name,
 	})
 	// success
 	c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": gin.H{"id": clone.Id}})
