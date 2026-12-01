@@ -1,52 +1,89 @@
 package middleware
 
 import (
-	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
 
-const (
-	MoziaSSOServiceTokenEnv = "MOZIA_SSO_SERVICE_TOKEN"
-	maxSSOSubLength         = 255
-)
+const maxSSOSubLength = 255
 
 // SSOAuth authenticates internal Matrix BFF requests to /api/sso/*.
-// Per Q09 (mozia-api#39), only the dedicated service credential MOZIA_SSO_SERVICE_TOKEN
-// paired with a server-verified OIDC subject (X-SSO-SUB) is accepted.
-// Personal dashboard sessions, New-Api-User headers, legacy access tokens, and
-// scoped PATs are strictly rejected.
+// Only a Root-owned scoped personal access token (nap_*) carrying the route's
+// sso_bridge:read or sso_bridge:write scope and paired with a server-verified
+// OIDC subject (X-SSO-SUB) is accepted. Browser sessions, legacy unscoped
+// tokens, and non-Root tokens are strictly rejected.
 func SSOAuth() func(c *gin.Context) {
 	return func(c *gin.Context) {
-		expectedToken := strings.TrimSpace(os.Getenv(MoziaSSOServiceTokenEnv))
-		authorizations := c.Request.Header.Values("Authorization")
-		authorization := ""
-		if len(authorizations) == 1 {
-			authorization = authorizations[0]
+		if _, started := c.Get(accessTokenAuditContextKey); !started {
+			defer finishAccessTokenAudit(c)
 		}
-		if expectedToken == "" || len(authorizations) != 1 || len(authorization) <= len("Bearer ") ||
-			!strings.EqualFold(authorization[:len("Bearer ")], "Bearer ") ||
-			!resellerServiceTokensEqual(strings.TrimSpace(authorization[len("Bearer "):]), expectedToken) {
+
+		authorizations := c.Request.Header.Values("Authorization")
+		raw := ""
+		if len(authorizations) == 1 {
+			if parsed, ok := authorizationToken(authorizations[0]); ok && strings.HasPrefix(parsed, model.AccessTokenPrefix) {
+				raw = parsed
+			}
+		}
+		if raw == "" {
 			rateLimitFactory(60, 60, "sso-auth")(c)
 			if c.IsAborted() {
 				return
 			}
-			c.JSON(http.StatusUnauthorized, gin.H{
-				"success": false,
-				"code":    "SSO_SERVICE_UNAUTHORIZED",
-				"message": "无权进行此操作，SSO 服务凭证校验失败",
-			})
-			c.Abort()
+			writeDashboardAuthError(c, service.ErrAuthTokenInvalid)
 			return
 		}
 
-		if !allowResellerServiceRequest(c, fmt.Sprintf("%s:%x", MoziaSSOServiceTokenEnv, sha256.Sum256([]byte(expectedToken)))) {
+		lookup := lookupAccessToken(c, raw)
+		if lookup.user != nil {
+			beginAccessTokenAudit(c, lookup.user, lookup.ref)
+		}
+		if lookup.err != nil {
+			if errors.Is(lookup.err, model.ErrAccessTokenExpired) {
+				setAccessTokenAuditParam(c, "failure_reason", "expired")
+			} else {
+				rateLimitFactory(60, 60, "sso-auth")(c)
+				if c.IsAborted() {
+					return
+				}
+			}
+			writeDashboardAuthError(c, lookup.err)
+			return
+		}
+		if lookup.legacy || lookup.token == nil || lookup.user == nil {
+			rateLimitFactory(60, 60, "sso-auth")(c)
+			if c.IsAborted() {
+				return
+			}
+			writeDashboardAuthError(c, service.ErrAuthTokenInvalid)
+			return
+		}
+		if lookup.user.Status != common.UserStatusEnabled {
+			setAccessTokenAuditParam(c, "failure_reason", "user_disabled")
+			abortWithWebMessage(c, http.StatusUnauthorized, "AUTH_USER_DISABLED", common.NewMessage("User has been banned"))
+			return
+		}
+		if lookup.user.Role < common.RoleRootUser {
+			setAccessTokenAuditParam(c, "failure_reason", "insufficient_privilege")
+			abortWithWebMessage(c, http.StatusForbidden, "AUTH_INSUFFICIENT_PRIVILEGE", common.NewMessage("Unauthorized, insufficient privileges"))
+			return
+		}
+		if !validUserInfo(lookup.user.Username, lookup.user.Role) {
+			abortWithWebMessage(c, http.StatusUnauthorized, "AUTH_USER_INVALID", common.NewMessage("Unauthorized, invalid user info"))
+			return
+		}
+		if !enforceAccessTokenRoute(c, lookup, true) {
+			return
+		}
+
+		if !allowResellerServiceRequest(c, fmt.Sprintf("sso-pat:%s", lookup.ref)) {
 			return
 		}
 
@@ -69,6 +106,9 @@ func SSOAuth() func(c *gin.Context) {
 			return
 		}
 
+		setAccessTokenContext(c, lookup)
+		setAccessTokenAuditParam(c, "sso_sub", ssoSub)
+
 		userSSO, err := model.GetOrCreateSSOUser(ssoSub)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{
@@ -88,6 +128,7 @@ func SSOAuth() func(c *gin.Context) {
 			c.Abort()
 			return
 		}
+		setAccessTokenAuditParam(c, "sso_user_id", ssoUser.Id)
 		if ssoUser.Status != common.UserStatusEnabled {
 			c.JSON(http.StatusForbidden, gin.H{
 				"success": false,
@@ -106,7 +147,6 @@ func SSOAuth() func(c *gin.Context) {
 		c.Set("user_group", ssoUser.Group)
 		c.Set("sso_sub", userSSO.SSOSub)
 		c.Set("use_access_token", false)
-		c.Set("auth_method_override", "service_token")
 		ssoUser.ToBaseUser().WriteContext(c)
 		c.Next()
 	}

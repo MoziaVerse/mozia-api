@@ -17,10 +17,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestSSOServiceCredentialRejectsPersonalTokensAndSupportsIdempotentTopUp(t *testing.T) {
+func createTestScopedPAT(t *testing.T, userID int, expiresAt int64, scopes ...string) string {
+	t.Helper()
+	suffix, err := common.GenerateRandomCharsKey(43)
+	require.NoError(t, err)
+	rawPAT := model.AccessTokenPrefix + suffix
+	scopedPAT := model.UserAccessToken{
+		Name:      "test-pat",
+		TokenHash: model.AccessTokenFingerprint(rawPAT),
+		TokenHint: model.AccessTokenHint(rawPAT),
+		ExpiresAt: expiresAt,
+	}
+	require.NoError(t, scopedPAT.SetScopes(scopes))
+	require.NoError(t, model.CreateUserAccessToken(userID, &scopedPAT, service.AccessTokenMaxPerUser))
+	return rawPAT
+}
+
+func TestSSOScopedPATEnforcesLeastPrivilegeExpiryAndIdempotentTopUp(t *testing.T) {
 	db := setupManageUserTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.UserSSO{}))
-	t.Setenv("MOZIA_SSO_SERVICE_TOKEN", "sso-service-secret-token")
+	require.NoError(t, db.AutoMigrate(&model.UserSSO{}, &model.AuditLog{}))
 
 	legacyPAT := "legacy-root-pat-token"
 	root := model.User{
@@ -37,37 +52,51 @@ func TestSSOServiceCredentialRejectsPersonalTokensAndSupportsIdempotentTopUp(t *
 	sessionBundle, err := service.CreateLoginSession(root.Id, "password", "127.0.0.1", "sso-auth-test")
 	require.NoError(t, err)
 
-	suffix, err := common.GenerateRandomCharsKey(43)
-	require.NoError(t, err)
-	rawPAT := model.AccessTokenPrefix + suffix
-	scopedPAT := model.UserAccessToken{
-		Name:      "root-pat",
-		TokenHash: model.AccessTokenFingerprint(rawPAT),
-		TokenHint: model.AccessTokenHint(rawPAT),
+	admin := model.User{
+		Username:    "admin-sso-test",
+		Password:    "password",
+		Role:        common.RoleAdminUser,
+		Status:      common.UserStatusEnabled,
+		AuthVersion: 1,
+		AffCode:     "admsso",
 	}
-	require.NoError(t, scopedPAT.SetScopes([]string{"wallet:write", "profile:read"}))
-	require.NoError(t, model.CreateUserAccessToken(root.Id, &scopedPAT, service.AccessTokenMaxPerUser))
+	require.NoError(t, db.Create(&admin).Error)
+	require.NoError(t, model.PublishUserAuthCache(admin.Id))
+
+	unscopedRootPAT := createTestScopedPAT(t, root.Id, 0, "wallet:write", "profile:read")
+	readOnlyBridgePAT := createTestScopedPAT(t, root.Id, 0, "sso_bridge:read")
+	fullBridgePAT := createTestScopedPAT(t, root.Id, 0, "sso_bridge:read", "sso_bridge:write")
+	expiredBridgePAT := createTestScopedPAT(t, root.Id, common.GetTimestamp()-60, "sso_bridge:read", "sso_bridge:write")
+	adminSpoofedPAT := createTestScopedPAT(t, admin.Id, 0, "sso_bridge:read", "sso_bridge:write")
 
 	engine := gin.New()
-	ssoGroup := engine.Group("/api/sso", middleware.SSOAuth())
+	ssoGroup := engine.Group("/api/sso", middleware.AccessTokenAudit(), middleware.SSOAuth())
 	ssoGroup.GET("/user/wallet", GetSSOMoziaWallet)
 	ssoGroup.POST("/user/topup", SSOTopUp)
 
 	for _, tc := range []struct {
 		name       string
+		method     string
+		path       string
 		authHeader string
 		ssoSub     string
 		wantCode   int
 	}{
-		{"missing auth", "", "oidc-sub-1", http.StatusUnauthorized},
-		{"wrong service token", "Bearer wrong-token", "oidc-sub-1", http.StatusUnauthorized},
-		{"root dashboard session rejected", "Bearer " + sessionBundle.AccessToken, "oidc-sub-1", http.StatusUnauthorized},
-		{"legacy root PAT rejected", "Bearer " + legacyPAT, "oidc-sub-1", http.StatusUnauthorized},
-		{"scoped root PAT rejected", "Bearer " + rawPAT, "oidc-sub-1", http.StatusUnauthorized},
-		{"missing X-SSO-SUB", "Bearer sso-service-secret-token", "", http.StatusBadRequest},
+		{"missing auth", http.MethodGet, "/api/sso/user/wallet", "", "oidc-sub-1", http.StatusUnauthorized},
+		{"unknown nap token", http.MethodGet, "/api/sso/user/wallet", "Bearer nap_unknown000000000000000000000000000000000000", "oidc-sub-1", http.StatusUnauthorized},
+		{"root dashboard session rejected", http.MethodGet, "/api/sso/user/wallet", "Bearer " + sessionBundle.AccessToken, "oidc-sub-1", http.StatusUnauthorized},
+		{"legacy root PAT rejected", http.MethodGet, "/api/sso/user/wallet", "Bearer " + legacyPAT, "oidc-sub-1", http.StatusUnauthorized},
+		{"root PAT without sso_bridge scope rejected", http.MethodGet, "/api/sso/user/wallet", "Bearer " + unscopedRootPAT, "oidc-sub-1", http.StatusForbidden},
+		{"non-root PAT rejected", http.MethodGet, "/api/sso/user/wallet", "Bearer " + adminSpoofedPAT, "oidc-sub-1", http.StatusForbidden},
+		{"expired root PAT rejected", http.MethodGet, "/api/sso/user/wallet", "Bearer " + expiredBridgePAT, "oidc-sub-1", http.StatusUnauthorized},
+		{"read-only bridge PAT allowed on GET", http.MethodGet, "/api/sso/user/wallet", "Bearer " + readOnlyBridgePAT, "oidc-sub-1", http.StatusOK},
+		{"read-only bridge PAT denied on POST topup", http.MethodPost, "/api/sso/user/topup", "Bearer " + readOnlyBridgePAT, "oidc-sub-1", http.StatusForbidden},
+		{"missing X-SSO-SUB", http.MethodGet, "/api/sso/user/wallet", "Bearer " + fullBridgePAT, "", http.StatusBadRequest},
+		{"header injection in X-SSO-SUB rejected", http.MethodGet, "/api/sso/user/wallet", "Bearer " + fullBridgePAT, "oidc-sub\r\ninjected", http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "/api/sso/user/wallet", nil)
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{"delta_quota":100,"source":"paid","idempotency_key":"k1"}`))
+			req.Header.Set("Content-Type", "application/json")
 			if tc.authHeader != "" {
 				req.Header.Set("Authorization", tc.authHeader)
 			}
@@ -80,12 +109,12 @@ func TestSSOServiceCredentialRejectsPersonalTokensAndSupportsIdempotentTopUp(t *
 		})
 	}
 
-	// Valid service token + X-SSO-SUB succeeds and idempotent top-up applies exactly once.
+	// Valid Root sso_bridge:write PAT + X-SSO-SUB succeeds and idempotent top-up applies once.
 	for i := range 2 {
 		req := httptest.NewRequest(http.MethodPost, "/api/sso/user/topup",
 			strings.NewReader(`{"delta_quota":500,"source":"paid","reason":"order-9001","idempotency_key":"pay-order-9001"}`))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer sso-service-secret-token")
+		req.Header.Set("Authorization", "Bearer "+fullBridgePAT)
 		req.Header.Set("X-SSO-SUB", "oidc-customer-9001")
 		rec := httptest.NewRecorder()
 		engine.ServeHTTP(rec, req)
@@ -104,29 +133,35 @@ func TestSSOServiceCredentialRejectsPersonalTokensAndSupportsIdempotentTopUp(t *
 	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Where("user_id = ? AND type = ?", ssoLink.UserId, model.LogTypeTopup).Count(&topupLogs).Error)
 	assert.EqualValues(t, 1, topupLogs)
 
+	// Audit log attributes the request to the Root PAT owner with hashed TokenRef and sso_sub, never the raw token.
+	var audits []model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("category = ? AND token_ref = ?", model.AuditCategoryAccessToken, model.AccessTokenFingerprint(fullBridgePAT)).Find(&audits).Error)
+	require.NotEmpty(t, audits)
+	for _, entry := range audits {
+		assert.Equal(t, root.Id, entry.UserId)
+		assert.NotContains(t, fmt.Sprintf("%+v", entry), fullBridgePAT)
+	}
+
 	// Banned SSO user is rejected with 403.
 	require.NoError(t, db.Model(&model.User{}).Where("id = ?", ssoLink.UserId).Update("status", common.UserStatusDisabled).Error)
 	req := httptest.NewRequest(http.MethodGet, "/api/sso/user/wallet", nil)
-	req.Header.Set("Authorization", "Bearer sso-service-secret-token")
+	req.Header.Set("Authorization", "Bearer "+fullBridgePAT)
 	req.Header.Set("X-SSO-SUB", "oidc-customer-9001")
 	rec := httptest.NewRecorder()
 	engine.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusForbidden, rec.Code)
 }
 
-func TestMegaCatalogCredentialAndRootSessionBoundaries(t *testing.T) {
+func TestVendorFilingScopedPATAndRootBoundaries(t *testing.T) {
 	db := setupManageUserTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.VendorFiling{}, &model.Option{}))
-	t.Setenv("MOZIA_MEGA_CATALOG_SERVICE_TOKEN", "mega-catalog-secret-token")
+	require.NoError(t, db.AutoMigrate(&model.VendorFiling{}, &model.Option{}, &model.AuditLog{}))
 
-	legacyPAT := "legacy-root-catalog-pat"
 	root := model.User{
 		Username:    "root-catalog",
 		Password:    "password",
 		Role:        common.RoleRootUser,
 		Status:      common.UserStatusEnabled,
 		AuthVersion: 1,
-		AccessToken: &legacyPAT,
 		AffCode:     "rootcat",
 	}
 	require.NoError(t, db.Create(&root).Error)
@@ -147,57 +182,55 @@ func TestMegaCatalogCredentialAndRootSessionBoundaries(t *testing.T) {
 	adminSession, err := service.CreateLoginSession(admin.Id, "password", "127.0.0.1", "mega-test")
 	require.NoError(t, err)
 
-	suffix, err := common.GenerateRandomCharsKey(43)
-	require.NoError(t, err)
-	rawPAT := model.AccessTokenPrefix + suffix
-	scopedPAT := model.UserAccessToken{
-		Name:      "root-scoped-pat",
-		TokenHash: model.AccessTokenFingerprint(rawPAT),
-		TokenHint: model.AccessTokenHint(rawPAT),
-	}
-	require.NoError(t, scopedPAT.SetScopes([]string{"option:read", "option:write", "user:read"}))
-	require.NoError(t, model.CreateUserAccessToken(root.Id, &scopedPAT, service.AccessTokenMaxPerUser))
+	// Non-Root cannot even be granted vendor_filing:* or sso_bridge:* in AccessTokenCatalog.
+	_, err = service.NormalizeAccessTokenScopes(admin.Id, common.RoleAdminUser, []string{"vendor_filing:read"})
+	assert.ErrorIs(t, err, service.ErrAccessTokenScopeForbidden)
+	_, err = service.NormalizeAccessTokenScopes(admin.Id, common.RoleAdminUser, []string{"sso_bridge:read"})
+	assert.ErrorIs(t, err, service.ErrAccessTokenScopeForbidden)
+
+	unrelatedRootPAT := createTestScopedPAT(t, root.Id, 0, "option:read", "option:write")
+	filingReadPAT := createTestScopedPAT(t, root.Id, 0, "vendor_filing:read")
+	filingWritePAT := createTestScopedPAT(t, root.Id, 0, "vendor_filing:read", "vendor_filing:write")
 
 	engine := gin.New()
-	engine.Use(middleware.AccessTokenAudit())
-	vf := engine.Group("/api/mozia/vendor-filing", middleware.MegaCatalogOrRootSessionAuth())
+	mozia := engine.Group("/api/mozia", middleware.AccessTokenAudit())
+	vf := mozia.Group("/vendor-filing", middleware.RootAuth())
 	vf.GET("/", GetAllVendorFilings)
-	authzGroup := engine.Group("/api/authz", middleware.RootAuth())
+	vf.POST("/", CreateVendorFiling)
+	authzGroup := engine.Group("/api/authz", middleware.AccessTokenAudit(), middleware.RootAuth())
 	authzGroup.GET("/admins", GetManagedAdmins)
 
-	// Mega catalog service token accesses ONLY vendor-filing.
-	for _, path := range []string{"/api/mozia/vendor-filing/"} {
-		req := httptest.NewRequest(http.MethodGet, path, nil)
-		req.Header.Set("Authorization", "Bearer mega-catalog-secret-token")
+	// Root session and Root PAT with vendor_filing:read succeed on GET.
+	for _, token := range []string{rootSession.AccessToken, filingReadPAT, filingWritePAT} {
+		req := httptest.NewRequest(http.MethodGet, "/api/mozia/vendor-filing/", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
 		rec := httptest.NewRecorder()
 		engine.ServeHTTP(rec, req)
-		assert.Equal(t, http.StatusOK, rec.Code, path)
-
-		// Root session also succeeds.
-		reqSession := httptest.NewRequest(http.MethodGet, path, nil)
-		reqSession.Header.Set("Authorization", "Bearer "+rootSession.AccessToken)
-		recSession := httptest.NewRecorder()
-		engine.ServeHTTP(recSession, reqSession)
-		assert.Equal(t, http.StatusOK, recSession.Code, path)
-
-		// Legacy PAT, scoped PAT, and non-Root session are rejected with 403.
-		for _, rejectedToken := range []string{legacyPAT, rawPAT, adminSession.AccessToken} {
-			reqRejected := httptest.NewRequest(http.MethodGet, path, nil)
-			reqRejected.Header.Set("Authorization", "Bearer "+rejectedToken)
-			recRejected := httptest.NewRecorder()
-			engine.ServeHTTP(recRejected, reqRejected)
-			assert.Equal(t, http.StatusForbidden, recRejected.Code, "%s with token %s", path, rejectedToken)
-		}
+		assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	}
 
-	// Mega catalog credential MUST NOT access /api/authz/*.
-	for _, forbiddenPath := range []string{"/api/authz/admins"} {
-		req := httptest.NewRequest(http.MethodGet, forbiddenPath, nil)
-		req.Header.Set("Authorization", "Bearer mega-catalog-secret-token")
+	// Admin session and Root PAT without vendor_filing:read are rejected with 403.
+	for _, rejected := range []string{adminSession.AccessToken, unrelatedRootPAT} {
+		req := httptest.NewRequest(http.MethodGet, "/api/mozia/vendor-filing/", nil)
+		req.Header.Set("Authorization", "Bearer "+rejected)
 		rec := httptest.NewRecorder()
 		engine.ServeHTTP(rec, req)
-		assert.Equal(t, http.StatusUnauthorized, rec.Code, forbiddenPath)
+		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 	}
+
+	// vendor_filing:read PAT cannot POST to /api/mozia/vendor-filing/ and cannot read /api/authz/admins.
+	reqWriteDenied := httptest.NewRequest(http.MethodPost, "/api/mozia/vendor-filing/", strings.NewReader(`{"name":"test"}`))
+	reqWriteDenied.Header.Set("Content-Type", "application/json")
+	reqWriteDenied.Header.Set("Authorization", "Bearer "+filingReadPAT)
+	recWriteDenied := httptest.NewRecorder()
+	engine.ServeHTTP(recWriteDenied, reqWriteDenied)
+	assert.Equal(t, http.StatusForbidden, recWriteDenied.Code)
+
+	reqAuthzDenied := httptest.NewRequest(http.MethodGet, "/api/authz/admins", nil)
+	reqAuthzDenied.Header.Set("Authorization", "Bearer "+filingWritePAT)
+	recAuthzDenied := httptest.NewRecorder()
+	engine.ServeHTTP(recAuthzDenied, reqAuthzDenied)
+	assert.Equal(t, http.StatusForbidden, recAuthzDenied.Code)
 }
 
 func TestUpdateManagedAdminPermissionsRequiresStepUpVerification(t *testing.T) {

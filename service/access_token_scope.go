@@ -112,6 +112,14 @@ var accessTokenStaticResources = []AccessTokenResource{
 		accessTokenView("View performance, system tasks, and system information."),
 		accessTokenEdit("Run and manage maintenance tasks and performance settings."),
 	}},
+	{Resource: "vendor_filing", LabelKey: "Vendor filings", group: AccessTokenGroupSystem, minRole: common.RoleRootUser, Actions: []authz.ActionDefinition{
+		accessTokenView("View vendor filing compliance records."),
+		accessTokenEdit("Create, edit, and delete vendor filing compliance records."),
+	}},
+	{Resource: "sso_bridge", LabelKey: "SSO user bridge", group: AccessTokenGroupSystem, minRole: common.RoleRootUser, Actions: []authz.ActionDefinition{
+		accessTokenView("Read SSO-bridged user profiles, wallets, API keys, and usage logs."),
+		accessTokenEdit("Manage SSO-bridged user wallets, redemptions, and API keys."),
+	}},
 }
 
 // AccessTokenScopeOf is the token scope key for a Casbin permission.

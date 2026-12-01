@@ -1546,7 +1546,7 @@ type SSOTopUpRequest struct {
 }
 
 // SSOTopUp 内部 SSO 桥为已认证 OIDC 用户入账额度。
-// 走 SSOAuth 中间件：调用方需带 MOZIA_SSO_SERVICE_TOKEN + X-SSO-SUB，
+// 走 SSOAuth 中间件：调用方需带超级管理员签发的 sso_bridge:write 访问令牌（nap_*）+ X-SSO-SUB，
 // 中间件已将 SSO 用户 resolve 到 context 的 "id"，此处直接复用。
 // 用途：外部计费/支付服务（如 matrix 接的微信支付）回调、以及 matrix 的推荐官/实名认证奖励发放后给用户充值。
 //

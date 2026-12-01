@@ -465,7 +465,7 @@ func SetApiRouter(router *gin.Engine) {
 
 func SetSSOApiRouter(router *gin.Engine) {
 	ssoRouter := router.Group("/api/sso")
-	ssoRouter.Use(middleware.SSOAuth())
+	ssoRouter.Use(middleware.AccessTokenAudit(), middleware.SSOAuth())
 	{
 		ssoRouter.GET("/user/self", controller.GetSelf)
 		ssoRouter.GET("/user/wallet", controller.GetSSOMoziaWallet)
@@ -512,9 +512,10 @@ func SetSSOApiRouter(router *gin.Engine) {
 
 func SetMoziaManagerRouter(router *gin.Engine) {
 	moziaRouter := router.Group("/api/mozia")
-	// 内部管理平台专用：供应商备案信息管理（仅超级管理员会话或 Mega 专用目录凭证）
+	moziaRouter.Use(middleware.AccessTokenAudit())
+	// 内部管理平台专用：供应商备案信息管理（超级管理员会话或携带 vendor_filing 权限的 Root 访问令牌）
 	vendorFilingRoute := moziaRouter.Group("/vendor-filing")
-	vendorFilingRoute.Use(middleware.MegaCatalogOrRootSessionAuth())
+	vendorFilingRoute.Use(middleware.RootAuth())
 	{
 		vendorFilingRoute.GET("/", controller.GetAllVendorFilings)
 		vendorFilingRoute.GET("/:id", controller.GetVendorFiling)
