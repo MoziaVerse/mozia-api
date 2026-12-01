@@ -82,8 +82,8 @@ type Reseller struct {
 	Name                       string           `json:"name" gorm:"type:varchar(128);not null"`
 	MatrixHost                 *string          `json:"-" gorm:"type:varchar(260);uniqueIndex"`
 	BrandName                  string           `json:"brand_name" gorm:"type:varchar(128);not null;default:''"`
-	Logo                       string           `json:"logo" gorm:"type:text;not null;default:''"`
-	Favicon                    string           `json:"favicon" gorm:"type:text;not null;default:''"`
+	Logo                       string           `json:"logo" gorm:"type:text"`
+	Favicon                    string           `json:"favicon" gorm:"type:text"`
 	IcpFilingNumber            string           `json:"icp_filing_number" gorm:"type:varchar(64);not null;default:''"`
 	PublicSecurityFilingNumber string           `json:"public_security_filing_number" gorm:"type:varchar(64);not null;default:''"`
 	ValueAddedTelecomLicense   string           `json:"value_added_telecom_license" gorm:"type:varchar(64);not null;default:''"`
@@ -144,9 +144,9 @@ type ResellerInvitation struct {
 	CreatedBySubject  string  `json:"created_by_subject" gorm:"type:varchar(255);not null"`
 	SubagentMemberId  *int    `json:"subagent_member_id,omitempty" gorm:"index"`
 	ExpiresAt         int64   `json:"expires_at" gorm:"not null;index"`
-	RevokedAt         *int64  `json:"revoked_at" gorm:"default:null"`
-	ConsumedAt        *int64  `json:"consumed_at" gorm:"default:null"`
-	ConsumedBySubject *string `json:"consumed_by_subject" gorm:"type:varchar(255);default:null"`
+	RevokedAt         *int64  `json:"revoked_at"`
+	ConsumedAt        *int64  `json:"consumed_at"`
+	ConsumedBySubject *string `json:"consumed_by_subject" gorm:"type:varchar(255)"`
 	CreatedAt         int64   `json:"created_at" gorm:"autoCreateTime;column:created_at"`
 }
 
@@ -786,7 +786,7 @@ func UpdateResellerCustomerOverseasModelAccess(resellerId int, customerId int, a
 	}
 
 	if common.RedisEnabled && common.RDB != nil {
-		_ = UpdateUserGroupCache(userId, targetGroup)
+		_ = RefreshUserGroupCache(userId)
 	}
 	if subagentMemberId != nil {
 		return GetResellerSubagentCustomerRecord(resellerId, *subagentMemberId, customerId)

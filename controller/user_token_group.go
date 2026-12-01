@@ -17,7 +17,7 @@ func getAdminTargetToken(c *gin.Context) (*model.User, *model.Token) {
 	userID, userErr := strconv.Atoi(c.Param("id"))
 	tokenID, tokenErr := strconv.Atoi(c.Param("token_id"))
 	if userErr != nil || tokenErr != nil || userID <= 0 || tokenID <= 0 {
-		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		common.ApiErrorT(c, "Invalid parameters")
 		return nil, nil
 	}
 	user, err := model.GetUserById(userID, false)
@@ -26,7 +26,7 @@ func getAdminTargetToken(c *gin.Context) (*model.User, *model.Token) {
 		return nil, nil
 	}
 	if !canManageTargetRole(c.GetInt("role"), user.Role) {
-		common.ApiErrorI18n(c, i18n.MsgUserNoPermissionHigherLevel)
+		common.ApiErrorT(c, "No permission to update users of same or higher permission level")
 		return nil, nil
 	}
 	token, err := model.GetTokenByIds(tokenID, userID)
@@ -54,7 +54,7 @@ func UpdateUserTokenGroup(c *gin.Context) {
 		ExpectedGroup *string `json:"expected_group"`
 	}
 	if err := common.DecodeJson(c.Request.Body, &request); err != nil || request.ExpectedGroup == nil || strings.TrimSpace(request.Group) == "" {
-		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
 	user, token := getAdminTargetToken(c)

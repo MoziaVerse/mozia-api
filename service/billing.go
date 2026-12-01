@@ -1,7 +1,10 @@
 package service
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -10,7 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/metrics"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/QuantumNous/new-api/types"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 )
 
@@ -23,10 +26,42 @@ const (
 
 // PreConsumeBilling 根据用户计费偏好创建 BillingSession 并执行预扣费。
 // 会话存储在 relayInfo.Billing 上，供后续 Settle / Refund 使用。
+// 会话已存在时（任务重试换到另一个渠道）把预扣补到 preConsumedQuota，
+// 和首次预扣一样必须由余额覆盖。
 func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycommon.RelayInfo) *types.NewAPIError {
+	if relayInfo != nil && relayInfo.QuotaClamp != nil {
+		return types.NewErrorWithStatusCode(
+			relayInfo.QuotaClamp,
+			types.ErrorCodeModelPriceError,
+			http.StatusBadRequest,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
+	if preConsumedQuota < 0 {
+		return types.NewErrorWithStatusCode(
+			fmt.Errorf("pre-consume quota cannot be negative: %d", preConsumedQuota),
+			types.ErrorCodeModelPriceError,
+			http.StatusBadRequest,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
 	customerPreConsumedQuota, settlementCreated, apiErr := prepareResellerBilling(relayInfo, preConsumedQuota)
 	if apiErr != nil {
+		if relayInfo != nil {
+			RecordQuotaErrorLog(c, relayInfo.UserId, relayInfo.OriginModelName, apiErr)
+		}
 		return apiErr
+	}
+	if relayInfo != nil && relayInfo.Billing != nil {
+		if err := relayInfo.Billing.ReserveBeforeSubmit(customerPreConsumedQuota); err != nil {
+			failNewResellerBillingSettlement(relayInfo, settlementCreated)
+			var reserveAPIErr *types.NewAPIError
+			if errors.As(err, &reserveAPIErr) {
+				return reserveAPIErr
+			}
+			return types.NewErrorWithStatusCode(err, types.ErrorCodeInsufficientUserQuota, http.StatusForbidden, types.ErrOptionWithSkipRetry())
+		}
+		return nil
 	}
 	session, apiErr := NewBillingSession(c, relayInfo, customerPreConsumedQuota)
 	if apiErr != nil {
@@ -49,14 +84,13 @@ func RecordQuotaErrorLog(c *gin.Context, userId int, modelName string, apiErr *t
 	if !constant.ErrorLogEnabled || !types.IsLocalQuotaError(apiErr) || !types.IsRecordErrorLog(apiErr) {
 		return
 	}
-	other := map[string]interface{}{
-		"error_stage": "billing",
-		"error_type":  apiErr.GetErrorType(),
-		"error_code":  apiErr.GetErrorCode(),
-		"status_code": apiErr.StatusCode,
-	}
+	other := model.NewLogOther()
+	other.SetPublic("error_stage", "billing")
+	other.SetPublic("error_type", apiErr.GetErrorType())
+	other.SetPublic("error_code", apiErr.GetErrorCode())
+	other.SetPublic("status_code", apiErr.StatusCode)
 	if c.Request != nil && c.Request.URL != nil {
-		other["request_path"] = c.Request.URL.Path
+		other.SetPublic("request_path", c.Request.URL.Path)
 	}
 	useTime := 0
 	if start := common.GetContextKeyTime(c, constant.ContextKeyRequestStartTime); !start.IsZero() {
@@ -79,23 +113,27 @@ func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 		return err
 	}
 	if relayInfo.Billing != nil {
+		var logCtx context.Context
+		if ctx != nil {
+			logCtx = ctx
+		}
 		preConsumed := relayInfo.Billing.GetPreConsumedQuota()
 		delta := customerActualQuota - preConsumed
 
 		if delta > 0 {
-			logger.LogInfo(ctx, fmt.Sprintf("预扣费后补扣费：%s（实际消耗：%s，预扣费：%s）",
+			logger.LogInfo(logCtx, common.LogText("charging the difference after pre-consume: %s (actual %s, pre-consumed %s)",
 				logger.FormatQuota(delta),
 				logger.FormatQuota(customerActualQuota),
 				logger.FormatQuota(preConsumed),
 			))
 		} else if delta < 0 {
-			logger.LogInfo(ctx, fmt.Sprintf("预扣费后返还扣费：%s（实际消耗：%s，预扣费：%s）",
+			logger.LogInfo(logCtx, common.LogText("refunding the difference after pre-consume: %s (actual %s, pre-consumed %s)",
 				logger.FormatQuota(-delta),
 				logger.FormatQuota(customerActualQuota),
 				logger.FormatQuota(preConsumed),
 			))
 		} else {
-			logger.LogInfo(ctx, fmt.Sprintf("预扣费与实际消耗一致，无需调整：%s（按次计费）",
+			logger.LogInfo(logCtx, common.LogText("pre-consumed quota matches the actual quota, no adjustment: %s (per-request billing)",
 				logger.FormatQuota(customerActualQuota),
 			))
 		}
@@ -117,7 +155,7 @@ func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 			if relayInfo.BillingSource == BillingSourceSubscription {
 				checkAndSendSubscriptionQuotaNotify(relayInfo)
 			} else {
-				checkAndSendQuotaNotify(relayInfo, actualQuota-preConsumed, preConsumed)
+				checkAndSendQuotaNotify(relayInfo, customerActualQuota-preConsumed, preConsumed)
 			}
 		}
 		return nil

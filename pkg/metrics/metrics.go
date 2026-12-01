@@ -41,15 +41,15 @@ type RuntimeProviders struct {
 
 // RequestOutcomeSample records the final outcome of a relay request.
 type RequestOutcomeSample struct {
-	Model       string
-	Group       string
-	UserID      int
-	Username    string
-	Outcome     string // success | error | cancelled
-	ErrorClass  string // none | client_4xx | gateway_5xx | upstream_429 | upstream_5xx | upstream_other | stream_error | client_cancelled | panic
-	StatusCode  int
-	IsStream    bool
-	Duration    time.Duration
+	Model      string
+	Group      string
+	UserID     int
+	Username   string
+	Outcome    string // success | error | cancelled
+	ErrorClass string // none | client_4xx | gateway_5xx | upstream_429 | upstream_5xx | upstream_other | stream_error | client_cancelled | panic
+	StatusCode int
+	IsStream   bool
+	Duration   time.Duration
 }
 
 // RelayPerfSample records token throughput, latency, and quota usage on completion.

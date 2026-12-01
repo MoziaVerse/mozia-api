@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/subtle"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +16,11 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
+)
+
+var (
+	ErrMaterialURLExpired = errors.New("平台输入素材链接已过期，请重新上传或导入素材")
+	ErrMaterialURLInvalid = errors.New("平台输入素材链接无效或签名不匹配，请重新上传或导入素材")
 )
 
 // MaterialObjectStorage 是素材上传落盘用的 S3 兼容对象存储（生产是 H3 机房内的 SeaweedFS）。
@@ -202,6 +209,10 @@ func (s *MaterialObjectStorage) InternalURL(key string) (string, error) {
 }
 
 func (s *MaterialObjectStorage) presignGet(endpoint string, key string, ttl time.Duration) (string, error) {
+	return s.presignGetAt(endpoint, key, ttl, s.clock())
+}
+
+func (s *MaterialObjectStorage) presignGetAt(endpoint string, key string, ttl time.Duration, signedAt time.Time) (string, error) {
 	target, err := s.objectURL(endpoint, key)
 	if err != nil {
 		return "", err
@@ -213,58 +224,144 @@ func (s *MaterialObjectStorage) presignGet(endpoint string, key string, ttl time
 	if err != nil {
 		return "", err
 	}
-	signed, _, err := s.signerV4().PresignHTTP(context.Background(), s.credentials(), request, unsignedPayload, "s3", s.Region, s.clock())
+	signed, _, err := s.signerV4().PresignHTTP(context.Background(), s.credentials(), request, unsignedPayload, "s3", s.Region, signedAt.UTC())
 	if err != nil {
 		return "", fmt.Errorf("presign get: %w", err)
 	}
 	return signed, nil
 }
 
-// ObjectKeyFromURL 判断一个 URL 是不是本存储里的对象（公网或内网门都算），是则返回 key。
-// 只看 host + path，忽略原有签名——网关持有密钥，可以对任何自家对象重新签。
-func (s *MaterialObjectStorage) ObjectKeyFromURL(raw string) (string, bool) {
-	parsed, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || parsed.Host == "" {
-		return "", false
+func (s *MaterialObjectStorage) matchObjectURL(raw string) (endpoint string, key string, matchedBucket bool, err error) {
+	parsed, parseErr := url.Parse(strings.TrimSpace(raw))
+	if parseErr != nil || parsed.Host == "" {
+		return "", "", false, nil
 	}
-	for _, endpoint := range []string{s.Endpoint, s.InternalEndpoint} {
-		if endpoint == "" {
+	prefix := "/" + s.Bucket + "/"
+	for _, candidate := range []string{s.Endpoint, s.InternalEndpoint} {
+		if candidate == "" {
 			continue
 		}
-		base, err := url.Parse(endpoint)
-		if err != nil || !strings.EqualFold(base.Host, parsed.Host) {
+		base, baseErr := url.Parse(candidate)
+		if baseErr != nil || !strings.EqualFold(base.Host, parsed.Host) {
 			continue
 		}
-		prefix := "/" + s.Bucket + "/"
 		if !strings.HasPrefix(parsed.Path, prefix) {
-			return "", false
+			return "", "", false, nil
 		}
-		key := strings.TrimPrefix(parsed.Path, prefix)
+		key = strings.TrimPrefix(parsed.Path, prefix)
 		if key == "" || strings.Contains(key, "..") {
-			return "", false
+			return candidate, "", true, ErrMaterialURLInvalid
 		}
-		return key, true
+		return candidate, key, true, nil
 	}
-	return "", false
+	return "", "", false, nil
 }
 
-// RewriteForCluster 把指向本存储的 URL 换成集群内门的预签名 URL；不是本存储的原样返回。
-// 自托管 H3 适配器在提交前对每个素材 URI 调一次——签名在派发那一刻生成，不受上传后排队多久影响。
+// ObjectKeyFromURL 判断一个 URL 是不是本存储里的对象（公网或内网门都算），是则返回 key。
+func (s *MaterialObjectStorage) ObjectKeyFromURL(raw string) (string, bool) {
+	_, key, matched, err := s.matchObjectURL(raw)
+	return key, matched && err == nil
+}
+
+// ValidateTaskMaterialURL 校验任务输入引用的平台素材链接：非本存储地址直接放行；
+// 指向本存储桶的对象必须具备有效 S3 预签名且尚未到期，过期链接拒绝并要求客户重新上传或导入。
+func (s *MaterialObjectStorage) ValidateTaskMaterialURL(raw string) error {
+	endpoint, key, matched, err := s.matchObjectURL(raw)
+	if !matched {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ErrMaterialURLInvalid
+	}
+	query := parsed.Query()
+	amzDate := query.Get("X-Amz-Date")
+	amzExpires := query.Get("X-Amz-Expires")
+	amzSig := query.Get("X-Amz-Signature")
+	if amzDate == "" || amzExpires == "" || amzSig == "" {
+		return ErrMaterialURLInvalid
+	}
+	signedAt, err := time.Parse("20060102T150405Z", amzDate)
+	if err != nil {
+		return ErrMaterialURLInvalid
+	}
+	expiresSec, err := strconv.ParseInt(amzExpires, 10, 64)
+	if err != nil || expiresSec <= 0 {
+		return ErrMaterialURLInvalid
+	}
+	ttl := time.Duration(expiresSec) * time.Second
+	expectedRaw, err := s.presignGetAt(endpoint, key, ttl, signedAt)
+	if err != nil {
+		return ErrMaterialURLInvalid
+	}
+	expectedParsed, err := url.Parse(expectedRaw)
+	if err != nil {
+		return ErrMaterialURLInvalid
+	}
+	expectedQuery := expectedParsed.Query()
+	if len(query) != len(expectedQuery) {
+		return ErrMaterialURLInvalid
+	}
+	for param, wantValues := range expectedQuery {
+		gotValues := query[param]
+		if len(gotValues) != 1 || len(wantValues) != 1 {
+			return ErrMaterialURLInvalid
+		}
+		if param == "X-Amz-Signature" {
+			if subtle.ConstantTimeCompare([]byte(gotValues[0]), []byte(wantValues[0])) != 1 {
+				return ErrMaterialURLInvalid
+			}
+			continue
+		}
+		if gotValues[0] != wantValues[0] {
+			return ErrMaterialURLInvalid
+		}
+	}
+	if !signedAt.Add(ttl).After(s.clock()) {
+		return ErrMaterialURLExpired
+	}
+	return nil
+}
+
+// ValidateMaterialURLForTask 是任务提交前校验平台输入素材的包级入口；未启用平台对象存储时直接放行。
+func ValidateMaterialURLForTask(raw string) error {
+	s := GetMaterialObjectStorage()
+	if s == nil {
+		return nil
+	}
+	return s.ValidateTaskMaterialURL(raw)
+}
+
+// RewriteForCluster 把指向本存储且有效未过期的 URL 换成集群内门的预签名 URL；不是本存储的原样返回。
 func (s *MaterialObjectStorage) RewriteForCluster(raw string) (string, error) {
-	key, ok := s.ObjectKeyFromURL(raw)
-	if !ok {
+	_, key, matched, err := s.matchObjectURL(raw)
+	if !matched {
 		return raw, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if err := s.ValidateTaskMaterialURL(raw); err != nil {
+		return "", err
 	}
 	return s.InternalURL(key)
 }
 
-// RewriteMaterialURLForCluster 是 RewriteForCluster 的包级入口，未启用存储时原样返回。
-func RewriteMaterialURLForCluster(raw string) string {
+// RewriteMaterialURLForClusterChecked 在派发前将有效平台素材地址换为集群内网地址，校验失败返回错误。
+func RewriteMaterialURLForClusterChecked(raw string) (string, error) {
 	s := GetMaterialObjectStorage()
 	if s == nil {
-		return raw
+		return raw, nil
 	}
-	rewritten, err := s.RewriteForCluster(raw)
+	return s.RewriteForCluster(raw)
+}
+
+// RewriteMaterialURLForCluster 是 RewriteForCluster 的兼容入口，未启用存储时原样返回。
+func RewriteMaterialURLForCluster(raw string) string {
+	rewritten, err := RewriteMaterialURLForClusterChecked(raw)
 	if err != nil {
 		common.SysError(fmt.Sprintf("material url rewrite failed for %s: %v", raw, err))
 		return raw

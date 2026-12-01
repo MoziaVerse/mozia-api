@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"net/http"
 	"testing"
 	"time"
 
@@ -17,18 +18,21 @@ type nativeBillingTestAdaptor struct {
 	result *relaycommon.TaskInfo
 }
 
-func (a *nativeBillingTestAdaptor) ParseTaskResult([]byte) (*relaycommon.TaskInfo, error) {
+func (a *nativeBillingTestAdaptor) ParseTaskResult(*model.Task, *http.Response, []byte) (*relaycommon.TaskInfo, error) {
 	return a.result, nil
 }
 
 func TestNativeVideoTerminalBillingIsAppliedOnce(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		status    string
-		wantQuota int
+		name        string
+		status      string
+		age         time.Duration
+		wantQuota   int
+		wantTimeout bool
 	}{
-		{"success adjusts actual usage", model.TaskStatusSuccess, 11000},
-		{"confirmed cancellation refunds", model.TaskStatusFailure, 14000},
+		{"success adjusts actual usage", model.TaskStatusSuccess, 71 * time.Hour, 11000, false},
+		{"confirmed cancellation refunds", model.TaskStatusFailure, 71 * time.Hour, 14000, false},
+		{"timeout refunds once despite late success", model.TaskStatusSuccess, 73 * time.Hour, 14000, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			truncate(t)
@@ -39,25 +43,32 @@ func TestNativeVideoTerminalBillingIsAppliedOnce(t *testing.T) {
 			task.TaskID = "cgt-native"
 			task.Platform = constant.TaskPlatformVolcengineVideo
 			task.Status = model.TaskStatusQueued
-			task.SubmitTime = time.Now().Add(-72 * time.Hour).Unix()
+			task.SubmitTime = time.Now().Add(-tc.age).Unix()
 			require.NoError(t, model.DB.Create(task).Error)
 			stale := *task
 
 			originalTimeout := constant.TaskTimeoutMinutes
-			constant.TaskTimeoutMinutes = 1
+			constant.TaskTimeoutMinutes = 72 * 60
 			t.Cleanup(func() { constant.TaskTimeoutMinutes = originalTimeout })
 			sweepTimedOutTasks(context.Background())
-			assert.Equal(t, 10000, getUserQuota(t, 42), "local timeout must not refund an Ark task")
+			if tc.wantTimeout {
+				assert.Equal(t, tc.wantQuota, getUserQuota(t, 42))
+				sweepTimedOutTasks(context.Background())
+			} else {
+				assert.Equal(t, 10000, getUserQuota(t, 42))
+			}
 
 			adaptor := &nativeBillingTestAdaptor{
 				mockAdaptor: mockAdaptor{adjustReturn: 3000},
 				result:      &relaycommon.TaskInfo{TaskID: task.TaskID, Status: tc.status, Reason: "task cancelled"},
 			}
 			raw := []byte(`{"id":"cgt-native","seed":9007199254740993}`)
-			adaptor.result.TaskID = "cgt-foreign"
-			require.Error(t, ApplyVideoTaskResponse(context.Background(), adaptor, task, raw))
-			assert.Equal(t, 10000, getUserQuota(t, 42))
-			adaptor.result.TaskID = task.TaskID
+			if !tc.wantTimeout {
+				adaptor.result.TaskID = "cgt-foreign"
+				require.Error(t, ApplyVideoTaskResponse(context.Background(), adaptor, task, raw))
+				assert.Equal(t, 10000, getUserQuota(t, 42))
+				adaptor.result.TaskID = task.TaskID
+			}
 			require.NoError(t, ApplyVideoTaskResponse(context.Background(), adaptor, task, raw))
 			require.NoError(t, ApplyVideoTaskResponse(context.Background(), adaptor, &stale, raw), "a stale background poll loses the CAS")
 			persisted, exists, err := model.GetByTaskId(42, task.TaskID)
@@ -67,7 +78,11 @@ func TestNativeVideoTerminalBillingIsAppliedOnce(t *testing.T) {
 			assert.Equal(t, tc.wantQuota, getUserQuota(t, 42))
 			assert.Equal(t, tc.wantQuota, getTokenRemainQuota(t, 42))
 			assert.Equal(t, int64(1), countLogs(t))
-			assert.Equal(t, raw, []byte(persisted.Data))
+			if tc.wantTimeout {
+				assert.Equal(t, model.TaskStatus(model.TaskStatusFailure), persisted.Status)
+			} else {
+				assert.Equal(t, raw, []byte(persisted.Data))
+			}
 		})
 	}
 }

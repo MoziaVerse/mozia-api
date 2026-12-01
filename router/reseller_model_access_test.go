@@ -10,10 +10,10 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/controller"
+	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/setting/mozia_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -124,6 +124,7 @@ func TestResellerModelAccessRelayAndCatalog(t *testing.T) {
 	require.NoError(t, db.Model(&agency).Update("model_access", policy).Error)
 	channel := model.Channel{Type: constant.ChannelTypeOpenAI, Name: "test", Key: "upstream-fixture", Models: "allowed,blocked", Group: "default", Status: common.ChannelStatusEnabled}
 	require.NoError(t, db.Create(&channel).Error)
+	require.NoError(t, channel.AddAbilities(db))
 	originalSelfUse := operation_setting.SelfUseModeEnabled
 	operation_setting.SelfUseModeEnabled = true
 	t.Cleanup(func() { operation_setting.SelfUseModeEnabled = originalSelfUse })
@@ -131,7 +132,12 @@ func TestResellerModelAccessRelayAndCatalog(t *testing.T) {
 	engine.Use(func(c *gin.Context) {
 		c.Set("id", user.Id)
 		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
-		common.SetContextKey(c, constant.ContextKeyTokenSpecificChannelId, fmt.Sprint(channel.Id))
+		service.GetChannelConstraints(c).AddPin(dto.ChannelPin{
+			ChannelId: channel.Id,
+			Source:    dto.PinSourceToken,
+			Rank:      dto.PinRankToken,
+			RetryMode: dto.PinRetrySingleAttempt,
+		})
 		common.SetContextKey(c, constant.ContextKeyTokenModelLimitEnabled, true)
 		common.SetContextKey(c, constant.ContextKeyTokenModelLimit, map[string]bool{"allowed": true, "blocked": true})
 	})
@@ -178,16 +184,4 @@ func TestResellerModelAccessRelayAndCatalog(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	engine.ServeHTTP(recorder, httptest.NewRequest("GET", "/v1/models/blocked", nil))
 	assert.Equal(t, 404, recorder.Code)
-	// Redirect targets are checked before channel selection, not only the advertised alias.
-	originalRedirects := mozia_setting.UserModelRedirects2JSONString()
-	t.Cleanup(func() { require.NoError(t, mozia_setting.UpdateUserModelRedirectsByJSONString(originalRedirects)) })
-	require.NoError(t, mozia_setting.UpdateUserModelRedirectsByJSONString(fmt.Sprintf(`{"%d:allowed":{"user_id":%d,"source_model":"allowed","target_model":"blocked","only_thinking_disabled":false}}`, user.Id, user.Id)))
-	require.NoError(t, db.Model(&agency).Update("model_access", policy).Error)
-	redirectRouter := gin.New()
-	redirectRouter.POST("/v1/chat/completions", func(c *gin.Context) { c.Set("id", user.Id) }, middleware.Distribute(), func(c *gin.Context) { c.Status(204) })
-	recorder = httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"allowed"}`))
-	req.Header.Set("Content-Type", "application/json")
-	redirectRouter.ServeHTTP(recorder, req)
-	assert.Equal(t, 403, recorder.Code, recorder.Body.String())
 }

@@ -40,7 +40,7 @@ func RelayVolcengineVideoTaskFetch(c *gin.Context) {
 		return
 	}
 	adaptor := &doubao.NativeTaskAdaptor{}
-	result, err := adaptor.ParseTaskResult(body)
+	result, err := adaptor.ParseTaskResult(task, nil, body)
 	if err != nil || result.TaskID != task.GetUpstreamTaskID() {
 		respondTaskError(c, service.TaskErrorWrapperLocal(errors.New("invalid upstream task response"), "upstream_error", http.StatusBadGateway))
 		return
@@ -57,11 +57,6 @@ func RelayVolcengineVideoTaskFetch(c *gin.Context) {
 			respondTaskError(c, taskErr)
 			return
 		}
-	}
-	body, err = common.ReplaceResponseModel(body, task.PublicModelName())
-	if err != nil {
-		respondTaskError(c, service.TaskErrorWrapperLocal(errors.New("invalid upstream task response"), "upstream_error", http.StatusBadGateway))
-		return
 	}
 	c.Data(http.StatusOK, "application/json", body)
 }
@@ -158,11 +153,6 @@ func RelayVolcengineVideoTaskList(c *gin.Context) {
 				delete(owned, metadata.ID)
 				if err := service.ApplyVideoTaskResponse(c, adaptor, task, raw); err != nil {
 					respondTaskError(c, service.TaskErrorWrapperLocal(errors.New("failed to update task"), "internal_error", http.StatusInternalServerError))
-					return
-				}
-				raw, err = common.ReplaceResponseModel(raw, task.PublicModelName())
-				if err != nil {
-					respondTaskError(c, service.TaskErrorWrapperLocal(errors.New("invalid upstream task list item"), "upstream_error", http.StatusBadGateway))
 					return
 				}
 				items = append(items, item{raw, metadata.ID, metadata.CreatedAt})

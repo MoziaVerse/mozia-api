@@ -152,6 +152,7 @@ func TestGetMoziaWalletConsumptionNetsRefundAgainstConsume(t *testing.T) {
 		ReferenceType: "test",
 		ReferenceId:   "paid",
 	}))
+	require.NoError(t, DB.Model(&User{}).Where("id = ?", 1010).Update("quota", 300).Error)
 
 	// 预扣 150:先扣完 100 赠送,再扣 50 付费(默认 gift_first)
 	require.NoError(t, ReserveMoziaWalletQuota("req-consume", 1010, "any-model", 150))
@@ -164,7 +165,8 @@ func TestGetMoziaWalletConsumptionNetsRefundAgainstConsume(t *testing.T) {
 	assert.Equal(t, 120, view.Total)
 	assert.Equal(t, 100, view.Sources[MoziaWalletSourceGift])
 	assert.Equal(t, 20, view.Sources[MoziaWalletSourcePaid])
-	assert.Equal(t, 0, view.Sources[MoziaWalletSourceLegacy])
+	_, hasLegacy := view.Sources["legacy"]
+	assert.False(t, hasLegacy)
 	assert.Positive(t, view.LedgerStartTime)
 }
 
@@ -224,5 +226,300 @@ func TestGetMoziaWalletConsumptionRespectsTimeRange(t *testing.T) {
 
 func TestGetMoziaWalletConsumptionRejectsEmptyUser(t *testing.T) {
 	_, err := GetMoziaWalletConsumption(0, 0, 0)
+	assert.Error(t, err)
+}
+
+func TestMoziaWalletArrearsCancelUnpaidFirstOnSettleAndRefund(t *testing.T) {
+	truncateTables(t)
+
+	seedMoziaWalletUser(t, 2001, 0)
+	require.NoError(t, GrantMoziaWalletQuota(MoziaWalletGrantInput{
+		UserId:        2001,
+		Source:        MoziaWalletSourcePaid,
+		Amount:        100,
+		EventType:     MoziaWalletEventTopUp,
+		ReferenceType: "test",
+		ReferenceId:   "topup-100",
+	}))
+
+	// Strict pre-consume rejects shortfall before submit.
+	err := ReserveMoziaWalletQuota("req-strict-fail", 2001, "std-model", 150)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrMoziaWalletInsufficient))
+
+	// Initial admission reserves 100 strictly; cross-group retry adds 50 via arrears.
+	require.NoError(t, ReserveMoziaWalletQuota("req-arrears", 2001, "std-model", 100))
+	require.NoError(t, IncreaseMoziaWalletReservationWithArrears("req-arrears", 2001, "std-model", 50))
+
+	assert.Equal(t, 0, getMoziaSourceBalance(t, 2001, MoziaWalletSourcePaid))
+	assert.Equal(t, -50, getMoziaUserQuota(t, 2001))
+
+	// Partial settle to 120 must cancel 30 UnpaidQuota first and NEVER mint positive paid balance.
+	require.NoError(t, SettleMoziaWalletReservation("req-arrears", 2001, "std-model", 120))
+	assert.Equal(t, 0, getMoziaSourceBalance(t, 2001, MoziaWalletSourcePaid))
+	assert.Equal(t, -20, getMoziaUserQuota(t, 2001))
+
+	walletView, err := GetMoziaWalletView(2001)
+	require.NoError(t, err)
+	assert.Equal(t, 20, walletView.Arrears)
+	assert.Equal(t, -20, walletView.Total)
+	assert.Equal(t, 0, walletView.Sources[MoziaWalletSourcePaid])
+
+	// Full refund cancels remaining 20 UnpaidQuota and refunds 100 paid balance.
+	require.NoError(t, RefundMoziaWalletReservation("req-arrears", 2001))
+	assert.Equal(t, 100, getMoziaSourceBalance(t, 2001, MoziaWalletSourcePaid))
+	assert.Equal(t, 100, getMoziaUserQuota(t, 2001))
+}
+
+func TestMoziaWalletArrearsPolicyIsolationAndCrossMonthConsumption(t *testing.T) {
+	truncateTables(t)
+
+	seedMoziaWalletUser(t, 2002, 0)
+	require.NoError(t, CreateMoziaModelQuotaPolicy(&MoziaModelQuotaPolicy{
+		ModelPattern:   "paid-only-pro",
+		MatchType:      MoziaQuotaPolicyMatchExact,
+		AllowedSources: MoziaWalletSourcePaid,
+		ConsumeOrder:   MoziaQuotaPolicyConsumePaidFirst,
+		Enabled:        true,
+	}))
+
+	require.NoError(t, GrantMoziaWalletQuota(MoziaWalletGrantInput{
+		UserId:        2002,
+		Source:        MoziaWalletSourcePaid,
+		Amount:        2000,
+		EventType:     MoziaWalletEventTopUp,
+		ReferenceType: "test",
+		ReferenceId:   "init-paid",
+	}))
+
+	// Paid-only model reserves 2000 strictly, then settles at 12000 -> 10000 paid-only arrears.
+	require.NoError(t, ReserveMoziaWalletQuota("req-paid-debt", 2002, "paid-only-pro", 2000))
+	require.NoError(t, SettleMoziaWalletReservation("req-paid-debt", 2002, "paid-only-pro", 12000))
+
+	month1Time := int64(1700000000)
+	require.NoError(t, DB.Model(&MoziaWalletReservation{}).
+		Where("request_id = ?", "req-paid-debt").
+		Update("created_time", month1Time).Error)
+
+	assert.Equal(t, -10000, getMoziaUserQuota(t, 2002))
+
+	// Granting 6000 gift MUST NOT offset paid-only arrears, and MUST remain spendable on gift-allowed models!
+	applied, err := GrantMoziaWalletQuotaIdempotent(MoziaWalletGrantInput{
+		UserId:         2002,
+		Source:         MoziaWalletSourceGift,
+		Amount:         6000,
+		EventType:      MoziaWalletEventInviteGift,
+		IdempotencyKey: "gift-grant-1",
+		ReferenceType:  "invite",
+		ReferenceId:    "inv-1",
+	})
+	require.NoError(t, err)
+	assert.True(t, applied)
+
+	// Duplicate IdempotencyKey is a no-op.
+	appliedAgain, err := GrantMoziaWalletQuotaIdempotent(MoziaWalletGrantInput{
+		UserId:         2002,
+		Source:         MoziaWalletSourceGift,
+		Amount:         6000,
+		EventType:      MoziaWalletEventInviteGift,
+		IdempotencyKey: "gift-grant-1",
+		ReferenceType:  "invite",
+		ReferenceId:    "inv-1",
+	})
+	require.NoError(t, err)
+	assert.False(t, appliedAgain)
+
+	assert.Equal(t, 6000, getMoziaSourceBalance(t, 2002, MoziaWalletSourceGift))
+	assert.Equal(t, -4000, getMoziaUserQuota(t, 2002))
+
+	spendableNormal, err := GetMoziaSpendableQuotaForModel(2002, "normal-gift-allowed")
+	require.NoError(t, err)
+	assert.Equal(t, 6000, spendableNormal)
+	spendablePaidOnly, err := GetMoziaSpendableQuotaForModel(2002, "paid-only-pro")
+	require.NoError(t, err)
+	assert.Equal(t, 0, spendablePaidOnly)
+
+	// User can spend their 6000 gift on normal-gift-allowed even though users.quota is -4000!
+	require.NoError(t, ReserveMoziaWalletQuota("req-gift-spend", 2002, "normal-gift-allowed", 1500))
+	require.NoError(t, SettleMoziaWalletReservation("req-gift-spend", 2002, "normal-gift-allowed", 1500))
+	month2Time := int64(1703000000)
+	require.NoError(t, DB.Model(&MoziaWalletReservation{}).
+		Where("request_id = ?", "req-gift-spend").
+		Update("created_time", month2Time).Error)
+	assert.Equal(t, 4500, getMoziaSourceBalance(t, 2002, MoziaWalletSourceGift))
+	assert.Equal(t, -5500, getMoziaUserQuota(t, 2002))
+
+	// Month 1 consumption before paid top-up: 2000 paid + 10000 unpaid = 12000 total.
+	m1Before, err := GetMoziaWalletConsumption(2002, month1Time-10, month1Time+10)
+	require.NoError(t, err)
+	assert.Equal(t, 12000, m1Before.Total)
+	assert.Equal(t, 2000, m1Before.Sources[MoziaWalletSourcePaid])
+	assert.Equal(t, 10000, m1Before.Unpaid)
+
+	// Month 2 paid top-up of 15000 offsets the 10000 paid-only arrears and leaves 5000 available paid balance.
+	require.NoError(t, GrantMoziaWalletQuota(MoziaWalletGrantInput{
+		UserId:        2002,
+		Source:        MoziaWalletSourcePaid,
+		Amount:        15000,
+		EventType:     MoziaWalletEventTopUp,
+		ReferenceType: "sso",
+		ReferenceId:   "topup-repay",
+	}))
+	assert.Equal(t, 5000, getMoziaSourceBalance(t, 2002, MoziaWalletSourcePaid))
+	assert.Equal(t, 9500, getMoziaUserQuota(t, 2002))
+
+	// Wallet history exposes Delta=15000, ArrearsOffset=10000, AvailableDelta=5000, BalanceAfter=5000.
+	history, err := GetMoziaWalletHistory(2002, 0, 10)
+	require.NoError(t, err)
+	require.NotEmpty(t, history.Items)
+	assert.Equal(t, 15000, history.Items[0].Delta)
+	assert.Equal(t, 10000, history.Items[0].ArrearsOffset)
+	assert.Equal(t, 5000, history.Items[0].AvailableDelta)
+	assert.Equal(t, 5000, history.Items[0].BalanceAfter)
+
+	// Month 1 consumption now attributes all 12000 to paid with 0 unpaid, and Month 2 is NOT inflated by repayment!
+	m1After, err := GetMoziaWalletConsumption(2002, month1Time-10, month1Time+10)
+	require.NoError(t, err)
+	assert.Equal(t, 12000, m1After.Total)
+	assert.Equal(t, 12000, m1After.Sources[MoziaWalletSourcePaid])
+	assert.Equal(t, 0, m1After.Unpaid)
+
+	m2After, err := GetMoziaWalletConsumption(2002, month2Time-10, month2Time+10)
+	require.NoError(t, err)
+	assert.Equal(t, 1500, m2After.Total)
+	assert.Equal(t, 1500, m2After.Sources[MoziaWalletSourceGift])
+
+	allTime, err := GetMoziaWalletConsumption(2002, 0, 0)
+	require.NoError(t, err)
+	assert.Equal(t, 13500, allTime.Total)
+}
+
+func TestPurchaseSubscriptionWithBalanceForbidsGiftCredits(t *testing.T) {
+	truncateTables(t)
+	origQuotaPerUnit := common.QuotaPerUnit
+	common.QuotaPerUnit = 500
+	t.Cleanup(func() {
+		common.QuotaPerUnit = origQuotaPerUnit
+	})
+
+	allowBalance := true
+	plan := &SubscriptionPlan{
+		Title:            "Pro Monthly",
+		PriceAmount:      10, // 10 * 500 = 5000 quota
+		Currency:         "USD",
+		DurationUnit:     SubscriptionDurationMonth,
+		DurationValue:    1,
+		TotalAmount:      50000,
+		QuotaResetPeriod: SubscriptionResetMonthly,
+		AllowBalancePay:  &allowBalance,
+		Enabled:          true,
+	}
+	require.NoError(t, DB.Create(plan).Error)
+
+	// User has 6000 gift and 0 paid/legacy -> rejected with explicit gift-credits error.
+	seedMoziaWalletUser(t, 2003, 6000)
+	require.NoError(t, RecordMoziaInitialGiftQuota(2003, 6000, "test", "gift-6000"))
+
+	err := PurchaseSubscriptionWithBalance(2003, plan.Id)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Gift credits cannot be used to purchase subscriptions")
+	assert.Equal(t, 6000, getMoziaSourceBalance(t, 2003, MoziaWalletSourceGift))
+
+	// Add 3000 paid (< 5000 required) + 2500 untracked quota (syncs to gift, NOT eligible) -> still rejected!
+	require.NoError(t, GrantMoziaWalletQuota(MoziaWalletGrantInput{
+		UserId:        2003,
+		Source:        MoziaWalletSourcePaid,
+		Amount:        3000,
+		EventType:     MoziaWalletEventTopUp,
+		ReferenceType: "test",
+		ReferenceId:   "paid-3000",
+	}))
+	require.NoError(t, DB.Model(&User{}).Where("id = ?", 2003).Update("quota", 11500).Error)
+	err = PurchaseSubscriptionWithBalance(2003, plan.Id)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Gift credits cannot be used to purchase subscriptions")
+	assert.Equal(t, 3000, getMoziaSourceBalance(t, 2003, MoziaWalletSourcePaid))
+
+	// Add 2500 paid -> 5500 paid >= 5000 required -> succeeds, syncs 2500 untracked into gift (8500), and deducts 5000 solely from paid.
+	require.NoError(t, GrantMoziaWalletQuota(MoziaWalletGrantInput{
+		UserId:        2003,
+		Source:        MoziaWalletSourcePaid,
+		Amount:        2500,
+		EventType:     MoziaWalletEventTopUp,
+		ReferenceType: "test",
+		ReferenceId:   "paid-2500",
+	}))
+	require.NoError(t, PurchaseSubscriptionWithBalance(2003, plan.Id))
+	assert.Equal(t, 8500, getMoziaSourceBalance(t, 2003, MoziaWalletSourceGift))
+	assert.Equal(t, 500, getMoziaSourceBalance(t, 2003, MoziaWalletSourcePaid))
+	assert.Equal(t, 9000, getMoziaUserQuota(t, 2003))
+
+	history, err := GetMoziaWalletHistory(2003, 0, 10)
+	require.NoError(t, err)
+	var subPurchaseTotal int
+	for _, item := range history.Items {
+		if item.EventType == MoziaWalletEventSubscriptionPurchase {
+			subPurchaseTotal += -item.Delta
+		}
+	}
+	assert.Equal(t, 5000, subPurchaseTotal)
+}
+
+func TestMigrateMoziaLegacyWalletToGiftIdempotency(t *testing.T) {
+	truncateTables(t)
+
+	// User 3001 has 100 gift + 50 paid + 250 legacy (= 400 total) and an in-flight reserved legacy_quota.
+	seedMoziaWalletUser(t, 3001, 370)
+	require.NoError(t, DB.Create(&MoziaWalletBalance{UserId: 3001, Source: MoziaWalletSourceGift, Balance: 100}).Error)
+	require.NoError(t, DB.Create(&MoziaWalletBalance{UserId: 3001, Source: MoziaWalletSourcePaid, Balance: 50}).Error)
+	require.NoError(t, DB.Create(&MoziaWalletBalance{UserId: 3001, Source: "legacy", Balance: 250}).Error)
+	require.NoError(t, DB.Create(&MoziaWalletReservation{
+		RequestId:        "req-inflight-legacy",
+		UserId:           3001,
+		ModelName:        "gpt-4o-mini",
+		Status:           MoziaWalletReservationReserved,
+		PreConsumedQuota: 30,
+		ActualQuota:      30,
+		LegacyQuota:      30,
+		ConsumeOrder:     MoziaQuotaPolicyConsumeGiftFirst,
+	}).Error)
+	require.NoError(t, DB.Create(&MoziaModelQuotaPolicy{
+		ModelPattern:   "legacy-only-policy",
+		MatchType:      MoziaQuotaPolicyMatchExact,
+		AllowedSources: "legacy",
+		ConsumeOrder:   MoziaQuotaPolicyConsumeGiftFirst,
+		Enabled:        true,
+	}).Error)
+
+	// Run migration twice to prove idempotency.
+	require.NoError(t, MigrateMoziaLegacyWalletToGift())
+	require.NoError(t, MigrateMoziaLegacyWalletToGift())
+
+	var legacyBalances int64
+	require.NoError(t, DB.Model(&MoziaWalletBalance{}).Where("source = ?", "legacy").Count(&legacyBalances).Error)
+	assert.Zero(t, legacyBalances)
+
+	view, err := GetMoziaWalletView(3001)
+	require.NoError(t, err)
+	assert.Equal(t, 350, view.Sources[MoziaWalletSourceGift])
+	assert.Equal(t, 50, view.Sources[MoziaWalletSourcePaid])
+	assert.Equal(t, 400, view.Total)
+	_, hasLegacy := view.Sources["legacy"]
+	assert.False(t, hasLegacy)
+
+	// Refunding the pre-migration in-flight reservation refunds cleanly into gift without creating a legacy row.
+	require.NoError(t, RefundMoziaWalletReservation("req-inflight-legacy", 3001))
+	assert.Equal(t, 380, getMoziaSourceBalance(t, 3001, MoziaWalletSourceGift))
+	assert.Equal(t, 400, getMoziaUserQuota(t, 3001))
+	require.NoError(t, DB.Model(&MoziaWalletBalance{}).Where("source = ?", "legacy").Count(&legacyBalances).Error)
+	assert.Zero(t, legacyBalances)
+
+	// Policy with "legacy" was normalized to "gift".
+	var policy MoziaModelQuotaPolicy
+	require.NoError(t, DB.Where("model_pattern = ?", "legacy-only-policy").First(&policy).Error)
+	assert.Equal(t, MoziaWalletSourceGift, policy.AllowedSources)
+
+	// Attempting to grant or adjust "legacy" is strictly rejected.
+	err = GrantMoziaWalletQuota(MoziaWalletGrantInput{UserId: 3001, Source: "legacy", Amount: 10})
 	assert.Error(t, err)
 }

@@ -9,13 +9,15 @@ import (
 // MoziaWalletHistoryItem is the customer-safe projection of the wallet ledger.
 // ReferenceId, request details and internal metadata must never be returned here.
 type MoziaWalletHistoryItem struct {
-	Id           int    `json:"id"`
-	Source       string `json:"source"`
-	Delta        int    `json:"delta"`
-	BalanceAfter int    `json:"balance_after"`
-	EventType    string `json:"event_type"`
-	PublicNote   string `json:"public_note"`
-	CreatedTime  int64  `json:"created_time"`
+	Id             int    `json:"id"`
+	Source         string `json:"source"`
+	Delta          int    `json:"delta"`
+	ArrearsOffset  int    `json:"arrears_offset,omitempty"`
+	AvailableDelta int    `json:"available_delta"`
+	BalanceAfter   int    `json:"balance_after"`
+	EventType      string `json:"event_type"`
+	PublicNote     string `json:"public_note"`
+	CreatedTime    int64  `json:"created_time"`
 }
 
 type MoziaWalletHistory struct {
@@ -32,8 +34,14 @@ func GetMoziaWalletHistory(userId, beforeId, limit int) (*MoziaWalletHistory, er
 	query := DB.Model(&MoziaWalletTransaction{}).
 		Where("user_id = ? AND delta <> 0", userId).
 		Where("(event_type IN ? OR (event_type = ? AND (reference_type IS NULL OR reference_type <> ?)))",
-			[]string{MoziaWalletEventRegisterGift, MoziaWalletEventInviteGift,
-				MoziaWalletEventTopUp, MoziaWalletEventRedeem, MoziaWalletEventAdjust},
+			[]string{
+				MoziaWalletEventRegisterGift,
+				MoziaWalletEventInviteGift,
+				MoziaWalletEventTopUp,
+				MoziaWalletEventRedeem,
+				MoziaWalletEventAdjust,
+				MoziaWalletEventSubscriptionPurchase,
+			},
 			MoziaWalletEventRefund, "reservation")
 	if beforeId > 0 {
 		query = query.Where("id < ?", beforeId)
@@ -50,15 +58,32 @@ func GetMoziaWalletHistory(userId, beforeId, limit int) (*MoziaWalletHistory, er
 	}
 	for _, row := range rows {
 		var metadata struct {
-			PublicNote string `json:"public_note"`
+			PublicNote    string `json:"public_note"`
+			ArrearsOffset int    `json:"arrears_offset"`
 		}
 		if err := common.UnmarshalJsonStr(row.Metadata, &metadata); err != nil {
 			metadata.PublicNote = ""
+			metadata.ArrearsOffset = 0
+		}
+		arrearsOffset := max(metadata.ArrearsOffset, 0)
+		availableDelta := row.Delta
+		if row.Delta > 0 && arrearsOffset > 0 {
+			availableDelta = max(row.Delta-arrearsOffset, 0)
+		}
+		source := row.Source
+		if source == mozLegacyWalletSource {
+			source = MoziaWalletSourceGift
 		}
 		result.Items = append(result.Items, MoziaWalletHistoryItem{
-			Id: row.Id, Source: row.Source, Delta: row.Delta,
-			BalanceAfter: row.BalanceAfter, EventType: row.EventType,
-			PublicNote: metadata.PublicNote, CreatedTime: row.CreatedTime,
+			Id:             row.Id,
+			Source:         source,
+			Delta:          row.Delta,
+			ArrearsOffset:  arrearsOffset,
+			AvailableDelta: availableDelta,
+			BalanceAfter:   row.BalanceAfter,
+			EventType:      row.EventType,
+			PublicNote:     metadata.PublicNote,
+			CreatedTime:    row.CreatedTime,
 		})
 	}
 	return result, nil

@@ -11,23 +11,24 @@ import (
 
 	"github.com/bytedance/gopkg/util/gopool"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 const (
-	MoziaWalletSourceGift   = "gift"
-	MoziaWalletSourcePaid   = "paid"
-	MoziaWalletSourceLegacy = "legacy"
+	MoziaWalletSourceGift = "gift"
+	MoziaWalletSourcePaid = "paid"
+	mozLegacyWalletSource = "legacy"
 
-	MoziaWalletEventRegisterGift = "register_gift"
-	MoziaWalletEventInviteGift   = "invite_gift"
-	MoziaWalletEventTopUp        = "topup"
-	MoziaWalletEventRedeem       = "redeem"
-	MoziaWalletEventConsume      = "consume"
-	MoziaWalletEventRefund       = "refund"
-	MoziaWalletEventSettle       = "settle"
-	MoziaWalletEventLegacySync   = "legacy_sync"
-	MoziaWalletEventAdjust       = "adjust"
+	MoziaWalletEventRegisterGift         = "register_gift"
+	MoziaWalletEventInviteGift           = "invite_gift"
+	MoziaWalletEventTopUp                = "topup"
+	MoziaWalletEventRedeem               = "redeem"
+	MoziaWalletEventConsume              = "consume"
+	MoziaWalletEventRefund               = "refund"
+	MoziaWalletEventSettle               = "settle"
+	MoziaWalletEventLegacySync           = "legacy_sync"
+	MoziaWalletEventLegacyToGift         = "legacy_to_gift"
+	MoziaWalletEventAdjust               = "adjust"
+	MoziaWalletEventSubscriptionPurchase = "subscription_purchase"
 
 	MoziaWalletReservationReserved = "reserved"
 	MoziaWalletReservationSettled  = "settled"
@@ -62,18 +63,19 @@ type MoziaWalletBalance struct {
 // MoziaWalletTransaction is a sidecar ledger for Mozia quota source accounting.
 // It does not replace usage logs. Customer history exposes only a safe projection.
 type MoziaWalletTransaction struct {
-	Id            int    `json:"id"`
-	UserId        int    `json:"user_id" gorm:"index;not null"`
-	Source        string `json:"source" gorm:"type:varchar(32);index;not null"`
-	Delta         int    `json:"delta" gorm:"type:int;not null"`
-	BalanceAfter  int    `json:"balance_after" gorm:"type:int;not null"`
-	EventType     string `json:"event_type" gorm:"type:varchar(64);index;not null"`
-	ReferenceType string `json:"reference_type" gorm:"type:varchar(64);index"`
-	ReferenceId   string `json:"reference_id" gorm:"type:varchar(128);index"`
-	RequestId     string `json:"request_id" gorm:"type:varchar(64);index"`
-	ModelName     string `json:"model_name" gorm:"type:varchar(255);index"`
-	Metadata      string `json:"metadata" gorm:"type:text"`
-	CreatedTime   int64  `json:"created_time" gorm:"bigint;index"`
+	Id             int    `json:"id"`
+	UserId         int    `json:"user_id" gorm:"index;not null"`
+	Source         string `json:"source" gorm:"type:varchar(32);index;not null"`
+	Delta          int    `json:"delta" gorm:"type:int;not null"`
+	BalanceAfter   int    `json:"balance_after" gorm:"type:int;not null"`
+	EventType      string `json:"event_type" gorm:"type:varchar(64);index;not null"`
+	IdempotencyKey string `json:"idempotency_key,omitempty" gorm:"type:varchar(128);index"`
+	ReferenceType  string `json:"reference_type" gorm:"type:varchar(64);index"`
+	ReferenceId    string `json:"reference_id" gorm:"type:varchar(128);index"`
+	RequestId      string `json:"request_id" gorm:"type:varchar(64);index"`
+	ModelName      string `json:"model_name" gorm:"type:varchar(255);index"`
+	Metadata       string `json:"metadata" gorm:"type:text"`
+	CreatedTime    int64  `json:"created_time" gorm:"bigint;index"`
 }
 
 type MoziaWalletReservation struct {
@@ -87,6 +89,7 @@ type MoziaWalletReservation struct {
 	GiftQuota           int    `json:"gift_quota" gorm:"type:int;not null"`
 	PaidQuota           int    `json:"paid_quota" gorm:"type:int;not null"`
 	LegacyQuota         int    `json:"legacy_quota" gorm:"type:int;not null"`
+	UnpaidQuota         int    `json:"unpaid_quota" gorm:"type:int;not null;default:0"`
 	ConsumeOrder        string `json:"consume_order" gorm:"type:varchar(32);not null"`
 	PolicyAllowedSource string `json:"policy_allowed_source" gorm:"type:varchar(128)"`
 	CreatedTime         int64  `json:"created_time" gorm:"bigint"`
@@ -106,15 +109,16 @@ type MoziaModelQuotaPolicy struct {
 }
 
 type MoziaWalletGrantInput struct {
-	UserId        int
-	Source        string
-	Amount        int
-	EventType     string
-	ReferenceType string
-	ReferenceId   string
-	RequestId     string
-	ModelName     string
-	Metadata      map[string]interface{}
+	UserId         int
+	Source         string
+	Amount         int
+	EventType      string
+	IdempotencyKey string
+	ReferenceType  string
+	ReferenceId    string
+	RequestId      string
+	ModelName      string
+	Metadata       map[string]interface{}
 }
 
 type MoziaWalletAdjustInput struct {
@@ -129,6 +133,7 @@ type MoziaWalletAdjustInput struct {
 type MoziaWalletView struct {
 	UserId  int            `json:"user_id"`
 	Total   int            `json:"total"`
+	Arrears int            `json:"arrears,omitempty"`
 	Sources map[string]int `json:"sources"`
 }
 
@@ -144,8 +149,6 @@ func normalizeMoziaWalletSource(source string) (string, error) {
 		return MoziaWalletSourceGift, nil
 	case MoziaWalletSourcePaid:
 		return MoziaWalletSourcePaid, nil
-	case MoziaWalletSourceLegacy:
-		return MoziaWalletSourceLegacy, nil
 	default:
 		return "", fmt.Errorf("invalid mozia wallet source: %s", source)
 	}
@@ -201,7 +204,7 @@ func formatMoziaSources(sources []string) string {
 
 func moziaDefaultPolicyDecision() moziaQuotaPolicyDecision {
 	return moziaQuotaPolicyDecision{
-		AllowedSources: []string{MoziaWalletSourceGift, MoziaWalletSourcePaid, MoziaWalletSourceLegacy},
+		AllowedSources: []string{MoziaWalletSourceGift, MoziaWalletSourcePaid},
 		ConsumeOrder:   MoziaQuotaPolicyConsumeGiftFirst,
 	}
 }
@@ -240,7 +243,7 @@ func updateMoziaUserQuotaCache(userId int, delta int) {
 // deadlocks and stale balance decisions across multiple API instances.
 func lockMoziaWalletUserTx(tx *gorm.DB, userId int) error {
 	var user User
-	return tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+	return lockForUpdate(tx).
 		Select("id").
 		Where("id = ?", userId).
 		Take(&user).Error
@@ -260,11 +263,20 @@ func ensureMoziaWalletBalanceTx(tx *gorm.DB, userId int, source string) error {
 
 func getMoziaWalletBalanceTx(tx *gorm.DB, userId int, source string) (int, error) {
 	var balance MoziaWalletBalance
-	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+	err := lockForUpdate(tx).
 		Where("user_id = ? AND source = ?", userId, source).
 		Select("balance").
 		Take(&balance).Error
 	return balance.Balance, err
+}
+
+func getMoziaUserUnpaidQuotaTx(tx *gorm.DB, userId int) (int, error) {
+	var unpaidTotal int
+	err := tx.Model(&MoziaWalletReservation{}).
+		Where("user_id = ? AND status IN ?", userId, []string{MoziaWalletReservationReserved, MoziaWalletReservationSettled}).
+		Select("COALESCE(SUM(unpaid_quota), 0)").
+		Scan(&unpaidTotal).Error
+	return unpaidTotal, err
 }
 
 func createMoziaWalletTransactionTx(tx *gorm.DB, input MoziaWalletGrantInput, delta int, balanceAfter int) error {
@@ -277,74 +289,187 @@ func createMoziaWalletTransactionTx(tx *gorm.DB, input MoziaWalletGrantInput, de
 		eventType = MoziaWalletEventAdjust
 	}
 	return tx.Create(&MoziaWalletTransaction{
-		UserId:        input.UserId,
-		Source:        input.Source,
-		Delta:         delta,
-		BalanceAfter:  balanceAfter,
-		EventType:     eventType,
-		ReferenceType: strings.TrimSpace(input.ReferenceType),
-		ReferenceId:   strings.TrimSpace(input.ReferenceId),
-		RequestId:     strings.TrimSpace(input.RequestId),
-		ModelName:     strings.TrimSpace(input.ModelName),
-		Metadata:      metadata,
-		CreatedTime:   common.GetTimestamp(),
+		UserId:         input.UserId,
+		Source:         input.Source,
+		Delta:          delta,
+		BalanceAfter:   balanceAfter,
+		EventType:      eventType,
+		IdempotencyKey: strings.TrimSpace(input.IdempotencyKey),
+		ReferenceType:  strings.TrimSpace(input.ReferenceType),
+		ReferenceId:    strings.TrimSpace(input.ReferenceId),
+		RequestId:      strings.TrimSpace(input.RequestId),
+		ModelName:      strings.TrimSpace(input.ModelName),
+		Metadata:       metadata,
+		CreatedTime:    common.GetTimestamp(),
 	}).Error
 }
 
 func grantMoziaWalletQuotaTx(tx *gorm.DB, input MoziaWalletGrantInput, mirrorUserQuota bool) (int, error) {
+	balanceAfter, _, err := grantMoziaWalletQuotaWithStatusTx(tx, input, mirrorUserQuota)
+	return balanceAfter, err
+}
+
+func grantMoziaWalletQuotaUnlockedUserTx(tx *gorm.DB, input MoziaWalletGrantInput, mirrorUserQuota bool) (int, error) {
+	balanceAfter, _, err := grantMoziaWalletQuotaWithStatusAndLockTx(tx, input, mirrorUserQuota, false)
+	return balanceAfter, err
+}
+
+func grantMoziaWalletQuotaWithStatusTx(tx *gorm.DB, input MoziaWalletGrantInput, mirrorUserQuota bool) (int, bool, error) {
+	return grantMoziaWalletQuotaWithStatusAndLockTx(tx, input, mirrorUserQuota, true)
+}
+
+func grantMoziaWalletQuotaWithStatusAndLockTx(tx *gorm.DB, input MoziaWalletGrantInput, mirrorUserQuota bool, lockUser bool) (int, bool, error) {
 	if input.UserId == 0 {
-		return 0, errors.New("user id is empty")
+		return 0, false, errors.New("user id is empty")
 	}
 	if input.Amount <= 0 {
-		return 0, errors.New("quota must be positive")
+		return 0, false, errors.New("quota must be positive")
+	}
+	if err := common.ValidateWalletQuota(input.Amount); err != nil {
+		return 0, false, err
 	}
 	source, err := normalizeMoziaWalletSource(input.Source)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	input.Source = source
-	if err := lockMoziaWalletUserTx(tx, input.UserId); err != nil {
-		return 0, err
+	eventType := strings.TrimSpace(input.EventType)
+	if eventType == "" {
+		eventType = MoziaWalletEventAdjust
 	}
+	input.EventType = eventType
+	idempotencyKey := strings.TrimSpace(input.IdempotencyKey)
+	input.IdempotencyKey = idempotencyKey
+
+	if lockUser {
+		if err := lockMoziaWalletUserTx(tx, input.UserId); err != nil {
+			return 0, false, err
+		}
+	}
+
+	if idempotencyKey != "" {
+		var existingTx MoziaWalletTransaction
+		err := tx.Where("user_id = ? AND source = ? AND event_type = ? AND idempotency_key = ?",
+			input.UserId, source, eventType, idempotencyKey).
+			Order("id DESC").
+			First(&existingTx).Error
+		if err == nil {
+			return existingTx.BalanceAfter, false, nil
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return 0, false, err
+		}
+	}
+
+	if mirrorUserQuota {
+		var currentUserQuota int
+		if err := tx.Model(&User{}).Where("id = ?", input.UserId).Select("quota").Scan(&currentUserQuota).Error; err != nil {
+			return 0, false, err
+		}
+		if currentUserQuota > common.MaxWalletQuota-input.Amount {
+			return 0, false, fmt.Errorf("wallet quota exceeds %d", common.MaxWalletQuota)
+		}
+	}
+
 	if err := ensureMoziaWalletBalanceTx(tx, input.UserId, source); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	balanceBefore, err := getMoziaWalletBalanceTx(tx, input.UserId, source)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
+
 	now := common.GetTimestamp()
-	if err := tx.Model(&MoziaWalletBalance{}).
-		Where("user_id = ? AND source = ?", input.UserId, source).
-		Updates(map[string]interface{}{
-			"balance":      gorm.Expr("balance + ?", input.Amount),
-			"updated_time": now,
-		}).Error; err != nil {
-		return 0, err
+	remainingToOffset := input.Amount
+	totalOffset := 0
+	var unpaidReservations []MoziaWalletReservation
+	if err := lockForUpdate(tx).
+		Where("user_id = ? AND status = ? AND unpaid_quota > 0", input.UserId, MoziaWalletReservationSettled).
+		Order("created_time ASC, id ASC").
+		Find(&unpaidReservations).Error; err != nil {
+		return 0, false, err
 	}
-	balanceAfter := balanceBefore + input.Amount
-	if err := createMoziaWalletTransactionTx(tx, input, input.Amount, balanceAfter); err != nil {
-		return 0, err
+	for i := range unpaidReservations {
+		if remainingToOffset <= 0 {
+			break
+		}
+		row := &unpaidReservations[i]
+		allowed := parseMoziaSources(row.PolicyAllowedSource)
+		if len(allowed) == 0 {
+			decision, policyErr := getMoziaQuotaPolicyDecisionTx(tx, row.ModelName)
+			if policyErr != nil {
+				return 0, false, policyErr
+			}
+			allowed = decision.AllowedSources
+		}
+		if !sourceAllowedByMoziaPolicy(source, allowed) {
+			continue
+		}
+		offset := min(remainingToOffset, row.UnpaidQuota)
+		if offset <= 0 {
+			continue
+		}
+		row.UnpaidQuota -= offset
+		addMoziaReservedSource(row, source, offset)
+		row.UpdatedTime = now
+		if err := tx.Save(row).Error; err != nil {
+			return 0, false, err
+		}
+		totalOffset += offset
+		remainingToOffset -= offset
+	}
+
+	netAvailable := input.Amount - totalOffset
+	if netAvailable > 0 {
+		if err := tx.Model(&MoziaWalletBalance{}).
+			Where("user_id = ? AND source = ?", input.UserId, source).
+			Updates(map[string]interface{}{
+				"balance":      gorm.Expr("balance + ?", netAvailable),
+				"updated_time": now,
+			}).Error; err != nil {
+			return 0, false, err
+		}
+	}
+
+	balanceAfter := balanceBefore + netAvailable
+	txInput := input
+	if totalOffset > 0 {
+		metaCopy := make(map[string]interface{}, len(input.Metadata)+1)
+		for k, v := range input.Metadata {
+			metaCopy[k] = v
+		}
+		metaCopy["arrears_offset"] = totalOffset
+		txInput.Metadata = metaCopy
+	}
+	if err := createMoziaWalletTransactionTx(tx, txInput, input.Amount, balanceAfter); err != nil {
+		return 0, false, err
 	}
 	if mirrorUserQuota {
 		if err := tx.Model(&User{}).
 			Where("id = ?", input.UserId).
 			Update("quota", gorm.Expr("quota + ?", input.Amount)).Error; err != nil {
-			return 0, err
+			return 0, false, err
 		}
 	}
-	return balanceAfter, nil
+	return balanceAfter, true, nil
 }
 
 func GrantMoziaWalletQuota(input MoziaWalletGrantInput) error {
+	_, err := GrantMoziaWalletQuotaIdempotent(input)
+	return err
+}
+
+func GrantMoziaWalletQuotaIdempotent(input MoziaWalletGrantInput) (bool, error) {
+	var applied bool
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		_, err := grantMoziaWalletQuotaTx(tx, input, true)
-		return err
+		var txErr error
+		_, applied, txErr = grantMoziaWalletQuotaWithStatusTx(tx, input, true)
+		return txErr
 	})
-	if err == nil {
+	if err == nil && applied {
 		updateMoziaUserQuotaCache(input.UserId, input.Amount)
 	}
-	return err
+	return applied, err
 }
 
 func RecordMoziaInitialGiftQuota(userId int, amount int, referenceType string, referenceId string) error {
@@ -365,11 +490,131 @@ func RecordMoziaInitialGiftQuota(userId int, amount int, referenceType string, r
 	})
 }
 
-func syncMoziaLegacyBalanceForUserTx(tx *gorm.DB, userId int) error {
+// MigrateMoziaLegacyWalletToGift idempotently retires the legacy wallet bucket
+// by folding any remaining legacy balances and in-flight reserved legacy shares
+// into gift quota, and stripping legacy from model quota policies.
+func MigrateMoziaLegacyWalletToGift() error {
+	if DB == nil {
+		return nil
+	}
+	var legacyRows []MoziaWalletBalance
+	if err := DB.Where("source = ?", mozLegacyWalletSource).Order("id ASC").Find(&legacyRows).Error; err != nil {
+		return err
+	}
+	for _, row := range legacyRows {
+		userId := row.UserId
+		if err := DB.Transaction(func(tx *gorm.DB) error {
+			return migrateMoziaLegacyBalanceForUserTx(tx, userId)
+		}); err != nil {
+			return err
+		}
+	}
+
+	var reservedCount int64
+	if err := DB.Model(&MoziaWalletReservation{}).
+		Where("status = ? AND legacy_quota > 0", MoziaWalletReservationReserved).
+		Count(&reservedCount).Error; err != nil {
+		return err
+	}
+	if reservedCount > 0 {
+		if err := DB.Model(&MoziaWalletReservation{}).
+			Where("status = ? AND legacy_quota > 0", MoziaWalletReservationReserved).
+			Updates(map[string]any{
+				"gift_quota":   gorm.Expr("gift_quota + legacy_quota"),
+				"legacy_quota": 0,
+				"updated_time": common.GetTimestamp(),
+			}).Error; err != nil {
+			return err
+		}
+	}
+
+	var policies []MoziaModelQuotaPolicy
+	if err := DB.Where("allowed_sources LIKE ?", "%legacy%").Find(&policies).Error; err != nil {
+		return err
+	}
+	now := common.GetTimestamp()
+	for _, policy := range policies {
+		mapped := make([]string, 0, 2)
+		for part := range strings.SplitSeq(policy.AllowedSources, ",") {
+			trimmed := strings.ToLower(strings.TrimSpace(part))
+			if trimmed == mozLegacyWalletSource {
+				trimmed = MoziaWalletSourceGift
+			}
+			mapped = append(mapped, trimmed)
+		}
+		normalized := formatMoziaSources(mapped)
+		if normalized == "" {
+			normalized = MoziaWalletSourceGift + "," + MoziaWalletSourcePaid
+		}
+		if err := DB.Model(&MoziaModelQuotaPolicy{}).
+			Where("id = ?", policy.Id).
+			Updates(map[string]any{
+				"allowed_sources": normalized,
+				"updated_time":    now,
+			}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func migrateMoziaLegacyBalanceForUserTx(tx *gorm.DB, userId int) error {
+	if userId <= 0 {
+		return tx.Where("user_id <= 0 AND source = ?", mozLegacyWalletSource).Delete(&MoziaWalletBalance{}).Error
+	}
+	if err := lockMoziaWalletUserTx(tx, userId); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return tx.Where("user_id = ? AND source = ?", userId, mozLegacyWalletSource).Delete(&MoziaWalletBalance{}).Error
+		}
+		return err
+	}
+	var legacyRows []MoziaWalletBalance
+	if err := lockForUpdate(tx).
+		Where("user_id = ? AND source = ?", userId, mozLegacyWalletSource).
+		Limit(1).
+		Find(&legacyRows).Error; err != nil {
+		return err
+	}
+	if len(legacyRows) == 0 {
+		return nil
+	}
+	legacyRow := legacyRows[0]
+	if legacyRow.Balance > 0 {
+		if err := ensureMoziaWalletBalanceTx(tx, userId, MoziaWalletSourceGift); err != nil {
+			return err
+		}
+		giftBefore, err := getMoziaWalletBalanceTx(tx, userId, MoziaWalletSourceGift)
+		if err != nil {
+			return err
+		}
+		now := common.GetTimestamp()
+		if err := tx.Model(&MoziaWalletBalance{}).
+			Where("user_id = ? AND source = ?", userId, MoziaWalletSourceGift).
+			Updates(map[string]any{
+				"balance":      gorm.Expr("balance + ?", legacyRow.Balance),
+				"updated_time": now,
+			}).Error; err != nil {
+			return err
+		}
+		if err := createMoziaWalletTransactionTx(tx, MoziaWalletGrantInput{
+			UserId:         userId,
+			Source:         MoziaWalletSourceGift,
+			EventType:      MoziaWalletEventLegacyToGift,
+			IdempotencyKey: fmt.Sprintf("legacy-to-gift:%d", legacyRow.Id),
+			ReferenceType:  "legacy_retirement",
+			ReferenceId:    fmt.Sprintf("%d", legacyRow.Id),
+		}, legacyRow.Balance, giftBefore+legacyRow.Balance); err != nil {
+			return err
+		}
+	}
+	return tx.Where("id = ?", legacyRow.Id).Delete(&MoziaWalletBalance{}).Error
+}
+
+func syncMoziaGiftBalanceForUserTx(tx *gorm.DB, userId int) error {
 	if userId == 0 {
 		return errors.New("user id is empty")
 	}
-	if err := lockMoziaWalletUserTx(tx, userId); err != nil {
+	if err := migrateMoziaLegacyBalanceForUserTx(tx, userId); err != nil {
 		return err
 	}
 	var userQuota int
@@ -380,13 +625,18 @@ func syncMoziaLegacyBalanceForUserTx(tx *gorm.DB, userId int) error {
 	if err := tx.Model(&MoziaWalletBalance{}).Where("user_id = ?", userId).Select("COALESCE(SUM(balance), 0)").Scan(&total).Error; err != nil {
 		return err
 	}
-	if userQuota <= total {
+	unpaidTotal, err := getMoziaUserUnpaidQuotaTx(tx, userId)
+	if err != nil {
+		return err
+	}
+	netTracked := total - unpaidTotal
+	if userQuota <= netTracked {
 		return nil
 	}
-	delta := userQuota - total
-	_, err := grantMoziaWalletQuotaTx(tx, MoziaWalletGrantInput{
+	delta := userQuota - netTracked
+	_, err = grantMoziaWalletQuotaUnlockedUserTx(tx, MoziaWalletGrantInput{
 		UserId:        userId,
-		Source:        MoziaWalletSourceLegacy,
+		Source:        MoziaWalletSourceGift,
 		Amount:        delta,
 		EventType:     MoziaWalletEventLegacySync,
 		ReferenceType: "users.quota",
@@ -397,7 +647,7 @@ func syncMoziaLegacyBalanceForUserTx(tx *gorm.DB, userId int) error {
 
 func GetMoziaWalletView(userId int) (*MoziaWalletView, error) {
 	if err := DB.Transaction(func(tx *gorm.DB) error {
-		return syncMoziaLegacyBalanceForUserTx(tx, userId)
+		return syncMoziaGiftBalanceForUserTx(tx, userId)
 	}); err != nil {
 		return nil, err
 	}
@@ -405,20 +655,54 @@ func GetMoziaWalletView(userId int) (*MoziaWalletView, error) {
 	if err := DB.Where("user_id = ?", userId).Find(&balances).Error; err != nil {
 		return nil, err
 	}
+	unpaidTotal, err := getMoziaUserUnpaidQuotaTx(DB, userId)
+	if err != nil {
+		return nil, err
+	}
 	view := &MoziaWalletView{
 		UserId:  userId,
+		Arrears: unpaidTotal,
 		Sources: map[string]int{},
 	}
+	sourcesTotal := 0
 	for _, balance := range balances {
-		view.Sources[balance.Source] = balance.Balance
-		view.Total += balance.Balance
+		if balance.Source == mozLegacyWalletSource {
+			view.Sources[MoziaWalletSourceGift] += balance.Balance
+		} else {
+			view.Sources[balance.Source] += balance.Balance
+		}
+		sourcesTotal += balance.Balance
 	}
-	for _, source := range []string{MoziaWalletSourceGift, MoziaWalletSourcePaid, MoziaWalletSourceLegacy} {
+	for _, source := range []string{MoziaWalletSourceGift, MoziaWalletSourcePaid} {
 		if _, ok := view.Sources[source]; !ok {
 			view.Sources[source] = 0
 		}
 	}
+	view.Total = sourcesTotal - unpaidTotal
 	return view, nil
+}
+
+// GetMoziaSpendableQuotaForModel returns the positive spendable balance across
+// sources permitted for modelName, independent of unrelated source arrears.
+func GetMoziaSpendableQuotaForModel(userId int, modelName string) (int, error) {
+	if userId <= 0 {
+		return 0, errors.New("user id is empty")
+	}
+	decision, err := getMoziaQuotaPolicyDecision(modelName)
+	if err != nil {
+		return 0, err
+	}
+	view, err := GetMoziaWalletView(userId)
+	if err != nil {
+		return 0, err
+	}
+	spendable := 0
+	for _, source := range orderedMoziaSources(decision) {
+		if bal := view.Sources[source]; bal > 0 {
+			spendable += bal
+		}
+	}
+	return spendable, nil
 }
 
 // MoziaWalletConsumptionView 是按钱包来源拆分的累计净消费。
@@ -429,6 +713,8 @@ type MoziaWalletConsumptionView struct {
 	UserId int `json:"user_id"`
 	// 累计净消费(quota,正数)
 	Total int `json:"total"`
+	// 尚未被后续入账抵扣的欠费消费额(quota,正数)
+	Unpaid int `json:"unpaid,omitempty"`
 	// 按来源拆分的累计净消费(quota,正数),恒含 gift / paid / legacy 三个键
 	Sources map[string]int `json:"sources"`
 	// 来源级账本最早一条记录的时间(秒)。账本晚于系统上线,这之前的消费无法按来源
@@ -438,53 +724,83 @@ type MoziaWalletConsumptionView struct {
 
 // GetMoziaWalletConsumption 统计用户按来源拆分的累计净消费。
 //
-// 口径是 consume 与 refund 两类事件的净额。consume 记的是请求发起时的预扣额,
-// 实际用量少于预扣的部分退在 refund 里,只累加 consume 会系统性高估消费。
-//
-// startTime / endTime 传 0 表示不限。账本里消费是负 delta,返回值统一给正数。
+// 预约消费按 MoziaWalletReservation 的净额(created_time 窗口)统计,跨月抵扣欠费会更新
+// 原预约的来源份额而不会在还款月重复计入消费;非预约类的独立 consume/refund 流水按账本净额合入。
 func GetMoziaWalletConsumption(userId int, startTime int64, endTime int64) (*MoziaWalletConsumptionView, error) {
 	if userId <= 0 {
 		return nil, errors.New("user id is empty")
 	}
 
-	var rows []struct {
+	var resSum struct {
+		GiftQuota   int
+		PaidQuota   int
+		LegacyQuota int
+		UnpaidQuota int
+	}
+	resQuery := DB.Model(&MoziaWalletReservation{}).
+		Select("COALESCE(SUM(gift_quota), 0) AS gift_quota, COALESCE(SUM(paid_quota), 0) AS paid_quota, COALESCE(SUM(legacy_quota), 0) AS legacy_quota, COALESCE(SUM(unpaid_quota), 0) AS unpaid_quota").
+		Where("user_id = ? AND status IN ?", userId, []string{MoziaWalletReservationReserved, MoziaWalletReservationSettled})
+	if startTime > 0 {
+		resQuery = resQuery.Where("created_time >= ?", startTime)
+	}
+	if endTime > 0 {
+		resQuery = resQuery.Where("created_time <= ?", endTime)
+	}
+	if err := resQuery.Scan(&resSum).Error; err != nil {
+		return nil, err
+	}
+
+	var standaloneRows []struct {
 		Source string
 		Delta  int
 	}
-	query := DB.Model(&MoziaWalletTransaction{}).
+	txQuery := DB.Model(&MoziaWalletTransaction{}).
 		Select("source, COALESCE(SUM(delta), 0) AS delta").
 		Where("user_id = ?", userId).
-		Where("event_type IN ?", []string{MoziaWalletEventConsume, MoziaWalletEventRefund})
+		Where("event_type IN ?", []string{MoziaWalletEventConsume, MoziaWalletEventRefund}).
+		Where("reference_type IS NULL OR reference_type <> ?", "reservation")
 	if startTime > 0 {
-		query = query.Where("created_time >= ?", startTime)
+		txQuery = txQuery.Where("created_time >= ?", startTime)
 	}
 	if endTime > 0 {
-		query = query.Where("created_time <= ?", endTime)
+		txQuery = txQuery.Where("created_time <= ?", endTime)
 	}
-	if err := query.Group("source").Scan(&rows).Error; err != nil {
+	if err := txQuery.Group("source").Scan(&standaloneRows).Error; err != nil {
 		return nil, err
 	}
 
 	view := &MoziaWalletConsumptionView{
 		UserId: userId,
+		Unpaid: max(resSum.UnpaidQuota, 0),
 		Sources: map[string]int{
-			MoziaWalletSourceGift:   0,
-			MoziaWalletSourcePaid:   0,
-			MoziaWalletSourceLegacy: 0,
+			MoziaWalletSourceGift: max(resSum.GiftQuota, 0) + max(resSum.LegacyQuota, 0),
+			MoziaWalletSourcePaid: max(resSum.PaidQuota, 0),
 		},
 	}
-	for _, row := range rows {
-		// 退还多于消费时净额为正,对外按 0 处理,不给出负的"消费额"
+	for _, row := range standaloneRows {
 		consumed := max(-row.Delta, 0)
-		view.Sources[row.Source] = consumed
-		view.Total += consumed
+		source := row.Source
+		if source == mozLegacyWalletSource {
+			source = MoziaWalletSourceGift
+		}
+		view.Sources[source] += consumed
 	}
+	view.Total = view.Sources[MoziaWalletSourceGift] +
+		view.Sources[MoziaWalletSourcePaid] +
+		view.Unpaid
 
 	var ledgerStart int64
 	if err := DB.Model(&MoziaWalletTransaction{}).
 		Select("COALESCE(MIN(created_time), 0)").
 		Scan(&ledgerStart).Error; err != nil {
 		return nil, err
+	}
+	if ledgerStart == 0 {
+		if err := DB.Model(&MoziaWalletReservation{}).
+			Select("COALESCE(MIN(created_time), 0)").
+			Scan(&ledgerStart).Error; err != nil {
+			return nil, err
+		}
 	}
 	view.LedgerStartTime = ledgerStart
 
@@ -506,7 +822,7 @@ func AdjustMoziaWalletBalance(input MoziaWalletAdjustInput) (*MoziaWalletView, e
 	input.Source = source
 	var delta int
 	err = DB.Transaction(func(tx *gorm.DB) error {
-		if err := syncMoziaLegacyBalanceForUserTx(tx, input.UserId); err != nil {
+		if err := syncMoziaGiftBalanceForUserTx(tx, input.UserId); err != nil {
 			return err
 		}
 		delta, err = adjustMoziaWalletBalanceTx(tx, input)
@@ -559,16 +875,10 @@ func adjustMoziaWalletBalanceTx(tx *gorm.DB, input MoziaWalletAdjustInput) (int,
 	if res.RowsAffected == 0 {
 		return 0, ErrMoziaWalletInsufficient
 	}
-	userQuery := tx.Model(&User{}).Where("id = ?", input.UserId)
-	if delta < 0 {
-		userQuery = userQuery.Where("quota >= ?", -delta)
-	}
-	res = userQuery.Update("quota", gorm.Expr("quota + ?", delta))
-	if res.Error != nil {
-		return 0, res.Error
-	}
-	if res.RowsAffected == 0 {
-		return 0, ErrMoziaWalletInsufficient
+	if err := tx.Model(&User{}).
+		Where("id = ?", input.UserId).
+		Update("quota", gorm.Expr("quota + ?", delta)).Error; err != nil {
+		return 0, err
 	}
 	err = createMoziaWalletTransactionTx(tx, MoziaWalletGrantInput{
 		UserId:        input.UserId,
@@ -594,11 +904,16 @@ func AdjustMoziaUserQuota(userId int, mode string, value int) (before int, after
 		return 0, 0, errors.New("quota adjustment must be positive or a non-negative override")
 	}
 	var oldUserQuota int
+	var newUserQuota int
 	err = DB.Transaction(func(tx *gorm.DB) error {
-		if err := syncMoziaLegacyBalanceForUserTx(tx, userId); err != nil {
+		if err := syncMoziaGiftBalanceForUserTx(tx, userId); err != nil {
 			return err
 		}
 		if err := tx.Model(&User{}).Where("id = ?", userId).Select("quota").Scan(&oldUserQuota).Error; err != nil {
+			return err
+		}
+		unpaidTotal, err := getMoziaUserUnpaidQuotaTx(tx, userId)
+		if err != nil {
 			return err
 		}
 		var balances []MoziaWalletBalance
@@ -625,38 +940,41 @@ func AdjustMoziaUserQuota(userId int, mode string, value int) (before int, after
 		}
 		// Repair an old aggregate-only decrease in this explicit admin transaction.
 		// Never reclassify existing source balances or silently repair them on reads.
-		if err := tx.Model(&User{}).Where("id = ?", userId).Update("quota", before).Error; err != nil {
+		if err := tx.Model(&User{}).Where("id = ?", userId).Update("quota", before-unpaidTotal).Error; err != nil {
 			return err
 		}
 		delta := after - before
 		input := MoziaWalletAdjustInput{UserId: userId, Reason: "user.quota_" + mode}
 		if delta > 0 {
-			input.Source, input.Delta = MoziaWalletSourceLegacy, &delta
-			_, err := adjustMoziaWalletBalanceTx(tx, input)
-			return err
-		}
-		remaining := -delta
-		for _, source := range orderedMoziaSources(moziaDefaultPolicyDecision()) {
-			debit := min(remaining, sources[source])
-			if debit <= 0 {
-				continue
-			}
-			change := -debit
-			input.Source, input.Delta = source, &change
+			input.Source, input.Delta = MoziaWalletSourceGift, &delta
 			if _, err := adjustMoziaWalletBalanceTx(tx, input); err != nil {
 				return err
 			}
-			remaining -= debit
+		} else if delta < 0 {
+			remaining := -delta
+			for _, source := range orderedMoziaSources(moziaDefaultPolicyDecision()) {
+				debit := min(remaining, sources[source])
+				if debit <= 0 {
+					continue
+				}
+				change := -debit
+				input.Source, input.Delta = source, &change
+				if _, err := adjustMoziaWalletBalanceTx(tx, input); err != nil {
+					return err
+				}
+				remaining -= debit
+			}
+			if remaining != 0 {
+				return ErrMoziaWalletInsufficient
+			}
 		}
-		if remaining != 0 {
-			return ErrMoziaWalletInsufficient
-		}
+		newUserQuota = after - unpaidTotal
 		return nil
 	})
 	if err == nil {
 		// Keep pending consumption/refund increments commutative; deleting the cache
 		// could rebuild from the committed balance before those increments arrive.
-		updateMoziaUserQuotaCache(userId, after-oldUserQuota)
+		updateMoziaUserQuotaCache(userId, newUserQuota-oldUserQuota)
 	}
 	return before, after, err
 }
@@ -810,9 +1128,23 @@ func getMoziaQuotaPolicyDecision(modelName string) (moziaQuotaPolicyDecision, er
 	return getMoziaQuotaPolicyDecisionTx(DB, modelName)
 }
 
+func HasMoziaWalletTables() bool {
+	if DB == nil {
+		return true
+	}
+	sqlDB, err := DB.DB()
+	if err != nil || sqlDB.Ping() != nil {
+		return true
+	}
+	return DB.Migrator().HasTable(&MoziaWalletBalance{}) && DB.Migrator().HasTable(&MoziaWalletReservation{})
+}
+
 func getMoziaQuotaPolicyDecisionTx(tx *gorm.DB, modelName string) (moziaQuotaPolicyDecision, error) {
 	var policies []MoziaModelQuotaPolicy
 	if err := tx.Where("enabled = ?", true).Find(&policies).Error; err != nil {
+		if sqlDB, dbErr := tx.DB(); dbErr == nil && sqlDB.Ping() == nil && !tx.Migrator().HasTable(&MoziaModelQuotaPolicy{}) {
+			return moziaDefaultPolicyDecision(), nil
+		}
 		return moziaDefaultPolicyDecision(), err
 	}
 	if len(policies) == 0 {
@@ -834,9 +1166,9 @@ func sourceAllowedByMoziaPolicy(source string, allowed []string) bool {
 func orderedMoziaSources(decision moziaQuotaPolicyDecision) []string {
 	var base []string
 	if decision.ConsumeOrder == MoziaQuotaPolicyConsumePaidFirst {
-		base = []string{MoziaWalletSourcePaid, MoziaWalletSourceGift, MoziaWalletSourceLegacy}
+		base = []string{MoziaWalletSourcePaid, MoziaWalletSourceGift}
 	} else {
-		base = []string{MoziaWalletSourceGift, MoziaWalletSourcePaid, MoziaWalletSourceLegacy}
+		base = []string{MoziaWalletSourceGift, MoziaWalletSourcePaid}
 	}
 	out := make([]string, 0, len(base))
 	for _, source := range base {
@@ -856,7 +1188,7 @@ func CheckMoziaQuotaPolicyAccess(userId int, modelName string) error {
 		return nil
 	}
 	if err := DB.Transaction(func(tx *gorm.DB) error {
-		return syncMoziaLegacyBalanceForUserTx(tx, userId)
+		return syncMoziaGiftBalanceForUserTx(tx, userId)
 	}); err != nil {
 		return err
 	}
@@ -971,6 +1303,10 @@ func FilterPricingByMoziaWalletAccess(userId int, pricing []Pricing) []Pricing {
 	return filtered
 }
 
+func mozReservationTotalHeld(r *MoziaWalletReservation) int {
+	return r.GiftQuota + r.PaidQuota + r.LegacyQuota + r.UnpaidQuota
+}
+
 func ReserveMoziaWalletQuota(requestId string, userId int, modelName string, amount int) error {
 	if amount <= 0 {
 		return nil
@@ -979,12 +1315,105 @@ func ReserveMoziaWalletQuota(requestId string, userId int, modelName string, amo
 		requestId = common.NewRequestId()
 	}
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		return settleMoziaWalletReservationTx(tx, requestId, userId, modelName, amount, false)
+		return increaseMoziaWalletReservationTx(tx, requestId, userId, modelName, amount, false)
 	})
 	if err == nil {
 		updateMoziaUserQuotaCache(userId, -amount)
 	}
 	return err
+}
+
+// IncreaseMoziaWalletReservationWithArrears adds delta to an active request reservation
+// during cross-group retry, recording any shortfall in UnpaidQuota without violating
+// model source policies.
+func IncreaseMoziaWalletReservationWithArrears(requestId string, userId int, modelName string, delta int) error {
+	if delta <= 0 {
+		return nil
+	}
+	if strings.TrimSpace(requestId) == "" {
+		requestId = common.NewRequestId()
+	}
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		return increaseMoziaWalletReservationTx(tx, requestId, userId, modelName, delta, true)
+	})
+	if err == nil {
+		updateMoziaUserQuotaCache(userId, -delta)
+	}
+	return err
+}
+
+// ReleaseMoziaWalletReservation releases a partial reservation delta before final settlement,
+// cancelling UnpaidQuota first and refunding remaining quota to original sources.
+func ReleaseMoziaWalletReservation(requestId string, userId int, releaseAmount int) error {
+	if releaseAmount <= 0 || strings.TrimSpace(requestId) == "" {
+		return nil
+	}
+	var actualReleased int
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockMoziaWalletUserTx(tx, userId); err != nil {
+			return err
+		}
+		var existing MoziaWalletReservation
+		if err := lockForUpdate(tx).
+			Where("request_id = ? AND user_id = ?", requestId, userId).
+			First(&existing).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		if existing.Status == MoziaWalletReservationRefunded {
+			return ErrMoziaWalletReservationFinal
+		}
+		held := mozReservationTotalHeld(&existing)
+		actualReleased = min(releaseAmount, held)
+		if actualReleased <= 0 {
+			return nil
+		}
+		if err := releaseMoziaWalletSourcesTx(tx, &existing, actualReleased); err != nil {
+			return err
+		}
+		existing.PreConsumedQuota = max(existing.PreConsumedQuota-actualReleased, 0)
+		existing.ActualQuota = max(existing.ActualQuota-actualReleased, 0)
+		existing.UpdatedTime = common.GetTimestamp()
+		return tx.Save(&existing).Error
+	})
+	if err == nil && actualReleased > 0 {
+		updateMoziaUserQuotaCache(userId, actualReleased)
+	}
+	return err
+}
+
+func increaseMoziaWalletReservationTx(tx *gorm.DB, requestId string, userId int, modelName string, delta int, allowArrears bool) error {
+	if delta <= 0 {
+		return nil
+	}
+	if err := syncMoziaGiftBalanceForUserTx(tx, userId); err != nil {
+		return err
+	}
+	var existing MoziaWalletReservation
+	err := lockForUpdate(tx).
+		Where("request_id = ? AND user_id = ?", requestId, userId).
+		First(&existing).Error
+	if err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		return createMoziaWalletReservationTx(tx, requestId, userId, modelName, delta, false, allowArrears)
+	}
+	if existing.Status == MoziaWalletReservationRefunded {
+		return ErrMoziaWalletReservationFinal
+	}
+	if strings.TrimSpace(existing.ModelName) == "" && strings.TrimSpace(modelName) != "" {
+		existing.ModelName = modelName
+	}
+	if err := allocateMoziaWalletSourcesTx(tx, &existing, delta, allowArrears); err != nil {
+		return err
+	}
+	existing.PreConsumedQuota += delta
+	existing.ActualQuota += delta
+	existing.UpdatedTime = common.GetTimestamp()
+	return tx.Save(&existing).Error
 }
 
 func SettleMoziaWalletReservation(requestId string, userId int, modelName string, actualQuota int) error {
@@ -1016,7 +1445,7 @@ func RefundMoziaWalletReservation(requestId string, userId int) error {
 			return err
 		}
 		var reservation MoziaWalletReservation
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		if err := lockForUpdate(tx).
 			Where("request_id = ? AND user_id = ?", requestId, userId).
 			First(&reservation).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -1027,14 +1456,11 @@ func RefundMoziaWalletReservation(requestId string, userId int) error {
 		if reservation.Status == MoziaWalletReservationRefunded {
 			return nil
 		}
-		refundTotal = reservation.GiftQuota + reservation.PaidQuota + reservation.LegacyQuota
-		if refundTotal <= 0 {
-			reservation.Status = MoziaWalletReservationRefunded
-			reservation.UpdatedTime = common.GetTimestamp()
-			return tx.Save(&reservation).Error
-		}
-		if err := refundMoziaWalletSourcesTx(tx, &reservation, refundTotal); err != nil {
-			return err
+		refundTotal = mozReservationTotalHeld(&reservation)
+		if refundTotal > 0 {
+			if err := releaseMoziaWalletSourcesTx(tx, &reservation, refundTotal); err != nil {
+				return err
+			}
 		}
 		reservation.Status = MoziaWalletReservationRefunded
 		reservation.ActualQuota = 0
@@ -1042,6 +1468,7 @@ func RefundMoziaWalletReservation(requestId string, userId int) error {
 		reservation.GiftQuota = 0
 		reservation.PaidQuota = 0
 		reservation.LegacyQuota = 0
+		reservation.UnpaidQuota = 0
 		reservation.UpdatedTime = common.GetTimestamp()
 		return tx.Save(&reservation).Error
 	})
@@ -1056,7 +1483,7 @@ func settleMoziaWalletReservationWithDeltaTx(tx *gorm.DB, requestId string, user
 		return 0, 0, errors.New("request id is empty")
 	}
 	var existing MoziaWalletReservation
-	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+	err := lockForUpdate(tx).
 		Where("request_id = ? AND user_id = ?", requestId, userId).
 		First(&existing).Error
 	if err != nil {
@@ -1064,7 +1491,10 @@ func settleMoziaWalletReservationWithDeltaTx(tx *gorm.DB, requestId string, user
 			if actualQuota <= 0 {
 				return 0, 0, nil
 			}
-			if err := settleMoziaWalletReservationTx(tx, requestId, userId, modelName, actualQuota, true); err != nil {
+			if err := syncMoziaGiftBalanceForUserTx(tx, userId); err != nil {
+				return 0, 0, err
+			}
+			if err := createMoziaWalletReservationTx(tx, requestId, userId, modelName, actualQuota, true, true); err != nil {
 				return 0, 0, err
 			}
 			return 0, actualQuota, nil
@@ -1072,19 +1502,20 @@ func settleMoziaWalletReservationWithDeltaTx(tx *gorm.DB, requestId string, user
 		return 0, 0, err
 	}
 	if !allowExisting && existing.Status != "" {
-		return existing.GiftQuota + existing.PaidQuota + existing.LegacyQuota, existing.GiftQuota + existing.PaidQuota + existing.LegacyQuota, nil
+		held := mozReservationTotalHeld(&existing)
+		return held, held, nil
 	}
 	if existing.Status == MoziaWalletReservationRefunded {
 		return 0, 0, ErrMoziaWalletReservationFinal
 	}
-	before := existing.GiftQuota + existing.PaidQuota + existing.LegacyQuota
+	before := mozReservationTotalHeld(&existing)
 	delta := actualQuota - before
 	if delta > 0 {
-		if err := allocateMoziaWalletSourcesTx(tx, &existing, delta); err != nil {
+		if err := allocateMoziaWalletSourcesTx(tx, &existing, delta, true); err != nil {
 			return before, before, err
 		}
 	} else if delta < 0 {
-		if err := refundMoziaWalletSourcesTx(tx, &existing, -delta); err != nil {
+		if err := releaseMoziaWalletSourcesTx(tx, &existing, -delta); err != nil {
 			return before, before, err
 		}
 	}
@@ -1098,12 +1529,9 @@ func settleMoziaWalletReservationWithDeltaTx(tx *gorm.DB, requestId string, user
 	return before, actualQuota, nil
 }
 
-func settleMoziaWalletReservationTx(tx *gorm.DB, requestId string, userId int, modelName string, amount int, settled bool) error {
+func createMoziaWalletReservationTx(tx *gorm.DB, requestId string, userId int, modelName string, amount int, settled bool, allowArrears bool) error {
 	if amount <= 0 {
 		return nil
-	}
-	if err := syncMoziaLegacyBalanceForUserTx(tx, userId); err != nil {
-		return err
 	}
 	decision, err := getMoziaQuotaPolicyDecisionTx(tx, modelName)
 	if err != nil {
@@ -1128,16 +1556,13 @@ func settleMoziaWalletReservationTx(tx *gorm.DB, requestId string, userId int, m
 	if settled {
 		reservation.Status = MoziaWalletReservationSettled
 	}
-	if err := allocateMoziaWalletSourcesTx(tx, &reservation, amount); err != nil {
+	if err := allocateMoziaWalletSourcesTx(tx, &reservation, amount, allowArrears); err != nil {
 		return err
 	}
-	if err := tx.Create(&reservation).Error; err != nil {
-		return err
-	}
-	return nil
+	return tx.Create(&reservation).Error
 }
 
-func allocateMoziaWalletSourcesTx(tx *gorm.DB, reservation *MoziaWalletReservation, amount int) error {
+func allocateMoziaWalletSourcesTx(tx *gorm.DB, reservation *MoziaWalletReservation, amount int, allowArrears bool) error {
 	if amount <= 0 {
 		return nil
 	}
@@ -1148,8 +1573,12 @@ func allocateMoziaWalletSourcesTx(tx *gorm.DB, reservation *MoziaWalletReservati
 	if len(decision.AllowedSources) == 0 {
 		decision, _ = getMoziaQuotaPolicyDecisionTx(tx, reservation.ModelName)
 	}
+	allowedOrdered := orderedMoziaSources(decision)
+	if len(allowedOrdered) == 0 {
+		return fmt.Errorf("%w: model %s has no allowed quota sources", ErrMoziaWalletSourceForbidden, reservation.ModelName)
+	}
 	remaining := amount
-	for _, source := range orderedMoziaSources(decision) {
+	for _, source := range allowedOrdered {
 		if remaining <= 0 {
 			break
 		}
@@ -1160,10 +1589,7 @@ func allocateMoziaWalletSourcesTx(tx *gorm.DB, reservation *MoziaWalletReservati
 		if err != nil {
 			return err
 		}
-		use := balance
-		if use > remaining {
-			use = remaining
-		}
+		use := min(balance, remaining)
 		if use <= 0 {
 			continue
 		}
@@ -1195,34 +1621,43 @@ func allocateMoziaWalletSourcesTx(tx *gorm.DB, reservation *MoziaWalletReservati
 		remaining -= use
 	}
 	if remaining > 0 {
-		return fmt.Errorf("%w: need %d more quota for model %s", ErrMoziaWalletInsufficient, remaining, reservation.ModelName)
+		if !allowArrears {
+			return fmt.Errorf("%w: need %d more quota for model %s", ErrMoziaWalletInsufficient, remaining, reservation.ModelName)
+		}
+		reservation.UnpaidQuota += remaining
 	}
 	res := tx.Model(&User{}).
-		Where("id = ? AND quota >= ?", reservation.UserId, amount).
+		Where("id = ?", reservation.UserId).
 		Update("quota", gorm.Expr("quota - ?", amount))
 	if res.Error != nil {
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
-		return fmt.Errorf("%w: user quota mirror is insufficient", ErrMoziaWalletInsufficient)
+		return fmt.Errorf("%w: user not found", ErrMoziaWalletInsufficient)
 	}
 	return nil
 }
 
-func refundMoziaWalletSourcesTx(tx *gorm.DB, reservation *MoziaWalletReservation, amount int) error {
+// releaseMoziaWalletSourcesTx cancels UnpaidQuota first so uncollected debt is never
+// minted into positive wallet balance, then refunds remaining quota to original sources.
+func releaseMoziaWalletSourcesTx(tx *gorm.DB, reservation *MoziaWalletReservation, amount int) error {
 	if amount <= 0 {
 		return nil
 	}
-	remaining := amount
+	if reservation.LegacyQuota > 0 {
+		reservation.GiftQuota += reservation.LegacyQuota
+		reservation.LegacyQuota = 0
+	}
+	unpaidCancelled := min(amount, reservation.UnpaidQuota)
+	reservation.UnpaidQuota -= unpaidCancelled
+	remaining := amount - unpaidCancelled
+
 	for _, source := range reverseMoziaReservationSources(reservation) {
 		if remaining <= 0 {
 			break
 		}
 		available := getMoziaReservedSource(reservation, source)
-		use := available
-		if use > remaining {
-			use = remaining
-		}
+		use := min(available, remaining)
 		if use <= 0 {
 			continue
 		}
@@ -1235,7 +1670,7 @@ func refundMoziaWalletSourcesTx(tx *gorm.DB, reservation *MoziaWalletReservation
 		}
 		if err := tx.Model(&MoziaWalletBalance{}).
 			Where("user_id = ? AND source = ?", reservation.UserId, source).
-			Updates(map[string]interface{}{
+			Updates(map[string]any{
 				"balance":      gorm.Expr("balance + ?", use),
 				"updated_time": common.GetTimestamp(),
 			}).Error; err != nil {
@@ -1270,8 +1705,6 @@ func addMoziaReservedSource(reservation *MoziaWalletReservation, source string, 
 		reservation.GiftQuota += delta
 	case MoziaWalletSourcePaid:
 		reservation.PaidQuota += delta
-	case MoziaWalletSourceLegacy:
-		reservation.LegacyQuota += delta
 	}
 }
 
@@ -1281,8 +1714,6 @@ func getMoziaReservedSource(reservation *MoziaWalletReservation, source string) 
 		return reservation.GiftQuota
 	case MoziaWalletSourcePaid:
 		return reservation.PaidQuota
-	case MoziaWalletSourceLegacy:
-		return reservation.LegacyQuota
 	default:
 		return 0
 	}
@@ -1290,7 +1721,7 @@ func getMoziaReservedSource(reservation *MoziaWalletReservation, source string) 
 
 func reverseMoziaReservationSources(reservation *MoziaWalletReservation) []string {
 	if normalizeMoziaConsumeOrder(reservation.ConsumeOrder) == MoziaQuotaPolicyConsumePaidFirst {
-		return []string{MoziaWalletSourceLegacy, MoziaWalletSourceGift, MoziaWalletSourcePaid}
+		return []string{MoziaWalletSourceGift, MoziaWalletSourcePaid}
 	}
-	return []string{MoziaWalletSourceLegacy, MoziaWalletSourcePaid, MoziaWalletSourceGift}
+	return []string{MoziaWalletSourcePaid, MoziaWalletSourceGift}
 }

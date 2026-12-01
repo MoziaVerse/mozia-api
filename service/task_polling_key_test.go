@@ -23,7 +23,7 @@ type pollingKeyCaptureAdaptor struct {
 
 func (a *pollingKeyCaptureAdaptor) Init(_ *relaycommon.RelayInfo) {}
 
-func (a *pollingKeyCaptureAdaptor) FetchTask(_ string, key string, _ map[string]any, _ string) (*http.Response, error) {
+func (a *pollingKeyCaptureAdaptor) FetchTask(_ string, key string, _ *model.Task, _ string) (*http.Response, error) {
 	a.key = key
 	return &http.Response{
 		StatusCode: http.StatusOK,
@@ -31,7 +31,7 @@ func (a *pollingKeyCaptureAdaptor) FetchTask(_ string, key string, _ map[string]
 	}, nil
 }
 
-func (a *pollingKeyCaptureAdaptor) ParseTaskResult(_ []byte) (*relaycommon.TaskInfo, error) {
+func (a *pollingKeyCaptureAdaptor) ParseTaskResult(_ *model.Task, _ *http.Response, _ []byte) (*relaycommon.TaskInfo, error) {
 	return &relaycommon.TaskInfo{Status: model.TaskStatusInProgress}, nil
 }
 

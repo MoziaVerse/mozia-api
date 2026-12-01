@@ -1,106 +1,113 @@
 package middleware
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/gin-contrib/sessions"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
 
+const maxSSOSubLength = 255
+
+// SSOAuth authenticates internal Matrix BFF requests to /api/sso/*.
+// Only a Root-owned scoped personal access token (nap_*) carrying the route's
+// sso_bridge:read or sso_bridge:write scope and paired with a server-verified
+// OIDC subject (X-SSO-SUB) is accepted. Browser sessions, legacy unscoped
+// tokens, and non-Root tokens are strictly rejected.
 func SSOAuth() func(c *gin.Context) {
 	return func(c *gin.Context) {
-		session := sessions.Default(c)
-		var role interface{} = session.Get("role")
-		var id interface{} = session.Get("id")
-
-		if role == nil {
-			accessToken := c.Request.Header.Get("Authorization")
-			if accessToken == "" {
-				c.JSON(http.StatusUnauthorized, gin.H{
-					"success": false,
-					"message": "无权进行此操作，未登录且未提供 access token",
-				})
-				c.Abort()
-				return
-			}
-			user, err := model.ValidateAccessToken(accessToken)
-			if err != nil {
-				c.JSON(http.StatusUnauthorized, gin.H{
-					"success": false,
-					"message": "无权进行此操作，access token 校验失败",
-				})
-				c.Abort()
-				return
-			}
-			if user == nil || user.Username == "" {
-				c.JSON(http.StatusUnauthorized, gin.H{
-					"success": false,
-					"message": "无权进行此操作，access token 无效",
-				})
-				c.Abort()
-				return
-			}
-			if !common.IsValidateRole(user.Role) {
-				c.JSON(http.StatusUnauthorized, gin.H{
-					"success": false,
-					"message": "无权进行此操作，用户信息无效",
-				})
-				c.Abort()
-				return
-			}
-			role = user.Role
-			id = user.Id
+		if _, started := c.Get(accessTokenAuditContextKey); !started {
+			defer finishAccessTokenAudit(c)
 		}
 
-		if role.(int) < common.RoleRootUser {
-			c.JSON(http.StatusUnauthorized, gin.H{
-				"success": false,
-				"message": "无权进行此操作，仅限超级管理员",
-			})
-			c.Abort()
+		authorizations := c.Request.Header.Values("Authorization")
+		raw := ""
+		if len(authorizations) == 1 {
+			if parsed, ok := authorizationToken(authorizations[0]); ok && strings.HasPrefix(parsed, model.AccessTokenPrefix) {
+				raw = parsed
+			}
+		}
+		if raw == "" {
+			rateLimitFactory(60, 60, "sso-auth")(c)
+			if c.IsAborted() {
+				return
+			}
+			writeDashboardAuthError(c, service.ErrAuthTokenInvalid)
 			return
 		}
 
-		apiUserIdStr := c.Request.Header.Get("New-Api-User")
-		if apiUserIdStr == "" {
-			c.JSON(http.StatusUnauthorized, gin.H{
-				"success": false,
-				"message": "无权进行此操作，未提供 New-Api-User",
-			})
-			c.Abort()
+		lookup := lookupAccessToken(c, raw)
+		if lookup.user != nil {
+			beginAccessTokenAudit(c, lookup.user, lookup.ref)
+		}
+		if lookup.err != nil {
+			if errors.Is(lookup.err, model.ErrAccessTokenExpired) {
+				setAccessTokenAuditParam(c, "failure_reason", "expired")
+			} else {
+				rateLimitFactory(60, 60, "sso-auth")(c)
+				if c.IsAborted() {
+					return
+				}
+			}
+			writeDashboardAuthError(c, lookup.err)
 			return
 		}
-		apiUserId, err := strconv.Atoi(apiUserIdStr)
-		if err != nil {
-			c.JSON(http.StatusUnauthorized, gin.H{
-				"success": false,
-				"message": "无权进行此操作，New-Api-User 格式错误",
-			})
-			c.Abort()
+		if lookup.legacy || lookup.token == nil || lookup.user == nil {
+			rateLimitFactory(60, 60, "sso-auth")(c)
+			if c.IsAborted() {
+				return
+			}
+			writeDashboardAuthError(c, service.ErrAuthTokenInvalid)
 			return
 		}
-		if id != apiUserId {
-			c.JSON(http.StatusUnauthorized, gin.H{
-				"success": false,
-				"message": "无权进行此操作，New-Api-User 与登录用户不匹配",
-			})
-			c.Abort()
+		if lookup.user.Status != common.UserStatusEnabled {
+			setAccessTokenAuditParam(c, "failure_reason", "user_disabled")
+			abortWithWebMessage(c, http.StatusUnauthorized, "AUTH_USER_DISABLED", common.NewMessage("User has been banned"))
+			return
+		}
+		if lookup.user.Role < common.RoleRootUser {
+			setAccessTokenAuditParam(c, "failure_reason", "insufficient_privilege")
+			abortWithWebMessage(c, http.StatusForbidden, "AUTH_INSUFFICIENT_PRIVILEGE", common.NewMessage("Unauthorized, insufficient privileges"))
+			return
+		}
+		if !validUserInfo(lookup.user.Username, lookup.user.Role) {
+			abortWithWebMessage(c, http.StatusUnauthorized, "AUTH_USER_INVALID", common.NewMessage("Unauthorized, invalid user info"))
+			return
+		}
+		if !enforceAccessTokenRoute(c, lookup, true) {
 			return
 		}
 
-		ssoSub := c.Request.Header.Get("X-SSO-SUB")
-		if ssoSub == "" {
+		if !allowResellerServiceRequest(c, fmt.Sprintf("sso-pat:%s", lookup.ref)) {
+			return
+		}
+
+		ssoSubs := c.Request.Header.Values("X-SSO-SUB")
+		if len(ssoSubs) != 1 {
 			c.JSON(http.StatusBadRequest, gin.H{
 				"success": false,
-				"message": "缺少 X-SSO-SUB 请求头",
+				"message": "缺少或重复的 X-SSO-SUB 请求头",
 			})
 			c.Abort()
 			return
 		}
+		ssoSub := strings.TrimSpace(ssoSubs[0])
+		if ssoSub == "" || len(ssoSub) > maxSSOSubLength || strings.ContainsAny(ssoSub, "\r\n\x00") {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"success": false,
+				"message": "无效的 X-SSO-SUB 请求头",
+			})
+			c.Abort()
+			return
+		}
+
+		setAccessTokenContext(c, lookup)
+		setAccessTokenAuditParam(c, "sso_sub", ssoSub)
 
 		userSSO, err := model.GetOrCreateSSOUser(ssoSub)
 		if err != nil {
@@ -113,10 +120,20 @@ func SSOAuth() func(c *gin.Context) {
 		}
 
 		ssoUser, err := model.GetUserById(userSSO.UserId, true)
-		if err != nil {
+		if err != nil || ssoUser == nil {
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"success": false,
 				"message": "SSO 用户查询失败",
+			})
+			c.Abort()
+			return
+		}
+		setAccessTokenAuditParam(c, "sso_user_id", ssoUser.Id)
+		if ssoUser.Status != common.UserStatusEnabled {
+			c.JSON(http.StatusForbidden, gin.H{
+				"success": false,
+				"code":    "AUTH_USER_DISABLED",
+				"message": "用户已被封禁",
 			})
 			c.Abort()
 			return
@@ -129,7 +146,8 @@ func SSOAuth() func(c *gin.Context) {
 		c.Set("group", ssoUser.Group)
 		c.Set("user_group", ssoUser.Group)
 		c.Set("sso_sub", userSSO.SSOSub)
-		c.Set("use_access_token", strings.HasPrefix(c.Request.Header.Get("Authorization"), "Bearer "))
+		c.Set("use_access_token", false)
+		ssoUser.ToBaseUser().WriteContext(c)
 		c.Next()
 	}
 }

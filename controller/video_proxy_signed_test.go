@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -12,7 +13,6 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
-	taskcommon "github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
@@ -21,6 +21,28 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
+
+func buildTestSignedVideoURL(now time.Time, resourcePath string, userID int, taskID, filename string) string {
+	filename = sanitizeVideoFilename(filename, taskID)
+	expires := now.Add(signedVideoURLTTL).Unix()
+	payload := strings.Join([]string{
+		"video-download:v1",
+		strconv.Itoa(userID),
+		taskID,
+		filename,
+		strconv.FormatInt(expires, 10),
+	}, "\n")
+	values := url.Values{}
+	values.Set("uid", strconv.Itoa(userID))
+	values.Set("expires", strconv.FormatInt(expires, 10))
+	values.Set("signature", common.GenerateHMAC(payload))
+	return fmt.Sprintf("https://example.test%s/%s/content/%s?%s",
+		resourcePath,
+		url.PathEscape(taskID),
+		url.PathEscape(filename),
+		values.Encode(),
+	)
+}
 
 func TestSignedVideoProxyStreamsAttachment(t *testing.T) {
 	prepareVideoProxyTestDB(t)
@@ -53,7 +75,7 @@ func TestSignedVideoProxyStreamsAttachment(t *testing.T) {
 
 	r := buildVideoProxyTestRouter(t)
 	now := time.Now()
-	signedURL := taskcommon.BuildSignedVideoProxyURLAt(now, 42, "task_public", "clip.mp4")
+	signedURL := buildTestSignedVideoURL(now, "/v1/videos", 42, "task_public", "clip.mp4")
 	req := httptest.NewRequest(http.MethodGet, mustRequestURI(t, signedURL), nil)
 	recorder := httptest.NewRecorder()
 	r.ServeHTTP(recorder, req)
@@ -80,7 +102,7 @@ func TestSignedVideoProxyStreamsAttachment(t *testing.T) {
 		},
 	}).Error)
 
-	dataURL := taskcommon.BuildSignedVideoProxyURLAt(now, 42, "task_data", "inline.mp4")
+	dataURL := buildTestSignedVideoURL(now, "/v1/videos", 42, "task_data", "inline.mp4")
 	dataRequest := httptest.NewRequest(http.MethodGet, mustRequestURI(t, dataURL), nil)
 	dataRecorder := httptest.NewRecorder()
 	r.ServeHTTP(dataRecorder, dataRequest)
@@ -130,7 +152,7 @@ func TestSignedVideoProxyForwardsRangeAndSupportsHead(t *testing.T) {
 	}).Error)
 
 	r := buildVideoProxyTestRouter(t)
-	signedURL := taskcommon.BuildSignedVideoGenerationURLAt(time.Now(), 42, "task_range", "clip.mp4")
+	signedURL := buildTestSignedVideoURL(time.Now(), "/v1/video/generations", 42, "task_range", "clip.mp4")
 
 	getRequest := httptest.NewRequest(http.MethodGet, mustRequestURI(t, signedURL), nil)
 	getRequest.Header.Set("Range", "bytes=0-4")
@@ -204,14 +226,14 @@ func TestSignedVideoProxyAllowsConfiguredChannelOriginOnly(t *testing.T) {
 	r.GET("/v1/videos/:task_id/content/:filename", SignedVideoProxy)
 	now := time.Now()
 
-	channelURL := taskcommon.BuildSignedVideoProxyURLAt(now, 84, "task_channel_port", "clip.mp4")
+	channelURL := buildTestSignedVideoURL(now, "/v1/videos", 84, "task_channel_port", "clip.mp4")
 	channelRequest := httptest.NewRequest(http.MethodGet, mustRequestURI(t, channelURL), nil)
 	channelRecorder := httptest.NewRecorder()
 	r.ServeHTTP(channelRecorder, channelRequest)
 	assert.Equal(t, http.StatusOK, channelRecorder.Code)
 	assert.Equal(t, "video-bytes", channelRecorder.Body.String())
 
-	resultURL := taskcommon.BuildSignedVideoProxyURLAt(now, 84, "task_result_port", "clip.mp4")
+	resultURL := buildTestSignedVideoURL(now, "/v1/videos", 84, "task_result_port", "clip.mp4")
 	resultRequest := httptest.NewRequest(http.MethodGet, mustRequestURI(t, resultURL), nil)
 	resultRecorder := httptest.NewRecorder()
 	r.ServeHTTP(resultRecorder, resultRequest)
@@ -223,7 +245,7 @@ func TestSignedVideoProxyAllowsConfiguredChannelOriginOnly(t *testing.T) {
 func TestSignedVideoProxyRejectsExpiredAndTamperedURLs(t *testing.T) {
 	r := buildVideoProxyTestRouter(t)
 	now := time.Now()
-	signedURL := taskcommon.BuildSignedVideoProxyURLAt(now, 42, "task_public", "clip.mp4")
+	signedURL := buildTestSignedVideoURL(now, "/v1/videos", 42, "task_public", "clip.mp4")
 	parsed, err := url.Parse(signedURL)
 	require.NoError(t, err)
 

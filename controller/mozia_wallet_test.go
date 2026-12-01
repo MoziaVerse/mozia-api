@@ -55,8 +55,10 @@ func setupMoziaWalletAuditControllerTest(t *testing.T) *gorm.DB {
 	require.NoError(t, db.AutoMigrate(
 		&model.User{},
 		&model.Log{},
+		&model.AuditLog{},
 		&model.MoziaWalletBalance{},
 		&model.MoziaWalletTransaction{},
+		&model.MoziaWalletReservation{},
 	))
 	model.DB = db
 	model.LOG_DB = db
@@ -127,8 +129,8 @@ func TestAdjustMoziaUserWalletRecordsVisibleManageAudit(t *testing.T) {
 		require.True(t, response.Success, response.Message)
 	}
 
-	var logs []model.Log
-	require.NoError(t, db.Where("type = ?", model.LogTypeManage).Order("id").Find(&logs).Error)
+	var logs []model.AuditLog
+	require.NoError(t, db.Where("category = ?", model.AuditCategoryOperation).Order("id").Find(&logs).Error)
 	require.Len(t, logs, 3)
 
 	expectedActions := []string{
@@ -144,8 +146,10 @@ func TestAdjustMoziaUserWalletRecordsVisibleManageAudit(t *testing.T) {
 		assert.Equal(t, "root", log.Username)
 		assert.Contains(t, log.Content, expectedReasons[i])
 
+		rawOther, err := common.Marshal(log.Other)
+		require.NoError(t, err)
 		var other moziaWalletAuditOther
-		require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+		require.NoError(t, common.Unmarshal(rawOther, &other))
 		assert.Equal(t, 1, other.AdminInfo.AdminID)
 		assert.Equal(t, "root", other.AdminInfo.AdminUsername)
 		assert.Equal(t, expectedActions[i], other.Op.Action)
@@ -156,13 +160,15 @@ func TestAdjustMoziaUserWalletRecordsVisibleManageAudit(t *testing.T) {
 		assert.Equal(t, expectedReasons[i], other.Op.Params.Reason)
 	}
 
+	rawFirstOther, err := common.Marshal(logs[0].Other)
+	require.NoError(t, err)
 	var firstOther moziaWalletAuditOther
-	require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &firstOther))
+	require.NoError(t, common.Unmarshal(rawFirstOther, &firstOther))
 	require.NotNil(t, firstOther.Op.Params.Delta)
 	assert.Equal(t, 25, *firstOther.Op.Params.Delta)
 	assert.NotEmpty(t, firstOther.Op.Params.Quota)
 
-	visibleLogs, total, err := model.GetAllLogs(model.LogTypeManage, 0, 0, "", "", "", 0, 10, 0, "", "", "")
+	visibleLogs, total, err := model.GetAuditLogs(model.AuditLogFilter{Category: model.AuditCategoryOperation}, 0, 10, common.RoleRootUser)
 	require.NoError(t, err)
 	assert.EqualValues(t, 3, total)
 	assert.Len(t, visibleLogs, 3)
@@ -172,7 +178,7 @@ func TestAdjustMoziaUserWalletRecordsVisibleManageAudit(t *testing.T) {
 	failed := adjustMoziaWalletForTest(t, `{"source":"gift","delta":-1000,"reason":"must fail"}`, 2)
 	assert.False(t, failed.Success)
 	var logCount int64
-	require.NoError(t, db.Model(&model.Log{}).Where("type = ?", model.LogTypeManage).Count(&logCount).Error)
+	require.NoError(t, db.Model(&model.AuditLog{}).Where("category = ?", model.AuditCategoryOperation).Count(&logCount).Error)
 	assert.EqualValues(t, 3, logCount)
 }
 

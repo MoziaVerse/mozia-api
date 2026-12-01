@@ -9,11 +9,10 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/dto"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/gin-gonic/gin"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -35,6 +34,13 @@ func TestConvertImageEditRequestMultipart(t *testing.T) {
 		require.NoError(t, err)
 		_, err = part.Write([]byte("fake image"))
 		require.NoError(t, err)
+		require.NoError(t, writer.WriteField("complexity", "low"))
+		for _, name := range []string{"mask", "markup"} {
+			part, err := writer.CreateFormFile(name, name+".png")
+			require.NoError(t, err)
+			_, err = part.Write([]byte("fake " + name))
+			require.NoError(t, err)
+		}
 		require.NoError(t, writer.Close())
 
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -67,6 +73,9 @@ func TestConvertImageEditRequestMultipart(t *testing.T) {
 		require.Equal(t, "true", replayedRequest.PostForm.Get("stream"))
 		require.Equal(t, "3", replayedRequest.PostForm.Get("partial_images"))
 		require.Len(t, replayedRequest.MultipartForm.File["image"], 1)
+		require.Equal(t, "low", replayedRequest.PostForm.Get("complexity"))
+		require.Len(t, replayedRequest.MultipartForm.File["mask"], 1)
+		require.Len(t, replayedRequest.MultipartForm.File["markup"], 1)
 
 		file, err := replayedRequest.MultipartForm.File["image"][0].Open()
 		require.NoError(t, err)
@@ -96,80 +105,4 @@ func TestConvertImageEditRequestMultipart(t *testing.T) {
 
 		convertAndReplay(t, c, prompt)
 	})
-}
-
-func TestConvertImageEditRequestAllowsURLOnlyInput(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	var body bytes.Buffer
-	writer := multipart.NewWriter(&body)
-	require.NoError(t, writer.WriteField("model", "Qwen-Image-Edit-2511"))
-	require.NoError(t, writer.WriteField("prompt", "replace the background"))
-	require.NoError(t, writer.WriteField("url", "https://example.com/one.png"))
-	require.NoError(t, writer.WriteField("url", "https://example.com/two.png"))
-	require.NoError(t, writer.WriteField("num_inference_steps", "40"))
-	require.NoError(t, writer.Close())
-
-	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", &body)
-	c.Request.Header.Set("Content-Type", writer.FormDataContentType())
-	info := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeImagesEdits}
-
-	converted, err := (&Adaptor{}).ConvertImageRequest(c, info, dto.ImageRequest{
-		Model:  "Qwen-Image-Edit-2511",
-		Prompt: "replace the background",
-	})
-	require.NoError(t, err)
-	convertedBody, ok := converted.(*bytes.Buffer)
-	require.True(t, ok)
-
-	replayedRequest := httptest.NewRequest(http.MethodPost, "/v1/images/edits", bytes.NewReader(convertedBody.Bytes()))
-	replayedRequest.Header.Set("Content-Type", c.Request.Header.Get("Content-Type"))
-	require.NoError(t, replayedRequest.ParseMultipartForm(32<<20))
-	assert.Equal(t, []string{"https://example.com/one.png", "https://example.com/two.png"}, replayedRequest.PostForm["url"])
-	assert.Equal(t, "40", replayedRequest.PostForm.Get("num_inference_steps"))
-	assert.Empty(t, replayedRequest.MultipartForm.File)
-}
-
-func TestConvertImageEditRequestRequiresImageOrURL(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	var body bytes.Buffer
-	writer := multipart.NewWriter(&body)
-	require.NoError(t, writer.WriteField("model", "Qwen-Image-Edit-2511"))
-	require.NoError(t, writer.WriteField("prompt", "replace the background"))
-	require.NoError(t, writer.Close())
-
-	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", &body)
-	c.Request.Header.Set("Content-Type", writer.FormDataContentType())
-	info := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeImagesEdits}
-
-	_, err := (&Adaptor{}).ConvertImageRequest(c, info, dto.ImageRequest{
-		Model:  "Qwen-Image-Edit-2511",
-		Prompt: "replace the background",
-	})
-	require.EqualError(t, err, "image or url is required")
-}
-
-func TestConvertImageEditRequestRejectsRelativeURL(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	var body bytes.Buffer
-	writer := multipart.NewWriter(&body)
-	require.NoError(t, writer.WriteField("model", "Qwen-Image-Edit-2511"))
-	require.NoError(t, writer.WriteField("prompt", "replace the background"))
-	require.NoError(t, writer.WriteField("url", "/private/input.png"))
-	require.NoError(t, writer.Close())
-
-	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", &body)
-	c.Request.Header.Set("Content-Type", writer.FormDataContentType())
-	info := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeImagesEdits}
-
-	_, err := (&Adaptor{}).ConvertImageRequest(c, info, dto.ImageRequest{
-		Model:  "Qwen-Image-Edit-2511",
-		Prompt: "replace the background",
-	})
-	require.EqualError(t, err, "url must be an absolute HTTP(S) URL")
 }

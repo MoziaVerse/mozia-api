@@ -6,6 +6,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
 
 	"github.com/gin-gonic/gin"
@@ -90,20 +91,26 @@ func UpdateManagedAdminPermissions(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的权限配置")
 		return
 	}
+	authorization := requireAdminUserProof(c, service.VerificationScopeAdminUserUpdate, service.AdminUserContext{UserID: userId})
+	if authorization == nil {
+		return
+	}
 	if err := model.DB.Transaction(func(tx *gorm.DB) error {
 		return authz.SetUserPermissionsInTx(tx, userId, req.Permissions)
 	}); err != nil {
 		common.ApiError(c, err)
 		return
 	}
+	model.BumpSyncTopic(model.SyncTopicAuthz)
 	if err := authz.ReloadPolicy(); err != nil {
 		common.ApiError(c, err)
 		return
 	}
 
-	recordManageAuditFor(c, userId, "authz.permissions_update", map[string]interface{}{
-		"target_user_id": userId,
-		"username":       user.Username,
+	recordManageAuditFor(c, userId, "authz.permissions_update", map[string]any{
+		"target_user_id":      userId,
+		"username":            user.Username,
+		"verification_method": authorization.Method,
 	})
 	common.ApiSuccess(c, nil)
 }

@@ -38,7 +38,7 @@ func TestUpdateModelPricingOptionsPreservesOtherModels(t *testing.T) {
 		}
 	})
 
-	require.NoError(t, UpdateModelPricingOptions("target", map[string]json.RawMessage{
+	require.NoError(t, UpdateSingleModelPricingOptions("target", map[string]json.RawMessage{
 		"ModelPrice": json.RawMessage(`3.5`),
 	}))
 
@@ -46,7 +46,7 @@ func TestUpdateModelPricingOptionsPreservesOtherModels(t *testing.T) {
 	require.NoError(t, db.First(&option, "key = ?", "ModelPrice").Error)
 	assert.JSONEq(t, `{"target":3.5,"other":2}`, option.Value)
 
-	require.NoError(t, UpdateModelPricingOptions("target", map[string]json.RawMessage{
+	require.NoError(t, UpdateSingleModelPricingOptions("target", map[string]json.RawMessage{
 		"ModelPrice": json.RawMessage(`null`),
 	}))
 	require.NoError(t, db.First(&option, "key = ?", "ModelPrice").Error)

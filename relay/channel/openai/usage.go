@@ -3,8 +3,8 @@ package openai
 import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/dto"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/tidwall/sjson"
 )
 
@@ -19,9 +19,6 @@ func normalizeCachedTokens(body string, cachedTokens int) (string, error) {
 func applyUsagePostProcessing(info *relaycommon.RelayInfo, usage *dto.Usage, responseBody []byte) {
 	if info == nil || usage == nil {
 		return
-	}
-	if _, reported := extractReportedCachedTokens(info.ChannelType, responseBody); reported {
-		usage.CacheUsageReported = true
 	}
 
 	switch info.ChannelType {

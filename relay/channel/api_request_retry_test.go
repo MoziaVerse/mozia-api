@@ -153,19 +153,18 @@ func TestDoApiRequestHTTP2Retry(t *testing.T) {
 			t.Cleanup(func() { apicommon.SetDiskCacheConfig(originalConfig) })
 			payload := []byte(`{"model":"kimi-k3-fireworks","messages":[{"role":"user","content":"test"}]}`)
 			var body io.Reader = bytes.NewReader(payload)
-			size := int64(len(payload))
 			if !tc.task {
-				storedBody, storedSize, closer, err := relaycommon.NewOutboundJSONBody(payload)
+				storedBody, closer, err := relaycommon.NewOutboundJSONBody(payload)
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, closer.Close()) })
 				require.Equal(t, tc.disk, closer.(apicommon.BodyStorage).IsDisk())
-				body, size = storedBody, storedSize
+				body = storedBody
 			}
 
 			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 			info := &relaycommon.RelayInfo{
-				ChannelMeta: &relaycommon.ChannelMeta{}, UpstreamRequestBodySize: size,
+				ChannelMeta: &relaycommon.ChannelMeta{},
 			}
 			var resp *http.Response
 			var err error

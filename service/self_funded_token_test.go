@@ -104,7 +104,9 @@ func TestSelfFundedToken_RealtimeReserveWithZeroWallet(t *testing.T) {
 		TotalTokens: 50, InputTokens: 50,
 		InputTokenDetails: dto.InputTokenDetails{TextTokens: 50},
 	}
-	require.NoError(t, PreWssConsumeQuota(testGinContext(), info, usage))
+	chargedWssQuota, err := PreWssConsumeQuota(testGinContext(), info, usage)
+	require.NoError(t, err)
+	assert.Equal(t, 50, chargedWssQuota)
 	assert.Equal(t, 150, info.FinalPreConsumedQuota)
 	assert.Equal(t, 850, getTokenRemainQuota(t, 9008))
 	assert.Equal(t, 0, getUserQuota(t, 908))

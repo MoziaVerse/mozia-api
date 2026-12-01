@@ -7,8 +7,6 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/gin-contrib/sessions"
-	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -40,7 +38,6 @@ func TestResellerServiceLimitsAreIndependentOfPublicIPAndWrites(t *testing.T) {
 	t.Setenv("RESELLER_SERVICE_WRITE_RATE_LIMIT", "1")
 	t.Setenv("RESELLER_SERVICE_RATE_LIMIT_DURATION", "60")
 	engine := gin.New()
-	engine.Use(sessions.Sessions("test", cookie.NewStore([]byte("test-session-secret"))))
 	SetApiRouter(engine)
 	request := func(method, path, token, ip string) *httptest.ResponseRecorder {
 		t.Helper()

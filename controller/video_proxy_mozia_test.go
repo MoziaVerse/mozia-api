@@ -18,13 +18,6 @@ func TestResolveMoziaVideoContentURL(t *testing.T) {
 		wantAuth    bool
 	}{
 		{
-			name:        "seedance content fallback",
-			channelType: constant.ChannelTypeMoziaSeedanceGen,
-			baseURL:     "https://provider.example",
-			wantURL:     "https://provider.example/v1/video/generations/upstream-task/content",
-			wantAuth:    true,
-		},
-		{
 			name:        "videos content fallback without duplicate v1",
 			channelType: constant.ChannelTypeMoziaSeedanceVideos,
 			baseURL:     "https://provider.example/v1/",
@@ -41,19 +34,11 @@ func TestResolveMoziaVideoContentURL(t *testing.T) {
 			wantAuth:    true,
 		},
 		{
-			name:        "VDN content uses accepting instance and authentication",
-			channelType: constant.ChannelTypeMoziaH3VDN,
-			baseURL:     "https://vdn-instance.example/v1/",
-			resultURL:   "https://gateway.example/v1/videos/task_public/content",
-			wantURL:     "https://vdn-instance.example/v1/videos/upstream-task/content",
-			wantAuth:    true,
-		},
-		{
-			name:        "seedance public alias does not recurse",
-			channelType: constant.ChannelTypeMoziaSeedanceGen,
-			baseURL:     "https://provider.example/v1",
+			name:        "generations public alias does not recurse",
+			channelType: constant.ChannelTypeMoziaSeedanceVideos,
+			baseURL:     "https://provider.example",
 			resultURL:   "https://gateway.example/v1/video/generations/task_public/content",
-			wantURL:     "https://provider.example/v1/video/generations/upstream-task/content",
+			wantURL:     "https://provider.example/v1/videos/upstream-task/content",
 			wantAuth:    true,
 		},
 		{

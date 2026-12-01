@@ -302,23 +302,14 @@ func TestImportMaterialRejectsNon200Source(t *testing.T) {
 	assert.Empty(t, f.puts)
 }
 
-func TestUploadMaterialStillProxiesToCoolWithoutStorageConfig(t *testing.T) {
-	// 没配 OSS 时必须走原路径（回滚 = 删 env）
+func TestUploadMaterialReturnsServiceUnavailableWithoutStorageConfig(t *testing.T) {
 	service.SetMaterialObjectStorage(nil)
-	db := setupMaterialControllerTestDB(t)
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "/v1/cool/upload", r.URL.Path)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"file_url":"https://cdn.cool.example/x.png"}`))
-	}))
-	defer upstream.Close()
-	createMaterialChannel(t, db, 9, upstream.URL, "default", 1)
 
 	body, contentType := multipartBody(t, "file", "a.png", "image/png", tinyPNG)
 	ctx, recorder := newMaterialContext(http.MethodPost, "/v1/sd/upload", contentType, body)
 	UploadMaterial(ctx)
-	assert.Equal(t, http.StatusOK, recorder.Code)
-	assert.Contains(t, recorder.Body.String(), "cdn.cool.example")
+	assert.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+	assert.Contains(t, recorder.Body.String(), "material_channel_unavailable")
 }
 
 func TestDetectMaterialMime(t *testing.T) {

@@ -16,11 +16,12 @@ func TestAdminQuotaAdjustmentMigratesUnclassifiedBalance(t *testing.T) {
 	assert.Equal(t, 100, before)
 	assert.Equal(t, 70, after)
 	assert.Equal(t, 70, getMoziaUserQuota(t, 1060))
-	assert.Equal(t, 70, getMoziaSourceBalance(t, 1060, MoziaWalletSourceLegacy))
+	assert.Equal(t, 70, getMoziaSourceBalance(t, 1060, MoziaWalletSourceGift))
 	history, err := GetMoziaWalletHistory(1060, 0, 50)
 	require.NoError(t, err)
 	require.Len(t, history.Items, 1)
 	assert.Equal(t, MoziaWalletEventAdjust, history.Items[0].EventType)
+	assert.Equal(t, MoziaWalletSourceGift, history.Items[0].Source)
 	assert.Equal(t, -30, history.Items[0].Delta)
 }
 

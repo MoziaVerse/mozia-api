@@ -202,4 +202,32 @@ func TestH3Probe_AlertOnSustainedFetchFailure(t *testing.T) {
 	assert.Equal(t, base.Unix(), snap.FailingSince)
 }
 
+func TestH3Probe_TaskPluginChannelBoundToMoziaH3(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	base := float64(now.Unix())
+	srv := newAuditWorker(t, []map[string]any{
+		{"id": "job-61", "state": "running", "accepted_at": base - 60, "queued_at": base - 60, "dequeued_at": base - 30, "started_at": base - 30},
+	})
+	defer srv.Close()
+
+	h3SnapshotMu.Lock()
+	delete(h3SnapshotStore, 908)
+	delete(h3SnapshotStore, 909)
+	h3SnapshotMu.Unlock()
+	t.Cleanup(func() { pruneWorkerSnapshots(map[int]bool{}) })
+
+	baseURL := srv.URL
+	h3Setting := `{"task_plugin_key":"moziah3"}`
+	h3PluginCh := &model.Channel{Id: 908, Name: "plugin-h3", Type: constant.ChannelTypeTaskPlugin, Key: "test-key", BaseURL: &baseURL, Setting: &h3Setting}
+	probeH3Channel(context.Background(), h3PluginCh)
+	snap := GetWorkerQueueSnapshot(908)
+	require.NotNil(t, snap)
+	assert.Equal(t, 1, snap.Running)
+
+	otherSetting := `{"task_plugin_key":"artsapi"}`
+	otherPluginCh := &model.Channel{Id: 909, Name: "plugin-arts", Type: constant.ChannelTypeTaskPlugin, Key: "test-key", BaseURL: &baseURL, Setting: &otherSetting}
+	probeH3Channel(context.Background(), otherPluginCh)
+	assert.Nil(t, GetWorkerQueueSnapshot(909))
+}
+
 func strPtr(s string) *string { return &s }

@@ -115,6 +115,9 @@ func GetUserResellerModelAccess(userId int) (ResellerModelAccess, error) {
 		Where("rc.subject IN (SELECT sso_sub FROM user_ssos WHERE user_id = ?) OR rc.subject IN (SELECT oidc_id FROM users WHERE id = ? AND oidc_id <> '')", userId, userId).
 		Limit(2).Scan(&records).Error
 	if err != nil {
+		if sqlDB, dbErr := DB.DB(); dbErr == nil && sqlDB.Ping() == nil && !DB.Migrator().HasTable(&ResellerCustomer{}) {
+			return policy, nil
+		}
 		return policy, err
 	}
 	if len(records) > 1 {

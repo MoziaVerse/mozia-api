@@ -54,13 +54,14 @@ func TestNativeVideoSubmitPreservesArkContract(t *testing.T) {
 			require.NoError(t, err)
 			resp, err := adaptor.DoRequest(c, info, body)
 			require.NoError(t, err)
-			id, raw, taskErr := adaptor.DoResponse(c, resp, info)
+			submitted, taskErr := adaptor.ParseResponse(c, resp, info)
 			require.Nil(t, taskErr)
-			assert.Equal(t, "cgt-native", id)
-			assert.Equal(t, `{"id":"cgt-native","future_response":true}`, string(raw))
+			require.NotNil(t, submitted)
+			assert.Equal(t, "cgt-native", submitted.UpstreamTaskID)
+			assert.Equal(t, `{"id":"cgt-native","future_response":true}`, string(submitted.TaskData))
 			assert.Empty(t, recorder.Body.String(), "controller must persist before writing success")
 			task := model.InitTask(constant.TaskPlatformVolcengineVideo, info)
-			assert.Equal(t, id, task.TaskID)
+			assert.Equal(t, submitted.UpstreamTaskID, task.TaskID)
 			assert.Equal(t, "submission-key", task.PrivateData.Key)
 
 			var got, want map[string]json.RawMessage
@@ -109,7 +110,7 @@ func TestNativeVideoValidationAndStatus(t *testing.T) {
 		"cancelled": model.TaskStatusFailure, "expired": model.TaskStatusFailure,
 	} {
 		raw := []byte(`{"id":"cgt-native","status":"` + upstream + `","content":{"video_url":"https://example.com/video.mp4"},"usage":{"completion_tokens":123}}`)
-		result, err := (&NativeTaskAdaptor{}).ParseTaskResult(raw)
+		result, err := (&NativeTaskAdaptor{}).ParseTaskResult(nil, nil, raw)
 		require.NoError(t, err)
 		assert.Equal(t, expected, result.Status)
 		if upstream == "succeeded" {
@@ -117,6 +118,6 @@ func TestNativeVideoValidationAndStatus(t *testing.T) {
 			assert.Equal(t, "https://example.com/video.mp4", result.Url)
 		}
 	}
-	_, err := (&NativeTaskAdaptor{}).ParseTaskResult([]byte(`{"error":{"code":"429"}}`))
+	_, err := (&NativeTaskAdaptor{}).ParseTaskResult(nil, nil, []byte(`{"error":{"code":"429"}}`))
 	require.Error(t, err, "an API error must not trigger a task refund")
 }

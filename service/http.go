@@ -19,7 +19,7 @@ func CloseResponseBodyGracefully(httpResponse *http.Response) {
 	}
 	err := httpResponse.Body.Close()
 	if err != nil {
-		common.SysError("failed to close response body: " + err.Error())
+		common.SysError(common.LogText("failed to close response body: %s", err.Error()))
 	}
 }
 
@@ -44,13 +44,6 @@ func ShouldCopyUpstreamHeader(c *gin.Context, k string, v []string) bool {
 func IOCopyBytesGracefully(c *gin.Context, src *http.Response, data []byte) {
 	if c.Writer == nil {
 		return
-	}
-	if rewritten, err := common.ApplyUserVisibleModel(c, data); err != nil {
-		logger.LogError(c, fmt.Sprintf("failed to override response model: %s", err.Error()))
-		c.AbortWithStatus(http.StatusBadGateway)
-		return
-	} else {
-		data = rewritten
 	}
 
 	body := io.NopCloser(bytes.NewBuffer(data))
@@ -80,7 +73,7 @@ func IOCopyBytesGracefully(c *gin.Context, src *http.Response, data []byte) {
 
 	_, err := io.Copy(c.Writer, body)
 	if err != nil {
-		logger.LogError(c, fmt.Sprintf("failed to copy response body: %s", err.Error()))
+		logger.LogError(c, common.LogText("failed to copy response body: %s", err.Error()))
 	}
 	c.Writer.Flush()
 }

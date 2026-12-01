@@ -6,14 +6,13 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
-	"github.com/gin-contrib/sessions"
-	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -27,12 +26,15 @@ func TestAdminUserTokenGroup(t *testing.T) {
 	oldRatios, oldUsable := ratio_setting.GroupRatio2JSONString(), setting.UserUsableGroups2JSONString()
 	db, err := gorm.Open(sqlite.Open("file:admin-token-group?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Log{}, &model.CasbinRule{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Log{}, &model.AuditLog{}, &model.Option{}, &model.CasbinRule{}))
 	model.DB, model.LOG_DB, common.RedisEnabled, common.IsMasterNode = db, db, false, false
+	prevRetireAt := model.LegacyAccessTokenRetireAt()
+	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(time.Now().Unix()))
 	require.NoError(t, authz.Init(db))
 	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"private":1,"other_private":1}`))
 	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","auto":"Auto"}`))
 	t.Cleanup(func() {
+		_ = prevRetireAt
 		model.DB, model.LOG_DB, common.RedisEnabled, common.IsMasterNode = oldDB, oldLogDB, oldRedis, oldMaster
 		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(oldRatios))
 		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(oldUsable))
@@ -56,7 +58,6 @@ func TestAdminUserTokenGroup(t *testing.T) {
 	require.NoError(t, db.Create(&token).Error)
 	require.NoError(t, db.Create(&model.Token{Id: 11, UserId: 2, Name: "admin-key", Key: "admin-secret", Group: "default"}).Error)
 	engine := gin.New()
-	engine.Use(sessions.Sessions("test", cookie.NewStore([]byte("test-session-secret"))))
 	SetApiRouter(engine)
 	request := func(method, path, body string, actor int) (*httptest.ResponseRecorder, map[string]any) {
 		t.Helper()
@@ -110,17 +111,13 @@ func TestAdminUserTokenGroup(t *testing.T) {
 	expected := token
 	expected.Group = "private"
 	assert.Equal(t, expected, updated, "only the group may change")
-	var logs []model.Log
-	require.NoError(t, db.Where("type = ?", model.LogTypeManage).Find(&logs).Error)
+	var audits []model.AuditLog
+	require.NoError(t, db.Where("action = ?", "token.group_update").Find(&audits).Error)
+	require.Len(t, audits, 1)
+	rawAudit, err := common.Marshal(audits[0].Other)
+	require.NoError(t, err)
 	var audit map[string]any
-	for _, entry := range logs {
-		var other map[string]any
-		require.NoError(t, common.UnmarshalJsonStr(entry.Other, &other))
-		if op, ok := other["op"].(map[string]any); ok && op["action"] == "token.group_update" {
-			audit = other
-		}
-	}
-	require.NotNil(t, audit)
+	require.NoError(t, common.Unmarshal(rawAudit, &audit))
 	assert.Equal(t, float64(2), audit["admin_info"].(map[string]any)["admin_id"])
 	assert.Equal(t, "access_token", audit["admin_info"].(map[string]any)["auth_method"])
 	assert.Equal(t, float64(3), audit["op"].(map[string]any)["params"].(map[string]any)["target_user_id"])

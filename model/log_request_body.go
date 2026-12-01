@@ -54,7 +54,7 @@ func CaptureRequestBodyLog(c *gin.Context) {
 	c.Set(requestBodyLogContextKey, redactRequestLogValue(value))
 }
 
-func attachRequestBodyLog(c *gin.Context, other map[string]interface{}) {
+func attachRequestBodyLog(c *gin.Context, other *LogOther) {
 	if c == nil || other == nil {
 		return
 	}
@@ -62,7 +62,7 @@ func attachRequestBodyLog(c *gin.Context, other map[string]interface{}) {
 	if !exists {
 		return
 	}
-	other["request_body"] = body
+	other.SetRequestBody(body)
 }
 
 func redactRequestLogValue(value any) any {

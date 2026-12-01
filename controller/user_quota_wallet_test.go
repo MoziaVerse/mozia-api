@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -24,29 +23,29 @@ func TestManageUserQuotaKeepsWalletAndAuditConsistent(t *testing.T) {
 		value      int
 		staleQuota bool
 		failLedger bool
-		want       [3]int // gift, paid, legacy
+		want       [2]int // gift, paid
 		wantError  bool
 	}{
-		{name: "add unclassified credit", mode: "add", value: 30, want: [3]int{100, 50, 50}},
-		{name: "subtract across sources", mode: "subtract", value: 120, want: [3]int{0, 30, 20}},
-		{name: "override higher", mode: "override", value: 200, want: [3]int{100, 50, 50}},
-		{name: "override lower", mode: "override", value: 20, want: [3]int{0, 0, 20}},
+		{name: "add unclassified credit", mode: "add", value: 30, want: [2]int{150, 50}},
+		{name: "subtract across sources", mode: "subtract", value: 140, want: [2]int{0, 30}},
+		{name: "override higher", mode: "override", value: 200, want: [2]int{150, 50}},
+		{name: "override lower", mode: "override", value: 20, want: [2]int{0, 20}},
 		{name: "override zero", mode: "override", value: 0},
 		{name: "repair old aggregate-only zero", mode: "override", value: 0, staleQuota: true},
-		{name: "insufficient debit", mode: "subtract", value: 171, want: [3]int{100, 50, 20}, wantError: true},
-		{name: "negative override", mode: "override", value: -1, want: [3]int{100, 50, 20}, wantError: true},
-		{name: "overflow addition", mode: "add", value: int(^uint(0) >> 1), want: [3]int{100, 50, 20}, wantError: true},
-		{name: "zero addition", mode: "add", value: 0, want: [3]int{100, 50, 20}, wantError: true},
-		{name: "invalid mode", mode: "unknown", value: 10, want: [3]int{100, 50, 20}, wantError: true},
-		{name: "ledger write failure rolls back earlier source", mode: "override", value: 0, failLedger: true, want: [3]int{100, 50, 20}, wantError: true},
-		{name: "ledger write failure rolls back mirror repair", mode: "override", value: 0, staleQuota: true, failLedger: true, want: [3]int{100, 50, 20}, wantError: true},
+		{name: "insufficient debit", mode: "subtract", value: 171, want: [2]int{120, 50}, wantError: true},
+		{name: "negative override", mode: "override", value: -1, want: [2]int{120, 50}, wantError: true},
+		{name: "overflow addition", mode: "add", value: int(^uint(0) >> 1), want: [2]int{120, 50}, wantError: true},
+		{name: "zero addition", mode: "add", value: 0, want: [2]int{120, 50}, wantError: true},
+		{name: "invalid mode", mode: "unknown", value: 10, want: [2]int{120, 50}, wantError: true},
+		{name: "ledger write failure rolls back earlier source", mode: "override", value: 0, failLedger: true, want: [2]int{120, 50}, wantError: true},
+		{name: "ledger write failure rolls back mirror repair", mode: "override", value: 0, staleQuota: true, failLedger: true, want: [2]int{120, 50}, wantError: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := setupMoziaWalletAuditControllerTest(t)
 			require.NoError(t, db.Create(&model.User{Id: 1, Username: "root", Role: common.RoleRootUser, AffCode: "root"}).Error)
 			require.NoError(t, db.Create(&model.User{Id: 2, Username: "quota-user", Role: common.RoleCommonUser, AffCode: "quota-user"}).Error)
-			sources := []string{model.MoziaWalletSourceGift, model.MoziaWalletSourcePaid, model.MoziaWalletSourceLegacy}
-			initial := [3]int{100, 50, 20}
+			sources := []string{model.MoziaWalletSourceGift, model.MoziaWalletSourcePaid}
+			initial := [2]int{120, 50}
 			for i, source := range sources {
 				require.NoError(t, model.GrantMoziaWalletQuota(model.MoziaWalletGrantInput{
 					UserId: 2, Source: source, Amount: initial[i], EventType: model.MoziaWalletEventTopUp,
@@ -81,7 +80,7 @@ func TestManageUserQuotaKeepsWalletAndAuditConsistent(t *testing.T) {
 
 			var user model.User
 			require.NoError(t, db.First(&user, 2).Error)
-			total := tc.want[0] + tc.want[1] + tc.want[2]
+			total := tc.want[0] + tc.want[1]
 			wantQuota := total
 			if tc.staleQuota && tc.wantError {
 				wantQuota = 0
@@ -89,7 +88,7 @@ func TestManageUserQuotaKeepsWalletAndAuditConsistent(t *testing.T) {
 			assert.Equal(t, wantQuota, user.Quota)
 			var balances []model.MoziaWalletBalance
 			require.NoError(t, db.Where("user_id = ?", 2).Find(&balances).Error)
-			require.Len(t, balances, 3)
+			require.Len(t, balances, 2)
 			for i, source := range sources {
 				for _, balance := range balances {
 					if balance.Source == source {
@@ -99,11 +98,15 @@ func TestManageUserQuotaKeepsWalletAndAuditConsistent(t *testing.T) {
 			}
 			var ledger []model.MoziaWalletTransaction
 			require.NoError(t, db.Where("user_id = ? AND event_type = ?", 2, model.MoziaWalletEventAdjust).Find(&ledger).Error)
-			var logs []model.Log
-			require.NoError(t, db.Where("type = ?", model.LogTypeManage).Find(&logs).Error)
+			var topupLogs []model.Log
+			require.NoError(t, db.Where("type = ?", model.LogTypeTopup).Find(&topupLogs).Error)
+			var audits []model.AuditLog
+			require.NoError(t, db.Where("category = ?", model.AuditCategoryOperation).Find(&audits).Error)
 			if tc.wantError {
 				assert.Empty(t, ledger)
-				assert.Empty(t, logs)
+				assert.Empty(t, topupLogs)
+				require.Len(t, audits, 1)
+				assert.False(t, audits[0].Success)
 				return
 			}
 			changes := make(map[string]int)
@@ -118,19 +121,36 @@ func TestManageUserQuotaKeepsWalletAndAuditConsistent(t *testing.T) {
 				assert.Equal(t, "admin_adjust", row.ReferenceType)
 				assert.Equal(t, "user.quota_"+tc.mode, row.ReferenceId)
 			}
-			require.Len(t, logs, 1)
-			var audit moziaWalletAuditOther
-			require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &audit))
+			require.Len(t, topupLogs, 1)
+			assert.Equal(t, 2, topupLogs[0].UserId)
+			require.Len(t, audits, 1)
+			assert.True(t, audits[0].Success)
+			rawOther, err := common.Marshal(audits[0].Other)
+			require.NoError(t, err)
+			var audit struct {
+				AdminInfo struct {
+					AdminID int `json:"admin_id"`
+				} `json:"admin_info"`
+				Op struct {
+					Action string `json:"action"`
+					Params struct {
+						TargetUserID int `json:"target_user_id"`
+						Quota        int `json:"quota"`
+					} `json:"params"`
+				} `json:"op"`
+			}
+			require.NoError(t, common.Unmarshal(rawOther, &audit))
 			assert.Equal(t, 1, audit.AdminInfo.AdminID)
 			assert.Equal(t, 2, audit.Op.Params.TargetUserID)
 			assert.Equal(t, "user.quota_"+tc.mode, audit.Op.Action)
 			if tc.mode == "override" {
-				assert.Contains(t, logs[0].Content, logger.LogQuota(170))
-				assert.Contains(t, logs[0].Content, logger.LogQuota(total))
+				assert.Contains(t, audits[0].Content, "from 170 to "+fmt.Sprint(total))
+			} else {
+				assert.Equal(t, tc.value, audit.Op.Params.Quota)
 			}
 			history, err := model.GetMoziaWalletHistory(2, 0, 50)
 			require.NoError(t, err)
-			assert.Len(t, history.Items, 3+len(changes))
+			assert.Len(t, history.Items, 2+len(changes))
 		})
 	}
 }

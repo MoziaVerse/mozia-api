@@ -10,10 +10,9 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
-	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -23,13 +22,13 @@ func TestRelayWalletInsufficientReturns403AndRecordsError(t *testing.T) {
 	db := setupMoziaWalletAuditControllerTest(t)
 	require.NoError(t, db.AutoMigrate(&model.MoziaWalletReservation{}, &model.MoziaModelQuotaPolicy{},
 		&model.Token{}, &model.UserSSO{}, &model.Reseller{}, &model.ResellerCustomer{}))
-	oldLog, oldCount, oldSensitive, oldBatch := constant.ErrorLogEnabled, constant.CountToken, setting.CheckSensitiveEnabled, common.BatchUpdateEnabled
+	oldLog, oldCount, oldBatch := constant.ErrorLogEnabled, constant.CountToken, common.BatchUpdateEnabled
 	oldPrices, oldOptions := ratio_setting.ModelPrice2JSONString(), common.OptionMap
-	constant.ErrorLogEnabled, constant.CountToken, setting.CheckSensitiveEnabled, common.BatchUpdateEnabled = true, false, false, false
+	constant.ErrorLogEnabled, constant.CountToken, common.BatchUpdateEnabled = true, false, false
 	common.OptionMap = map[string]string{}
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"quota-test-model":0.001}`))
 	t.Cleanup(func() {
-		constant.ErrorLogEnabled, constant.CountToken, setting.CheckSensitiveEnabled, common.BatchUpdateEnabled = oldLog, oldCount, oldSensitive, oldBatch
+		constant.ErrorLogEnabled, constant.CountToken, common.BatchUpdateEnabled = oldLog, oldCount, oldBatch
 		common.OptionMap = oldOptions
 		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(oldPrices))
 	})
@@ -80,7 +79,7 @@ func TestTaskQuotaErrorKeepsLocal403(t *testing.T) {
 	require.True(t, taskErr.LocalError, "billing failures must not enter channel error logging")
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
-	assert.False(t, shouldRetryTaskRelay(c, 1, taskErr, 3))
+	assert.NotEqual(t, "retry", decideTaskRetry(c, taskErr, 3).Action)
 	respondTaskError(c, taskErr)
 	assert.Equal(t, http.StatusForbidden, recorder.Code)
 	assert.JSONEq(t, `{"code":"insufficient_user_quota","message":"mozia wallet quota insufficient","type":"permission_error","data":null}`, recorder.Body.String())
@@ -106,7 +105,7 @@ func TestQuotaLogsDistinguishLocalAndUpstreamErrors(t *testing.T) {
 		c.Set("channel_id", 99)
 		c.Set("original_model", "quota-test-model")
 		c.Set(common.RequestIdKey, requestID)
-		processChannelError(c, types.ChannelError{ChannelId: 99}, apiErr)
+		processChannelError(c, types.ChannelError{ChannelId: 99}, apiErr, nil)
 		var logs []model.Log
 		require.NoError(t, db.Where("request_id = ?", requestID).Find(&logs).Error)
 		require.Len(t, logs, 1)

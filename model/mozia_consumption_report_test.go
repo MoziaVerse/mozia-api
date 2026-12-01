@@ -17,7 +17,8 @@ func TestMoziaConsumptionReportSeparatesSourcesAndNetsRefunds(t *testing.T) {
 		{UserId: 101, ModelName: "model-a", Source: "paid", EventType: "refund", Delta: 20, CreatedTime: start + 1},
 		{UserId: 101, ModelName: "model-a", Source: "gift", EventType: "consume", Delta: -30, CreatedTime: end - 1},
 		{UserId: 102, ModelName: "model-b", Source: "paid", EventType: "refund", Delta: 50, CreatedTime: start + 1},
-		{UserId: 102, ModelName: "model-b", Source: "legacy", EventType: "consume", Delta: -7, CreatedTime: start + 1},
+		{UserId: 102, ModelName: "model-b", Source: "gift", EventType: "consume", Delta: -5, CreatedTime: start + 1},
+		{UserId: 102, ModelName: "model-b", Source: "legacy", EventType: "consume", Delta: -7, CreatedTime: start + 2},
 		{UserId: 101, Source: "paid", EventType: "topup", Delta: 9999, CreatedTime: start},
 		{UserId: 101, Source: "gift", EventType: "adjust", Delta: -9999, CreatedTime: start},
 		{UserId: 101, ModelName: "model-a", Source: "paid", EventType: "consume", Delta: -9999, CreatedTime: start - 1},
@@ -37,7 +38,7 @@ func TestMoziaConsumptionReportSeparatesSourcesAndNetsRefunds(t *testing.T) {
 		{UserId: 101, Username: "report-user", DisplayName: "Report User", ModelName: "model-a", Source: "paid", Quota: 80},
 		{UserId: 101, Username: "report-user", DisplayName: "Report User", ModelName: "model-a", Source: "gift", Quota: 30},
 		{UserId: 102, ModelName: "model-b", Source: "paid", Quota: -50},
-		{UserId: 102, ModelName: "model-b", Source: "legacy", Quota: 7},
+		{UserId: 102, ModelName: "model-b", Source: "gift", Quota: 12},
 		{UserId: 101, Username: "report-user", DisplayName: "Report User", ModelName: "model-c", Source: "subscription", Quota: 50},
 	}, rows)
 }

@@ -16,7 +16,6 @@ package service
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -177,6 +176,21 @@ func RunH3WorkerProbeOnce(ctx context.Context) {
 			probeH3Channel(ctx, ch)
 		}
 	}
+	pluginChannels, err := model.GetEnabledChannelsByTypeAndGroup(constant.ChannelTypeTaskPlugin, "")
+	if err != nil {
+		logger.LogWarn(ctx, fmt.Sprintf("h3 worker probe: list task-plugin channels failed: %v", err))
+		return
+	}
+	for _, ch := range pluginChannels {
+		if ctx.Err() != nil {
+			return
+		}
+		if !ch.GetSetting().BindsTaskPlugin("moziah3") {
+			continue
+		}
+		seen[ch.Id] = true
+		probeH3Channel(ctx, ch)
+	}
 	pruneWorkerSnapshots(seen)
 }
 
@@ -196,6 +210,9 @@ func pruneWorkerSnapshots(seen map[int]bool) {
 func probeH3Channel(ctx context.Context, ch *model.Channel) {
 	now := h3ProbeNow()
 	fetch := workerProbeRegistry[ch.Type]
+	if fetch == nil && ch.Type == constant.ChannelTypeTaskPlugin && ch.GetSetting().BindsTaskPlugin("moziah3") {
+		fetch = fetchWorkerSnapshot
+	}
 	if fetch == nil {
 		return
 	}
@@ -316,7 +333,7 @@ func fetchWorkerAudit(ctx context.Context, base, key string) ([]WorkerAuditEntry
 		StartedAt  *float64 `json:"started_at"`
 		FinishedAt *float64 `json:"finished_at"`
 	}
-	if err := json.Unmarshal(trimmed, &raw); err != nil {
+	if err := common.Unmarshal(trimmed, &raw); err != nil {
 		return nil, fmt.Errorf("decode audit: %w", err)
 	}
 	entries := make([]WorkerAuditEntry, 0, len(raw))
@@ -353,7 +370,7 @@ func fetchWorkerVideoList(ctx context.Context, base, key string) ([]WorkerAuditE
 			CompletedAt *int64 `json:"completed_at"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := common.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("decode videos list: %w", err)
 	}
 	entries := make([]WorkerAuditEntry, 0, len(raw.Data))
@@ -516,10 +533,12 @@ func notifyWorkerSuspect(ctx context.Context, ch *model.Channel, snap *WorkerQue
 func sendH3WorkerAlert(ctx context.Context, ch *model.Channel, snap *WorkerQueueSnapshot, msg string) {
 	webhook := strings.TrimSpace(os.Getenv("H3_WORKER_ALERT_WEBHOOK"))
 	if webhook == "" {
-		NotifyRootUser("h3_worker_suspect", "H3 worker 疑似假活", msg)
+		NotifyChannelWatchers("h3_worker_suspect", func(lang string) (string, string) {
+			return "H3 worker 疑似假活", msg
+		})
 		return
 	}
-	payload, _ := json.Marshal(map[string]any{
+	payload, _ := common.Marshal(map[string]any{
 		"msg_type": "text",
 		"content":  map[string]string{"text": msg},
 	})
@@ -544,7 +563,7 @@ func storeWorkerSnapshot(snap *WorkerQueueSnapshot) {
 	h3SnapshotStore[snap.ChannelId] = snap
 	h3SnapshotMu.Unlock()
 	if common.RedisEnabled {
-		if b, err := json.Marshal(snap); err == nil {
+		if b, err := common.Marshal(snap); err == nil {
 			_ = common.RedisSet(h3ProbeRedisKeyPrefix+strconv.Itoa(snap.ChannelId), string(b), h3ProbeRedisTTL)
 		}
 	}
@@ -566,7 +585,7 @@ func GetWorkerQueueSnapshot(channelId int) *WorkerQueueSnapshot {
 		return nil
 	}
 	var s WorkerQueueSnapshot
-	if err := json.Unmarshal([]byte(raw), &s); err != nil {
+	if err := common.Unmarshal([]byte(raw), &s); err != nil {
 		return nil
 	}
 	return &s
