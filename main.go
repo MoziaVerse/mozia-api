@@ -5,6 +5,7 @@ import (
 	"context"
 	"embed"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -24,6 +25,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/oauth"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/pkg/metrics"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/pkg/wsmanager"
 	"github.com/QuantumNous/new-api/relay"
@@ -239,38 +241,113 @@ func main() {
 		port = strconv.Itoa(*common.Port)
 	}
 
-	srv := &http.Server{
+	// Configure Prometheus metrics runtime providers and dedicated internal server.
+	nodeRole := "master"
+	if !common.IsMasterNode {
+		nodeRole = "slave"
+	}
+	metrics.SetBuildInfo(common.NodeName, nodeRole, common.Version)
+	metrics.SetRuntimeProviders(metrics.RuntimeProviders{
+		ActiveConnections: func() int64 {
+			return middleware.GetStats().ActiveConnections
+		},
+		DBPoolStats: model.DBPoolStats,
+		RedisPoolStats: func() (metrics.RedisPoolStats, bool) {
+			if !common.RedisEnabled || common.RDB == nil {
+				return metrics.RedisPoolStats{}, false
+			}
+			ps := common.RDB.PoolStats()
+			return metrics.RedisPoolStats{
+				Hits:       ps.Hits,
+				Misses:     ps.Misses,
+				Timeouts:   ps.Timeouts,
+				TotalConns: ps.TotalConns,
+				IdleConns:  ps.IdleConns,
+				StaleConns: ps.StaleConns,
+			}, true
+		},
+		BatchUpdatePending:  model.PendingBatchUpdateCounts,
+		ChannelCacheSummary: model.ChannelCacheMetricsSnapshot,
+	})
+	metricsServer, err := metrics.StartServerFromEnv(metrics.Default(), func(listenErr error) {
+		common.SysError("metrics HTTP server error: " + listenErr.Error())
+	})
+	if err != nil {
+		common.SysError("failed to start metrics HTTP server: " + err.Error())
+	} else if metricsServer != nil {
+		common.SysLog("Prometheus metrics server listening on " + metricsServer.Addr())
+	}
+
+	httpServer := &http.Server{
 		Addr:    net.JoinHostPort(host, port),
 		Handler: server,
 	}
 
+	serveErrCh := make(chan error, 1)
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			common.FatalLog(common.LogText("failed to start HTTP server: %s", err.Error()))
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErrCh <- err
 		}
+		close(serveErrCh)
 	}()
 
 	time.Sleep(100 * time.Millisecond)
-
 	common.LogStartupSuccess(startTime, host, port)
 
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	sig := <-quit
-	common.SysLog(common.LogText("received signal: %v, shutting down...", sig))
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
 
-	// SSE streams may run for minutes; give them time to finish before forced exit
-	shutdownTimeout := time.Duration(common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", 120)) * time.Second
-	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
-		common.SysError(common.LogText("server forced to shutdown: %v", err))
+	select {
+	case err := <-serveErrCh:
+		if err != nil {
+			common.FatalLog(common.LogText("failed to start HTTP server: %s", err.Error()))
+		}
+		return
+	case <-sigCtx.Done():
+		common.SysLog("shutdown signal received, entering draining mode")
 	}
+
+	controller.SetDraining(true)
+
+	drainSeconds := common.GetEnvOrDefault("SHUTDOWN_DRAIN_SECONDS", 5)
+	if drainSeconds > 0 {
+		common.SysLog(fmt.Sprintf("waiting %ds for load balancer drain before closing HTTP server", drainSeconds))
+		time.Sleep(time.Duration(drainSeconds) * time.Second)
+	}
+
+	// SSE streams may run for minutes; give them time to finish before forced exit.
+	shutdownTimeoutSeconds := common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", 120)
+	if shutdownTimeoutSeconds <= 0 {
+		shutdownTimeoutSeconds = 120
+	}
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), time.Duration(shutdownTimeoutSeconds)*time.Second)
+	defer cancelShutdown()
+
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		common.SysError(common.LogText("server forced to shutdown: %v", err))
+	} else {
+		common.SysLog("HTTP server stopped cleanly")
+	}
+
 	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)
 	if common.DataExportEnabled {
 		model.SaveQuotaDataCache()
 	}
-	common.SysLog(common.LogText("server exited"))
+	if common.BatchUpdateEnabled {
+		common.SysLog("flushing pending batch updates before exit")
+		model.FlushBatchUpdates()
+	}
+	perfmetrics.FlushAll()
+
+	if metricsServer != nil {
+		metricsCtx, cancelMetrics := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = metricsServer.Shutdown(metricsCtx)
+		cancelMetrics()
+	}
+	if err := common.CloseRedis(); err != nil {
+		common.SysError("failed to close Redis client: " + err.Error())
+	}
+	common.SysLog("graceful shutdown complete")
 }
 
 func InjectUmamiAnalytics() {

@@ -6,10 +6,12 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/pkg/metrics"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -240,6 +242,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	CaptureResellerBillingUsage(relayInfo, usage)
 	if err := SettleBilling(ctx, relayInfo, quota); err != nil {
 		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
+		metrics.RecordBillingError("settle", "db_or_internal_error")
 	}
 
 	logModel := modelName
@@ -264,6 +267,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		Group:            relayInfo.UsingGroup,
 		Other:            other,
 	})
+	recordRelayPerfMetrics(ctx, relayInfo, usage.InputTokens, usage.OutputTokens, usage.InputTokenDetails.CachedTokens, customerQuota)
 }
 
 func CalcOpenRouterCacheCreateTokens(usage dto.Usage, priceData types.PriceData) int {
@@ -385,6 +389,7 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 	CaptureResellerBillingUsage(relayInfo, usage)
 	if err := SettleBilling(ctx, relayInfo, quota); err != nil {
 		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
+		metrics.RecordBillingError("settle", "db_or_internal_error")
 	}
 
 	logModel := billingModelName
@@ -410,6 +415,57 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		Other:            other,
 	})
 	relayInfo.PerformanceOutputTokens = int64(usage.CompletionTokens)
+	recordRelayPerfMetrics(ctx, relayInfo, usage.PromptTokens, usage.CompletionTokens, usage.PromptTokensDetails.CachedTokens, customerQuota)
+}
+
+func recordRelayPerfMetrics(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, promptTokens, completionTokens, cachedPromptTokens, customerQuota int) {
+	if relayInfo == nil {
+		return
+	}
+	now := time.Now()
+	hasTTFT := relayInfo.IsStream && relayInfo.HasSendResponse() && relayInfo.FirstResponseTime.After(relayInfo.StartTime)
+	var ttft time.Duration
+	if hasTTFT {
+		ttft = relayInfo.FirstResponseTime.Sub(relayInfo.StartTime)
+	}
+	genEnd := now
+	if !relayInfo.StreamEndTime.IsZero() && relayInfo.StreamEndTime.After(relayInfo.FirstResponseTime) {
+		genEnd = relayInfo.StreamEndTime
+	}
+	genTime := genEnd.Sub(relayInfo.StartTime)
+	if hasTTFT {
+		if d := genEnd.Sub(relayInfo.FirstResponseTime); d > 0 {
+			genTime = d
+		}
+	}
+	username := ""
+	channelName := ""
+	if ctx != nil {
+		ctx.Set("metrics_consumed", true)
+		ctx.Set("metrics_stream", relayInfo.IsStream)
+		username = ctx.GetString("username")
+		channelName = common.GetContextKeyString(ctx, constant.ContextKeyChannelName)
+	}
+	channelID := 0
+	if relayInfo.ChannelMeta != nil {
+		channelID = relayInfo.ChannelId
+	}
+	metrics.RecordRelayPerf(metrics.RelayPerfSample{
+		Model:              relayInfo.OriginModelName,
+		Group:              relayInfo.UsingGroup,
+		ChannelID:          channelID,
+		ChannelName:        channelName,
+		UserID:             relayInfo.UserId,
+		Username:           username,
+		IsStream:           relayInfo.IsStream,
+		HasTTFT:            hasTTFT,
+		TTFT:               ttft,
+		GenerationTime:     genTime,
+		PromptTokens:       promptTokens,
+		CompletionTokens:   completionTokens,
+		CachedPromptTokens: cachedPromptTokens,
+		QuotaConsumed:      customerQuota,
+	})
 }
 
 func PreConsumeTokenQuota(relayInfo *relaycommon.RelayInfo, quota int) error {

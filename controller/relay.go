@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/pkg/metrics"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relay"
 	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
@@ -102,6 +103,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	defer func() {
 		if newAPIError != nil {
+			c.Set("metrics_error_status", newAPIError.StatusCode)
+			c.Set("metrics_error_code", string(newAPIError.GetErrorCode()))
+			c.Set("metrics_error_class", classifyRelayErrorClass(newAPIError))
 			service.RecordRequestPolicyTermination(c, newAPIError)
 			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
 			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
@@ -251,12 +255,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		finishReply()
 
 		if newAPIError == nil {
+			metrics.RecordChannelAttempt(channel.Id, channel.Name, relayInfo.OriginModelName, "success", attempts > 0)
 			service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)
 			relayInfo.LastError = nil
 			return
 		}
 
-		newAPIError = service.NormalizeViolationFeeError(newAPIError)
+		metrics.RecordChannelAttempt(channel.Id, channel.Name, relayInfo.OriginModelName, classifyChannelAttemptResult(newAPIError), attempts > 0)
 		relayInfo.LastError = newAPIError
 
 		decision := decideRelayRetry(c, newAPIError, maxAttempts-attempts-1)
@@ -322,6 +327,68 @@ func CountClaudeTokens(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"input_tokens": inputTokens})
+}
+
+func isUpstreamRelayError(err *types.NewAPIError) bool {
+	if err == nil {
+		return false
+	}
+	switch err.GetErrorType() {
+	case types.ErrorTypeUpstreamError, types.ErrorTypeOpenAIError, types.ErrorTypeClaudeError,
+		types.ErrorTypeGeminiError, types.ErrorTypeMidjourneyError, types.ErrorTypeRerankError:
+		return true
+	}
+	switch err.GetErrorCode() {
+	case types.ErrorCodeDoRequestFailed, types.ErrorCodeReadResponseBodyFailed,
+		types.ErrorCodeBadResponseStatusCode, types.ErrorCodeBadResponse,
+		types.ErrorCodeBadResponseBody, types.ErrorCodeEmptyResponse,
+		types.ErrorCodeAwsInvokeError, types.ErrorCodeChannelResponseTimeExceeded,
+		types.ErrorCodeChannelInvalidKey, types.ErrorCodeChannelNoAvailableKey:
+		return true
+	}
+	return false
+}
+
+func classifyRelayErrorClass(err *types.NewAPIError) string {
+	if err == nil {
+		return "none"
+	}
+	if isUpstreamRelayError(err) {
+		switch {
+		case err.StatusCode == http.StatusTooManyRequests:
+			return "upstream_429"
+		case err.StatusCode >= 500 || err.GetErrorCode() == types.ErrorCodeDoRequestFailed:
+			return "upstream_5xx"
+		default:
+			return "upstream_other"
+		}
+	}
+	if err.StatusCode >= 400 && err.StatusCode < 500 {
+		return "client_4xx"
+	}
+	return "gateway_5xx"
+}
+
+func classifyChannelAttemptResult(err *types.NewAPIError) string {
+	if err == nil {
+		return "success"
+	}
+	if err.GetErrorCode() == types.ErrorCodeDoRequestFailed {
+		return "network_error"
+	}
+	if isUpstreamRelayError(err) {
+		switch {
+		case err.StatusCode == http.StatusTooManyRequests:
+			return "upstream_429"
+		case err.StatusCode >= 500:
+			return "upstream_5xx"
+		case err.StatusCode >= 400:
+			return "upstream_4xx"
+		default:
+			return "upstream_error"
+		}
+	}
+	return "gateway_error"
 }
 
 var upgrader = websocket.Upgrader{

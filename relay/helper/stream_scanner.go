@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/pkg/metrics"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -187,6 +188,37 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 			wg.Wait()
 			info.StreamEndTime = streamEndTime
+			streamStatusLabel := "interrupted"
+			if info.StreamStatus.IsNormalEnd() && !info.StreamStatus.HasErrors() {
+				streamStatusLabel = "ok"
+				logger.LogInfo(c, common.LogText("stream ended: %s", info.StreamStatus.Summary()))
+			} else {
+				if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone && !info.StreamStatus.HasErrors() {
+					streamStatusLabel = "client_gone"
+				} else if info.StreamStatus.HasErrors() {
+					streamStatusLabel = "error"
+				}
+				logger.LogError(c, common.LogText("stream ended: %s, received=%d", info.StreamStatus.Summary(), info.ReceivedResponseCount))
+			}
+			username := ""
+			if c != nil {
+				username = c.GetString("username")
+				c.Set("metrics_stream", true)
+				c.Set("metrics_stream_status", streamStatusLabel)
+				c.Set("metrics_stream_end", string(info.StreamStatus.EndReason))
+			}
+			metricsStreamLabel := streamStatusLabel
+			if metricsStreamLabel == "error" {
+				metricsStreamLabel = "interrupted"
+			}
+			metrics.RecordStreamOutcome(metrics.StreamOutcomeSample{
+				Model:     info.OriginModelName,
+				Group:     info.UsingGroup,
+				UserID:    info.UserId,
+				Username:  username,
+				Status:    metricsStreamLabel,
+				EndReason: string(info.StreamStatus.EndReason),
+			})
 		})
 	}
 	// Ensure gin.Context is not returned to Gin's pool while any stream goroutine can still use it.

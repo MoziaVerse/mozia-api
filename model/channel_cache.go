@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/pkg/metrics"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 )
@@ -123,6 +124,54 @@ func SyncChannelCache(frequency int) {
 	}
 }
 
+// ChannelCacheMetricsSnapshot captures channel counts by status and enabled
+// channel counts per (group, model) directly from the in-memory channel cache
+// without issuing any database queries.
+func ChannelCacheMetricsSnapshot() (metrics.ChannelCacheSnapshot, bool) {
+	channelSyncLock.RLock()
+	defer channelSyncLock.RUnlock()
+
+	if len(channelsIDM) == 0 && len(group2model2channels) == 0 {
+		return metrics.ChannelCacheSnapshot{}, false
+	}
+
+	statusCounts := map[string]int{
+		"enabled":         0,
+		"manual_disabled": 0,
+		"auto_disabled":   0,
+		"other":           0,
+	}
+	for _, ch := range channelsIDM {
+		if ch == nil {
+			continue
+		}
+		switch ch.Status {
+		case common.ChannelStatusEnabled:
+			statusCounts["enabled"]++
+		case common.ChannelStatusManuallyDisabled:
+			statusCounts["manual_disabled"]++
+		case common.ChannelStatusAutoDisabled:
+			statusCounts["auto_disabled"]++
+		default:
+			statusCounts["other"]++
+		}
+	}
+
+	modelHealthy := make(map[string]map[string]int, len(group2model2channels))
+	for group, models := range group2model2channels {
+		perModel := make(map[string]int, len(models))
+		for modelName, ids := range models {
+			perModel[modelName] = len(ids)
+		}
+		modelHealthy[group] = perModel
+	}
+
+	return metrics.ChannelCacheSnapshot{
+		StatusCounts:        statusCounts,
+		ModelHealthyChannel: modelHealthy,
+	}, true
+}
+
 func GetRandomSatisfiedChannel(
 	group string,
 	model string,
@@ -225,51 +274,6 @@ func GetRandomSatisfiedChannel(
 	return nil, errors.New("channel not found")
 }
 
-// GetSatisfiedChannelCandidates shares the existing protocol/plugin filters and
-// model fallback, returning all priority bands for capacity-aware routing.
-func GetSatisfiedChannelCandidates(group, modelName string, filters []dto.ChannelFilter) ([]*Channel, error) {
-	if common.MemoryCacheEnabled {
-		channelSyncLock.RLock()
-		defer channelSyncLock.RUnlock()
-		ids, _ := filterCandidateIDs(group2model2channels[group][modelName], modelName, filters)
-		if len(ids) == 0 {
-			if normalized := ratio_setting.RoutingMatchModelName(modelName); normalized != "" && normalized != modelName {
-				ids, _ = filterCandidateIDs(group2model2channels[group][normalized], modelName, filters)
-			}
-		}
-		out := make([]*Channel, 0, len(ids))
-		for _, id := range ids {
-			if ch := channelsIDM[id]; ch != nil && ch.Status == common.ChannelStatusEnabled {
-				out = append(out, ch)
-			}
-		}
-		return out, nil
-	}
-	candidates := []string{modelName}
-	if normalized := ratio_setting.RoutingMatchModelName(modelName); normalized != "" && normalized != modelName {
-		candidates = append(candidates, normalized)
-	}
-	var abilities []Ability
-	for _, name := range candidates {
-		if err := DB.Where(commonGroupCol+" = ? AND model = ? AND enabled = ?", group, name, true).Find(&abilities).Error; err != nil {
-			return nil, err
-		}
-		abilities = filterAbilitiesByConstraints(abilities, modelName, filters)
-		if len(abilities) > 0 {
-			break
-		}
-	}
-	if len(abilities) == 0 {
-		return nil, nil
-	}
-	ids := make([]int, 0, len(abilities))
-	for _, a := range abilities {
-		ids = append(ids, a.ChannelId)
-	}
-	var channels []*Channel
-	err := DB.Where("id IN ? AND status = ?", ids, common.ChannelStatusEnabled).Find(&channels).Error
-	return channels, err
-}
 func CacheGetChannel(id int) (*Channel, error) {
 	if !common.MemoryCacheEnabled {
 		return GetChannelById(id, true)
