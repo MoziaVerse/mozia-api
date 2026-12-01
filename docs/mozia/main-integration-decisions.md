@@ -451,11 +451,50 @@ Mozia 原把登录和管理操作写入用量表 `logs`（类型 7、3）。采�
 | 集成域 | main 带入基线（`185e1e51a`） | Mozia 必须保留与回归验收 |
 | --- | --- | --- |
 | 任务插件与在途任务 | 内置任务驱动插件化、供应商插件、请求插件、共享端点及 D33/D38 修复 | H3 输入与取件按 D31–D33，过期／篡改输入按 Q23 提交前拦截；H3 探针与任务提交限流按 D37；其他私有渠道按 D21/D22。成品按 Q04 取件，在途按 Q19 和 D35 使用原账收尾。 |
-| 路由与模型可用性 | 上游渠道选择、亲和回退、基础模型变体匹配（Q12）及 `strict` 绑定（Q13） | 条件路由只匹配原始请求一次（D13）；锁定目标不能被亲和、重试或供应商准入改写（D14/D15）；保留权限、资源池限额与公开模型名。 |
-| 文本、多模态与流式协议 | RelayKit、模型参数、缓存用量、流式修复、新供应商支持 | 保留流式三项契约（D24）、Claude 报错已报告用量结算（Q20）、缓存计费（D25/Q21）、DeepSeek/Kimi 多轮回放（D26）及公开模型名回包与诊断分离（D27）。 |
+| 路由与模型可用性 | 上游渠道选择、亲和回退、基础模型变体匹配（Q12）及 `strict` 绑定（Q13） | 动态供应商资源池路由（`supplier_routing`）及旧条件参数路由（`user_model_redirect`）已按业务决定（2026-11-26/27）整体移除，选路直接复用 `main` 标准行为，后续参数路由按新架构重做。 |
+| 文本、多模态与流式协议 | RelayKit、模型参数、缓存用量、流式修复、新供应商支持 | `relaykit/relayconvert` 及响应模型名重映射（`ApplyUserVisibleModel` / `ReplaceResponseModel`）已整体还原对齐 `main`；仅在 `openai` 渠道保留响应体 `cached_tokens` 归一化（D25/Q21）及 Claude 报错已报告用量结算（Q20）。 |
 | 钱包、定价与代理商结算 | 分阶表达式、文本跨组重试负余额补扣（Q14）、防重复充值兑换（D18）、套餐重置（Q16/D19） | 赠送/充值/历史来源对账与自动抵欠（D16/Q15/D17）、禁赠金购套餐（Q17/#40）、订阅回退来源约束（D20）、自带资金 Key 全链路隔离（D36）、显式任务价与代理商收益冻结（D01/D09）。 |
 | 身份、服务 API 与控制台 | 访问 JWT / 刷新 Cookie（Q07）、新版 PAT 范围与 30 天退役（Q08）、权限变更二次验证（Q11） | 标准网关权限采用 `main`（Q22/D03），专用路由接入 PAT 声明（D10/D11），备案与 OpenRouter 元数据保留（D12/Q10），`/api/sso/*` 专用服务凭据迁移（Q09/#39），租户可信 Host 与客户归属不变。 |
-| 管理界面、日志与观测 | 单前端 `web/`（Q02）、新价格与渠道界面、独立 `audit_logs`（D30）与日志导出（D28） | 按 Q22、D28–D30 验收个人/管理日志与导出、脱敏请求体隔离（D29）及 `LogTypeRequestOutcome=8` 调用分析；将配额策略、供应商管理、备案/元数据、调用分析等必须入口迁入 `web/src`。 |
-| 构建、存储与发布 | 单前端 Dockerfile、Go PGO、节点主题同步、优雅停机（D37） | 启动迁移补齐 25 张 Mozia 专用表与供应商渠道写保护（D34），修复 `Task.UpdateWithStatus` 保留结算与公开模型字段（D35），执行停机备份、三类数据库与独立日志库回归验证。 |
+| 管理界面、日志与观测 | 单前端 `web/`（Q02）、新价格与渠道界面、独立 `audit_logs`（D30）与日志导出（D28） | 按 Q22、D28–D30 验收个人/管理日志与导出、脱敏请求体隔离（D29）；`LogTypeRequestOutcome=8` 调用分析已随动态路由池一并下线（查询侧仅保留对存量 `type=8` 历史行的排除过滤）；将配额策略、备案/元数据等必须入口迁入 `web/src`。 |
+| 构建、存储与发布 | 单前端 Dockerfile、Go PGO、节点主题同步、优雅停机（D37） | 启动迁移补齐 Mozia 专用业务表（D34），修复 `Task.UpdateWithStatus` 保留结算与公开模型字段（D35），执行停机备份、三类数据库与独立日志库回归验证。 |
 
-**下一阶段执行顺序**：从当前基线切出独立集成功能分支合入 `185e1e51a`，按“数据模型与启动迁移（D34/D35）→ 认证与服务凭据（D03/Q07–Q11/D10–D12）→ 钱包、自带资金 Key 与代理商账务（Q14–Q17/D16–D20/D36）→ 选路、RelayKit 协议与日志审计（D13–D15/D23–D30/Q20–Q22）→ 视频插件、素材与探针限流（Q03–Q06/D21–D22/D31–D33/Q23/D37）→ `web/` 前端页面迁移与构建验证（Q02/D37）”分阶段推进并通过编译与测试。
+## 5. 渠道适配器与协议层收敛及后续待办记录（2026-11-26 ～ 2026-11-27）
+
+为确保上游内置渠道适配器与 `relaykit` 协议转换层尽可能与 `main` 保持零差异，仅通过新增独立适配器或插件承载私有定制，已确认并执行以下收敛与后续待办：
+
+- **已还原至 `main` 的内置渠道与协议文件**：
+  - 12 个老渠道响应写出函数（`aws`/`baidu`/`cloudflare`/`cohere`/`coze`/`dify`/`minimax`/`mokaai`/`palm`/`tencent`/`xunfei`/`zhipu`）、`claude` 渠道（`relay-claude.go`、`relay_responses.go`）、`openai` 渠道的 `adaptor.go` / `audio.go` / `relay_realtime.go` / `strip_reasoning.go`（整个 `openai` 渠道仅保留 `usage.prompt_tokens_details.cached_tokens` 与 `usage.cached_tokens` 缓存 token 归一化）、公共 `relay/channel/adapter.go`、`relay/channel/task/taskcommon/helpers.go`，以及图生图公共校验/处理文件（`relay/image_handler.go`、`relay/helper/valid_request.go`、`relaykit/dto/openai_image.go`）。
+  - `relaykit/relayconvert/` 全套协议互转器、`relaykit/dto/{channel_settings.go,openai_request.go,openai_response.go}` 及渠道 `merge_inline_system_message` 开关已 100% 还原对齐 `upstream/main`（删除过渡期 `docs/claude-protocol-backport-20260908.md` 与 `claude_compat_test.go`）。
+  - 公共出口及任务/日志侧的「响应模型名重映射」（`ApplyUserVisibleModel` / `ReplaceResponseModel` / `PublicModelName` / `applyUserVisibleModelToLog`）已全部移除，`common/gin.go`、`service/http.go`、`relay/helper/common.go`、`service/channel_select.go` 恢复与 `main` 完全一致。
+- **已下线移除模块**：
+  - 动态供应商路由池（`supplier_routing` / `supplier_resources` 全链路前后端与数据模型迁移）及配套调用分析报表（`call_analytics` / `RequestOutcome` 写入中间件）；
+  - 旧条件参数路由（`user_model_redirect` / `/api/mozia/user-model-redirect` 全套前后端、`route_condition`、`distributor.go` 选路钩子与 `stripThinkingForModelRedirect`）；
+  - 已停用的 6 个旧 Go 视频/多模态渠道及配套回退链路：`200 Globalaiopc`、`201 Mulerun`（含 `scripts/refresh_mulerun_studio.sh` 与 `common/api_type_mozia.go`，`common/api_type.go` 及 `relay.GetAdaptor` 已 100% 恢复对齐 `main`）、`202 Cool`（含素材上传未配对象存储时的 `/v1/cool/upload*` 代理回退与 `CopyChannel` 的 `material_only` 参数）、`203 SeedanceCompatible-Gen`、`205 Globalaiopc-ModelCenter`、`208 MoziaH3-VDN`（含 `vdn.go` 与 `decideTaskRetry` 特判）；
+  - `204 SeedanceCompatible-Videos`、`206 Artsapi` 与 `207 MoziaH3` 的旧 Go `TaskAdaptor`（`relay/channel/seedance/`、`relay/channel/artsapi/`、`relay/channel/moziah3/`、`relay/relay_adaptor_mozia.go`）及 `relay/relay_task.go` / `dto/video.go` 中的私有 `PublicVideoTaskResponse` 代码已整体移除（`relay/relay_task.go`、`dto/video.go` 与 `resolveNativeTaskAdaptor` 已恢复对齐 `main`），统一迁入内置 JS 任务插件 `plugins/tasks/seedance/plugin.js`、`plugins/tasks/artsapi/plugin.js` 与 `plugins/tasks/moziah3/plugin.js`；
+  - OpenRouter 模型元数据功能整体下线：已移除 `mozia-api` 侧的 `OpenRouterModelMeta` 数据模型、`/api/mozia/openrouter-model/*` 管理接口及 `/api/openrouter/models` 展示目录接口，并同步移除 `mozia-mega` 侧的页面与代理路由；`mozia-mega` 供应商备案（`/api/mozia/vendor-filing/*`）已切换为携带独立凭证 `MOZIA_MEGA_CATALOG_SERVICE_TOKEN`（`moziaMegaCatalogFetch`）；
+  - 跨仓鉴权代码迁移已完成（2026-12-01）：`matrix` 侧全部 `/api/sso/*` 调用与运维脚本已切至 `MOZIA_SSO_SERVICE_TOKEN`（Q09），`matrix` 与 `mozia-mega` 的网关管理侧调用已统一改为规范化 `Bearer nap_*` Scoped PAT 并移除已退役的 `MOZIA_API_ADMIN_ID` / `New-Api-User`（Q08）；
+  - 三类数据库启动迁移与二次重启幂等已在本地 SQLite、PostgreSQL 15、MySQL 8.0 实跑通过（覆盖空库新装、独立日志库、存量 `mozia` 表结构原地升级、D35 任务状态写回保留结算关联字段及 32 位 `users.quota` 预检拦截，并修复了 `resellers.logo/favicon` 在 MySQL 8.0 下的 `TEXT DEFAULT ''` 1101 错误与 `reseller_invitations.consumed_by_subject` 在 PostgreSQL 下的重复 `ALTER TABLE`）；
+  - 废弃旧 `PublicVideoAddress` 界面配置项（启动时仅单向回退注入 `main` 的 `TaskPublicAddress`）。
+- **视频、生图与语音插件化收口说明**：
+  - `artsapi` 与 `moziah3` 两个内置任务插件除接入标准 `/v1/videos`（`openai_video`）与 `/v1/responses`（`openai_responses`）外，直接通过 `meta.routes` 声明暴露 `POST /v1/video/generations` 与 `GET /v1/video/generations/:task_id`（扁平响应契约：MoziaH3 返回网关签名产物地址 `/v1/tasks/:id/artifacts/video/content?access=...`，ArtsAPI 返回上游直链），宿主 `router/plugin-router.go` 通过 `pluginHandoffRoutes` 优先向插件路由转交（存量 `platform="206"` / `"207"` 任务无缝兼容），不再侵入 `relay_task.go`；`seedance` 任务插件绑定 `channelTypes: [204]`，承接 `/v1/videos` 与 `/v1/responses` 及存量 `platform="204"` 任务。
+  - 自部署生图已新增内置任务插件 `plugins/tasks/qwen-image/plugin.js`（声明 `protocols: ["openai_image"]`），支持 `POST /v1/images/generations` 与 `POST /v1/images/edits`（含 `url`/`url[]` 远程图片、显式 `0`/空字符串参数保留及同步 Base64 `immediate` 直返）。
+  - 自部署语音合成已新增内置供应商插件 `plugins/tasks/matrix-tts/plugin.js`（`meta.relay` 声明 `/v1/audio/speech` + `converter: "plugin"`，覆盖 `matrix-tts-v1`、`voxcpm2`、`index-tts-v2` 请求归一化与 FastAPI 错误解包），并在 `relay/channel/openai/audio.go:OpenaiTTSHandler` 非流式写出前补齐 `Content-Length` 响应头及基于实际 `Content-Type` 的音频时长解析。
+  - 火山方舟原生列表 `GET /api/v3/contents/generations/tasks` 与删除 `DELETE /api/v3/contents/generations/tasks/:task_id`（`controller/volcengine_video.go`）：经全仓核查，`matrix`、`matrix-business`、`mozia-mega`、`matrix-reseller` 均无任何调用（仅公开文档 `volcengine-ark.mdx` 曾列出）；同时已将 `handOffVolcengineSubmit` 收紧为仅当请求的 `model` 确实绑定了启用状态的 `Artsapi (206)` 渠道时才回落 `NativeTaskAdaptor`，其余模型一律交由 `main` 内置 `doubao` 插件处理。待确认外部无客户调用列表/删除后，可整体移除 `volcengine_video.go`。
+- **后续仍待实现的插件与协议评估清单**：
+  1. **[Request Plugin] 参数条件路由与关闭思考剥离重构**：旧条件参数路由（`user_model_redirect`）与关闭思考剥离能力（原 `hide_reasoning_when_disabled`）已全部下线，后续结合 `main` 的请求处理插件（Request Plugin 的 `request` / `outbound` / `ingress` / `reply` 钩子，参考内置 `auto-reasoning`、`param-override`）及选路约束重新设计实现。
+  2. **[协议实测评估] Claude Code 调用国产模型最小补丁评估**：`relaykit` 的 Claude → OpenAI 转换已完全恢复为 `main` 标准实现；上线前针对 DeepSeek / Kimi / Qwen / GLM 等国产模型实测 Claude Code 多轮工具调用与思考历史回传（如历史 `thinking -> reasoning_content`、`tool_choice` 等字段），仅在实测确有字段缺失时按 Request Plugin、渠道参数覆盖或最小补丁处理。
+
+## 6. 发布前数据盘点与延期观察待办（先记账，稍后再议）
+
+1. **生产环境变量与配置核对（发布前必查）**
+   - 配齐新增服务凭证：`MOZIA_SSO_SERVICE_TOKEN`（网关与 `matrix` / 运营脚本同步）、`MOZIA_MEGA_CATALOG_SERVICE_TOKEN`（网关与 `mozia-mega` 同步）。
+   - 核查任务配置项：`TaskPublicAddress`（替代旧 `PublicVideoAddress`）及 `TASK_TIMEOUT_MINUTES`（未显式设置时默认已改为 4,320 分钟 / 72 小时）。
+2. **存量生产数据只读盘点与维护窗口收尾**
+   - **火山原生超期在途任务（Q03）**：只读盘点提交已超过 72 小时的未完成火山原生任务（升级启动后会被统一超时扫描退款）。
+   - **2025-02-22 ～ 2026-02-22 历史未结任务**：只读核对是否存在未结、已预扣旧任务，避免因新旧分界常量差异影响退款资格。
+   - **存量 Claude 分阶计价表达式（Q21）**：盘点省略缓存分项（`cr` / `cc` / `cc1h`）或依赖 `len` 分档阈值的模型表达式，确认按 `main` 新口径计费符合预期。
+   - **全局 Auto 缺基础倍率分组（D15）**：盘点全局 Auto 列表中是否有未配置基础倍率的分组（`main` 的 `IsUserSelectableGroup` 会过滤）。
+   - **停机切换收尾（Q19）**：停机窗口内让可完成任务自然收尾，无法接续的在途任务按原计费上下文判失败并核对单次退款幂等。
+3. **延期与观察清理项（不阻塞上线）**
+   - **火山原生列表/删除接口下线**：确认外部无客户直连调用 `GET/DELETE /api/v3/contents/generations/tasks` 后，整体移除 `controller/volcengine_video.go`。
+   - **工单闭环与历史余额评估**：生产切换并回归验收通过后关闭 [#39](https://github.com/MoziaVerse/mozia-api/issues/39) 与 [#40](https://github.com/MoziaVerse/mozia-api/issues/40)；`legacy` 历史余额是否退役按 [#41](https://github.com/MoziaVerse/mozia-api/issues/41) 后续独立只读评估，本轮保持现状。
