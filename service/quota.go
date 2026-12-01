@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
@@ -256,7 +257,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		Group:            relayInfo.UsingGroup,
 		Other:            other,
 	})
-	recordRelayPerfMetrics(ctx, relayInfo, usage.InputTokens, usage.OutputTokens, customerQuota)
+	recordRelayPerfMetrics(ctx, relayInfo, usage.InputTokens, usage.OutputTokens, usage.InputTokenDetails.CachedTokens, customerQuota)
 }
 
 func CalcOpenRouterCacheCreateTokens(usage dto.Usage, priceData types.PriceData) int {
@@ -385,13 +386,13 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		Group:            relayInfo.UsingGroup,
 		Other:            other,
 	})
-	recordRelayPerfMetrics(ctx, relayInfo, usage.PromptTokens, usage.CompletionTokens, customerQuota)
+	recordRelayPerfMetrics(ctx, relayInfo, usage.PromptTokens, usage.CompletionTokens, usage.PromptTokensDetails.CachedTokens, customerQuota)
 	gopool.Go(func() {
 		perfmetrics.RecordRelaySample(relayInfo, true, int64(usage.CompletionTokens))
 	})
 }
 
-func recordRelayPerfMetrics(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, promptTokens, completionTokens, customerQuota int) {
+func recordRelayPerfMetrics(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, promptTokens, completionTokens, cachedPromptTokens, customerQuota int) {
 	if relayInfo == nil {
 		return
 	}
@@ -412,21 +413,30 @@ func recordRelayPerfMetrics(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, 
 		}
 	}
 	username := ""
+	channelName := ""
 	if ctx != nil {
 		username = ctx.GetString("username")
+		channelName = common.GetContextKeyString(ctx, constant.ContextKeyChannelName)
+	}
+	channelID := 0
+	if relayInfo.ChannelMeta != nil {
+		channelID = relayInfo.ChannelId
 	}
 	metrics.RecordRelayPerf(metrics.RelayPerfSample{
-		Model:            relayInfo.OriginModelName,
-		Group:            relayInfo.UsingGroup,
-		UserID:           relayInfo.UserId,
-		Username:         username,
-		IsStream:         relayInfo.IsStream,
-		HasTTFT:          hasTTFT,
-		TTFT:             ttft,
-		GenerationTime:   genTime,
-		PromptTokens:     promptTokens,
-		CompletionTokens: completionTokens,
-		QuotaConsumed:    customerQuota,
+		Model:              relayInfo.OriginModelName,
+		Group:              relayInfo.UsingGroup,
+		ChannelID:          channelID,
+		ChannelName:        channelName,
+		UserID:             relayInfo.UserId,
+		Username:           username,
+		IsStream:           relayInfo.IsStream,
+		HasTTFT:            hasTTFT,
+		TTFT:               ttft,
+		GenerationTime:     genTime,
+		PromptTokens:       promptTokens,
+		CompletionTokens:   completionTokens,
+		CachedPromptTokens: cachedPromptTokens,
+		QuotaConsumed:      customerQuota,
 	})
 }
 

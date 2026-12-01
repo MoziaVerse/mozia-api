@@ -108,17 +108,20 @@ func TestRecorderEmitsRelayVIPAndRuntimeMetrics(t *testing.T) {
 		Duration:   3 * time.Second,
 	})
 	r.RecordRelayPerf(RelayPerfSample{
-		Model:            "gpt-4o",
-		Group:            "default",
-		UserID:           6218,
-		Username:         "mozia_54667f87-1f4d-",
-		IsStream:         true,
-		HasTTFT:          true,
-		TTFT:             600 * time.Millisecond,
-		GenerationTime:   2 * time.Second,
-		PromptTokens:     100,
-		CompletionTokens: 80,
-		QuotaConsumed:    5000,
+		Model:              "gpt-4o",
+		Group:              "default",
+		ChannelID:          178,
+		ChannelName:        "流能 k3",
+		UserID:             6218,
+		Username:           "mozia_54667f87-1f4d-",
+		IsStream:           true,
+		HasTTFT:            true,
+		TTFT:               600 * time.Millisecond,
+		GenerationTime:     2 * time.Second,
+		PromptTokens:       100,
+		CompletionTokens:   80,
+		CachedPromptTokens: 75,
+		QuotaConsumed:      5000,
 	})
 	r.RecordStreamOutcome(StreamOutcomeSample{
 		Model:     "gpt-4o",
@@ -179,7 +182,57 @@ func TestRecorderEmitsRelayVIPAndRuntimeMetrics(t *testing.T) {
 	require.Contains(t, byName, "mozia_payment_webhook_total")
 	require.Contains(t, byName, "mozia_relay_gateway_overhead_seconds")
 	require.Contains(t, byName, "mozia_relay_ttft_seconds")
+	require.Contains(t, byName, "mozia_channel_ttft_seconds")
 	require.Contains(t, byName, "mozia_relay_tps")
+
+	// Verify per-channel TTFT labels and refined bucket boundaries (16, 25, 40, 50, 90 included).
+	chMetric := byName["mozia_channel_ttft_seconds"].Metric[0]
+	chLabels := map[string]string{}
+	for _, lp := range chMetric.GetLabel() {
+		chLabels[lp.GetName()] = lp.GetValue()
+	}
+	assert.Equal(t, "178", chLabels["channel_id"])
+	assert.Equal(t, "流能 k3", chLabels["channel_name"])
+	assert.Equal(t, "gpt-4o", chLabels["model"])
+
+	var gotBounds []float64
+	for _, b := range chMetric.GetHistogram().GetBucket() {
+		gotBounds = append(gotBounds, b.GetUpperBound())
+	}
+	assert.Equal(t, ttftHistogramBuckets, gotBounds)
+
+	// Verify prompt_cached direction emitted on both global and VIP token counters.
+	tokValues := map[string]float64{}
+	for _, m := range byName["mozia_relay_tokens_total"].Metric {
+		for _, lp := range m.GetLabel() {
+			if lp.GetName() == "direction" {
+				tokValues[lp.GetValue()] = m.GetCounter().GetValue()
+			}
+		}
+	}
+	assert.Equal(t, 100.0, tokValues["prompt"])
+	assert.Equal(t, 75.0, tokValues["prompt_cached"])
+	assert.Equal(t, 80.0, tokValues["completion"])
+
+	vipTokValues := map[string]float64{}
+	for _, m := range byName["mozia_vip_tokens_total"].Metric {
+		for _, lp := range m.GetLabel() {
+			if lp.GetName() == "direction" {
+				vipTokValues[lp.GetValue()] = m.GetCounter().GetValue()
+			}
+		}
+	}
+	assert.Equal(t, 100.0, vipTokValues["prompt"])
+	assert.Equal(t, 75.0, vipTokValues["prompt_cached"])
+	assert.Equal(t, 80.0, vipTokValues["completion"])
+}
+
+func TestSanitizeLabelValueUTF8SafeTruncation(t *testing.T) {
+	// 18 Chinese chars = 54 bytes; truncating to 48 bytes must not split a UTF-8 rune.
+	raw := "流能高速推理专属渠道名称超长测试一二"
+	out := sanitizeLabelValue(raw, 48)
+	assert.LessOrEqual(t, len(out), 48)
+	assert.Equal(t, "流能高速推理专属渠道名称超长测试", out)
 }
 
 func TestWrapBearerAuth(t *testing.T) {

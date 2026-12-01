@@ -192,3 +192,116 @@ func TestBuildCardFiltersUnroutableAlertmanagerContainerURL(t *testing.T) {
 		t.Fatalf("expected explicit Alertmanager URL, got: %s", string(rawAM))
 	}
 }
+
+func TestBuildCardResolvedFormattingAndChannelDisplay(t *testing.T) {
+	relay := NewRelayServer(Config{EnvLabel: "prod"})
+	start := time.Date(2026, 12, 1, 15, 35, 0, 0, shanghaiLoc)
+	end := start.Add(10*time.Minute + 45*time.Second)
+
+	card := relay.BuildCard(AlertmanagerPayload{
+		Status: "resolved",
+		GroupLabels: map[string]string{
+			"model":    "moonshotai/kimi-k3",
+			"severity": "warning",
+		},
+		CommonLabels: map[string]string{
+			"model":    "moonshotai/kimi-k3",
+			"severity": "warning",
+		},
+		Alerts: []Alert{
+			{
+				Status: "resolved",
+				Labels: map[string]string{
+					"alertname": "MoziaVIPHighTTFT",
+					"severity":  "warning",
+					"customer":  "VIP-6218",
+					"user_id":   "6218",
+					"model":     "moonshotai/kimi-k3",
+				},
+				Annotations: map[string]string{
+					"summary":     "重点大客户首字延迟过高 (VIP-6218 / moonshotai/kimi-k3: 25.00s)",
+					"description": "大客户 VIP-6218 调用 moonshotai/kimi-k3 的 TTFT P95 超过 15 秒。",
+				},
+				StartsAt: start,
+				EndsAt:   end,
+			},
+			{
+				Status: "resolved",
+				Labels: map[string]string{
+					"alertname":    "MoziaChannelHighTTFT",
+					"severity":     "warning",
+					"channel_id":   "178",
+					"channel_name": "流能 k3",
+					"model":        "moonshotai/kimi-k3",
+				},
+				Annotations: map[string]string{
+					"summary":     "上游渠道首字延迟过高 (#178 流能 k3 / moonshotai/kimi-k3: 25.00s)",
+					"description": "渠道 #178 (流能 k3) 调用模型 moonshotai/kimi-k3 过去 5 分钟 TTFT P95 超过 15 秒。",
+				},
+				StartsAt: start,
+				EndsAt:   end,
+			},
+		},
+	})
+
+	if card.Header.Template != "green" {
+		t.Fatalf("expected green header for resolved card, got %s", card.Header.Template)
+	}
+	if card.Header.Title.Content != "[已恢复][prod] moonshotai/kimi-k3 (2条)" {
+		t.Fatalf("unexpected resolved title: %s", card.Header.Title.Content)
+	}
+
+	md, ok := card.Elements[0].(FeishuMarkdownElement)
+	if !ok {
+		t.Fatalf("expected first element to be FeishuMarkdownElement, got %T", card.Elements[0])
+	}
+	for _, want := range []string{
+		"**1. ✅ 已恢复 — 原告警：重点大客户首字延迟过高 (VIP-6218 / moonshotai/kimi-k3: 25.00s)** (`warning`)",
+		"- **当前状态**: 指标已回落至正常阈值以下（原告警括号内数值为恢复前末次超标采样值，非当前值）",
+		"- **原详情**: 大客户 VIP-6218 调用 moonshotai/kimi-k3 的 TTFT P95 超过 15 秒。",
+		"- **恢复时间**: 2026-12-01 15:45:45",
+		"- **持续时长**: 10分45秒",
+		"- **渠道**: `#178 流能 k3`",
+	} {
+		if !strings.Contains(md.Content, want) {
+			t.Fatalf("expected markdown to contain %q, got:\n%s", want, md.Content)
+		}
+	}
+}
+
+func TestFormatDurationCN(t *testing.T) {
+	cases := []struct {
+		d    time.Duration
+		want string
+	}{
+		{0, "0秒"},
+		{45 * time.Second, "45秒"},
+		{10 * time.Minute, "10分"},
+		{10*time.Minute + 45*time.Second, "10分45秒"},
+		{time.Hour, "1小时"},
+		{time.Hour + 5*time.Minute, "1小时5分"},
+		{time.Hour + 20*time.Second, "1小时0分20秒"},
+		{26*time.Hour + 3*time.Minute + 4*time.Second, "1天2小时3分4秒"},
+	}
+	for _, tc := range cases {
+		if got := formatDurationCN(tc.d); got != tc.want {
+			t.Errorf("formatDurationCN(%v) = %q, want %q", tc.d, got, tc.want)
+		}
+	}
+}
+
+func TestFormatChannelLabel(t *testing.T) {
+	cases := []struct {
+		id, name, want string
+	}{
+		{"178", "流能 k3", "#178 流能 k3"},
+		{"178", "", "#178"},
+		{"", "流能 k3", "流能 k3"},
+		{"", "", ""},
+	}
+	for _, tc := range cases {
+		if got := formatChannelLabel(tc.id, tc.name); got != tc.want {
+			t.Errorf("formatChannelLabel(%q, %q) = %q, want %q", tc.id, tc.name, got, tc.want)
+		}
+	}
+}

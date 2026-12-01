@@ -223,12 +223,13 @@ func (s *RelayServer) BuildCard(payload AlertmanagerPayload) FeishuCard {
 	if severity == "" && len(payload.Alerts) > 0 {
 		severity = strings.ToLower(strings.TrimSpace(payload.Alerts[0].Labels["severity"]))
 	}
-	alertName := payload.CommonLabels["alertname"]
+	alertName := firstNonEmpty(payload.CommonLabels["alertname"], payload.GroupLabels["alertname"])
 	if alertName == "" {
-		alertName = payload.GroupLabels["alertname"]
-	}
-	if alertName == "" {
-		alertName = "Mozia 监控告警"
+		if model := firstNonEmpty(payload.CommonLabels["model"], payload.GroupLabels["model"]); model != "" {
+			alertName = model
+		} else {
+			alertName = "Mozia 监控告警"
+		}
 	}
 
 	template := "blue"
@@ -266,24 +267,43 @@ func (s *RelayServer) BuildCard(payload AlertmanagerPayload) FeishuCard {
 		inst := firstNonEmpty(alert.Labels["node_name"], alert.Labels["instance"], alert.Labels["name"], "-")
 		summary := firstNonEmpty(alert.Annotations["summary"], name)
 		desc := strings.TrimSpace(alert.Annotations["description"])
+		alertStatus := strings.ToLower(strings.TrimSpace(alert.Status))
+		isResolved := alertStatus == "resolved" || (alertStatus == "" && status == "resolved")
 
-		fmt.Fprintf(&b, "**%d. %s** (`%s`)\n", i+1, summary, sev)
+		if isResolved {
+			fmt.Fprintf(&b, "**%d. ✅ 已恢复 — 原告警：%s** (`%s`)\n", i+1, summary, sev)
+			b.WriteString("- **当前状态**: 指标已回落至正常阈值以下（原告警括号内数值为恢复前末次超标采样值，非当前值）\n")
+		} else {
+			fmt.Fprintf(&b, "**%d. %s** (`%s`)\n", i+1, summary, sev)
+		}
 		fmt.Fprintf(&b, "- **规则**: `%s`  |  **目标**: `%s`\n", name, inst)
 
-		if customer := alert.Labels["customer"]; customer != "" {
-			fmt.Fprintf(&b, "- **大客户**: `%s` (ID: `%s`)\n", customer, alert.Labels["user_id"])
+		if customer := strings.TrimSpace(alert.Labels["customer"]); customer != "" {
+			fmt.Fprintf(&b, "- **大客户**: `%s` (ID: `%s`)\n", customer, strings.TrimSpace(alert.Labels["user_id"]))
 		}
-		if model := alert.Labels["model"]; model != "" {
+		if channel := formatChannelLabel(alert.Labels["channel_id"], alert.Labels["channel_name"]); channel != "" {
+			fmt.Fprintf(&b, "- **渠道**: `%s`\n", channel)
+		}
+		if model := strings.TrimSpace(alert.Labels["model"]); model != "" {
 			fmt.Fprintf(&b, "- **模型**: `%s`\n", model)
 		}
 		if desc != "" {
-			fmt.Fprintf(&b, "- **详情**: %s\n", desc)
+			if isResolved {
+				fmt.Fprintf(&b, "- **原详情**: %s\n", desc)
+			} else {
+				fmt.Fprintf(&b, "- **详情**: %s\n", desc)
+			}
 		}
 		if !alert.StartsAt.IsZero() {
 			fmt.Fprintf(&b, "- **触发时间**: %s\n", alert.StartsAt.In(shanghaiLoc).Format("2006-01-02 15:04:05"))
 		}
-		if strings.EqualFold(alert.Status, "resolved") && !alert.EndsAt.IsZero() {
+		if isResolved && !alert.EndsAt.IsZero() {
 			fmt.Fprintf(&b, "- **恢复时间**: %s\n", alert.EndsAt.In(shanghaiLoc).Format("2006-01-02 15:04:05"))
+			if !alert.StartsAt.IsZero() {
+				if duration := alert.EndsAt.Sub(alert.StartsAt); duration >= 0 {
+					fmt.Fprintf(&b, "- **持续时长**: %s\n", formatDurationCN(duration))
+				}
+			}
 		}
 	}
 
@@ -392,6 +412,50 @@ func isRoutableExternalURL(raw string) bool {
 	}
 	// Reject bare Docker container hostnames/IDs such as "c4aa4e26fefe" or "alertmanager".
 	return strings.Contains(host, ".")
+}
+
+func formatChannelLabel(channelID, channelName string) string {
+	id := strings.TrimSpace(channelID)
+	name := strings.TrimSpace(channelName)
+	switch {
+	case id != "" && name != "":
+		return "#" + id + " " + name
+	case id != "":
+		return "#" + id
+	default:
+		return name
+	}
+}
+
+func formatDurationCN(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	totalSec := int64(d.Round(time.Second) / time.Second)
+	if totalSec < 60 {
+		return fmt.Sprintf("%d秒", totalSec)
+	}
+	days := totalSec / 86400
+	rem := totalSec % 86400
+	hours := rem / 3600
+	rem %= 3600
+	minutes := rem / 60
+	seconds := rem % 60
+
+	var b strings.Builder
+	if days > 0 {
+		fmt.Fprintf(&b, "%d天", days)
+	}
+	if hours > 0 || (days > 0 && (minutes > 0 || seconds > 0)) {
+		fmt.Fprintf(&b, "%d小时", hours)
+	}
+	if minutes > 0 || ((days > 0 || hours > 0) && seconds > 0) {
+		fmt.Fprintf(&b, "%d分", minutes)
+	}
+	if seconds > 0 {
+		fmt.Fprintf(&b, "%d秒", seconds)
+	}
+	return b.String()
 }
 
 func firstNonEmpty(values ...string) string {

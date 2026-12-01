@@ -15,6 +15,13 @@ route:
       group_interval: 2m
       repeat_interval: 30m
     - matchers:
+        - alertname =~ "MoziaHighTTFT|MoziaVIPHighTTFT|MoziaChannelHighTTFT"
+      receiver: feishu-warning
+      group_by: ["model", "severity"]
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 3h
+    - matchers:
         - severity = "warning"
       receiver: feishu-warning
       group_wait: 30s
@@ -36,6 +43,14 @@ inhibit_rules:
     target_matchers:
       - severity = "warning"
     equal: ["alertname", "node_name", "model", "customer"]
+
+  # When a VIP or per-channel TTFT alert is active for a model, suppress the coarser
+  # model-wide MoziaHighTTFT alert to prevent duplicate cards for the same slowdown.
+  - source_matchers:
+      - alertname =~ "MoziaVIPHighTTFT|MoziaChannelHighTTFT"
+    target_matchers:
+      - alertname = "MoziaHighTTFT"
+    equal: ["model"]
 
 receivers:
   - name: feishu-critical

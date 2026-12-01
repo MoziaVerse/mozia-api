@@ -54,17 +54,20 @@ type RequestOutcomeSample struct {
 
 // RelayPerfSample records token throughput, latency, and quota usage on completion.
 type RelayPerfSample struct {
-	Model            string
-	Group            string
-	UserID           int
-	Username         string
-	IsStream         bool
-	HasTTFT          bool
-	TTFT             time.Duration
-	GenerationTime   time.Duration
-	PromptTokens     int
-	CompletionTokens int
-	QuotaConsumed    int
+	Model              string
+	Group              string
+	ChannelID          int
+	ChannelName        string
+	UserID             int
+	Username           string
+	IsStream           bool
+	HasTTFT            bool
+	TTFT               time.Duration
+	GenerationTime     time.Duration
+	PromptTokens       int
+	CompletionTokens   int
+	CachedPromptTokens int
+	QuotaConsumed      int
 }
 
 // StreamOutcomeSample records the terminal status of a streamed relay response.
@@ -95,6 +98,7 @@ type Recorder struct {
 	channelAttempts    *prometheus.CounterVec
 	channelAutoDisable *prometheus.CounterVec
 	ttftSeconds        *prometheus.HistogramVec
+	channelTTFTSeconds *prometheus.HistogramVec
 	tpsHistogram       *prometheus.HistogramVec
 	gatewayOverhead    *prometheus.HistogramVec
 	streamOutcomes     *prometheus.CounterVec
@@ -163,6 +167,8 @@ var (
 		[]string{"group", "model"}, nil,
 	)
 
+	ttftHistogramBuckets = []float64{0.1, 0.25, 0.5, 1, 2, 3, 5, 8, 12, 16, 20, 25, 30, 40, 50, 60, 90}
+
 	defaultRecorder = NewRecorder()
 )
 
@@ -208,8 +214,13 @@ func NewRecorder() *Recorder {
 		ttftSeconds: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "mozia_relay_ttft_seconds",
 			Help:    "Time to first token (TTFT) in seconds for streaming relay requests.",
-			Buckets: []float64{0.1, 0.25, 0.5, 1, 2, 3, 5, 8, 12, 20, 30, 60},
+			Buckets: ttftHistogramBuckets,
 		}, []string{"model", "group"}),
+		channelTTFTSeconds: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "mozia_channel_ttft_seconds",
+			Help:    "Time to first token (TTFT) in seconds grouped by upstream channel and model.",
+			Buckets: ttftHistogramBuckets,
+		}, []string{"channel_id", "channel_name", "model"}),
 		tpsHistogram: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "mozia_relay_tps",
 			Help:    "Output generation speed in completion tokens per second.",
@@ -226,7 +237,7 @@ func NewRecorder() *Recorder {
 		}, []string{"model", "group", "status", "end_reason"}),
 		tokensTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "mozia_relay_tokens_total",
-			Help: "Total prompt and completion tokens billed by model and group.",
+			Help: "Total prompt, cached prompt, and completion tokens billed by model and group.",
 		}, []string{"model", "group", "direction"}),
 		quotaConsumed: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "mozia_relay_quota_consumed_total",
@@ -248,7 +259,7 @@ func NewRecorder() *Recorder {
 		vipTTFTSeconds: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "mozia_vip_ttft_seconds",
 			Help:    "Time to first token (TTFT) in seconds for watched key customers.",
-			Buckets: []float64{0.1, 0.25, 0.5, 1, 2, 3, 5, 8, 12, 20, 30, 60},
+			Buckets: ttftHistogramBuckets,
 		}, []string{"customer", "user_id", "model"}),
 		vipTPSHistogram: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "mozia_vip_tps",
@@ -261,7 +272,7 @@ func NewRecorder() *Recorder {
 		}, []string{"customer", "user_id", "model", "status", "end_reason"}),
 		vipTokensTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "mozia_vip_tokens_total",
-			Help: "Total prompt and completion tokens for watched key customers.",
+			Help: "Total prompt, cached prompt, and completion tokens for watched key customers.",
 		}, []string{"customer", "user_id", "model", "direction"}),
 		vipQuotaConsumed: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "mozia_vip_quota_consumed_total",
@@ -278,6 +289,7 @@ func NewRecorder() *Recorder {
 		r.channelAttempts,
 		r.channelAutoDisable,
 		r.ttftSeconds,
+		r.channelTTFTSeconds,
 		r.tpsHistogram,
 		r.gatewayOverhead,
 		r.streamOutcomes,
@@ -378,17 +390,13 @@ func (r *Recorder) RecordRequestOutcome(s RequestOutcomeSample) {
 // the relay retry loop to distinguish retry rate from final user failure rate.
 func (r *Recorder) RecordChannelAttempt(channelID int, channelName, model, result string, isRetry bool) {
 	modelLabel := r.modelLimiter.Normalize(model, "unknown")
-	nameLabel := sanitizeLabelValue(channelName, 48)
-	if nameLabel == "" {
-		nameLabel = "unnamed"
-	}
 	retryLabel := "false"
 	if isRetry {
 		retryLabel = "true"
 	}
 	r.channelAttempts.WithLabelValues(
 		formatChannelID(channelID),
-		nameLabel,
+		formatChannelName(channelName),
 		modelLabel,
 		normalizeSimpleEnum(result, "unknown"),
 		retryLabel,
@@ -398,11 +406,7 @@ func (r *Recorder) RecordChannelAttempt(channelID int, channelName, model, resul
 // RecordChannelAutoDisable increments the auto-disable counter when a channel
 // is automatically banned due to upstream errors.
 func (r *Recorder) RecordChannelAutoDisable(channelID int, channelName string) {
-	nameLabel := sanitizeLabelValue(channelName, 48)
-	if nameLabel == "" {
-		nameLabel = "unnamed"
-	}
-	r.channelAutoDisable.WithLabelValues(formatChannelID(channelID), nameLabel).Inc()
+	r.channelAutoDisable.WithLabelValues(formatChannelID(channelID), formatChannelName(channelName)).Inc()
 }
 
 // RecordGatewayOverhead records the gateway's own pre-upstream latency
@@ -428,6 +432,9 @@ func (r *Recorder) RecordRelayPerf(s RelayPerfSample) {
 	if s.HasTTFT && s.TTFT >= 0 {
 		ttftSec := s.TTFT.Seconds()
 		r.ttftSeconds.WithLabelValues(modelLabel, groupLabel).Observe(ttftSec)
+		if s.ChannelID > 0 {
+			r.channelTTFTSeconds.WithLabelValues(formatChannelID(s.ChannelID), formatChannelName(s.ChannelName), modelLabel).Observe(ttftSec)
+		}
 		if isVIP {
 			r.vipTTFTSeconds.WithLabelValues(customer, userIDLabel, modelLabel).Observe(ttftSec)
 		}
@@ -447,6 +454,16 @@ func (r *Recorder) RecordRelayPerf(s RelayPerfSample) {
 		r.tokensTotal.WithLabelValues(modelLabel, groupLabel, "prompt").Add(float64(s.PromptTokens))
 		if isVIP {
 			r.vipTokensTotal.WithLabelValues(customer, userIDLabel, modelLabel, "prompt").Add(float64(s.PromptTokens))
+		}
+	}
+	if s.CachedPromptTokens > 0 {
+		cached := s.CachedPromptTokens
+		if s.PromptTokens > 0 && cached > s.PromptTokens {
+			cached = s.PromptTokens
+		}
+		r.tokensTotal.WithLabelValues(modelLabel, groupLabel, "prompt_cached").Add(float64(cached))
+		if isVIP {
+			r.vipTokensTotal.WithLabelValues(customer, userIDLabel, modelLabel, "prompt_cached").Add(float64(cached))
 		}
 	}
 	if s.CompletionTokens > 0 {

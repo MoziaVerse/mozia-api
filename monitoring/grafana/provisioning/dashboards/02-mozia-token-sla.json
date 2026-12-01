@@ -194,18 +194,29 @@
     {
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": { "defaults": { "min": 0 } },
-      "gridPos": { "h": 6, "w": 12, "x": 0, "y": 13 },
+      "gridPos": { "h": 6, "w": 8, "x": 0, "y": 13 },
       "id": 14,
       "targets": [
         { "expr": "sum by (customer, direction) (rate(mozia_vip_tokens_total{customer=~\"$customer\"}[5m]))", "legendFormat": "{{customer}} {{direction}} tok/s", "refId": "A" }
       ],
-      "title": "大客户 Token 吞吐量 (Prompt / Completion tok/s)",
+      "title": "大客户 Token 吞吐量 (Prompt / Cached / Completion tok/s)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "decimals": 1, "max": 100, "min": 0, "unit": "percent" } },
+      "gridPos": { "h": 6, "w": 8, "x": 8, "y": 13 },
+      "id": 16,
+      "targets": [
+        { "expr": "100 * ((sum by (customer, model) (rate(mozia_vip_tokens_total{customer=~\"$customer\",direction=\"prompt_cached\"}[5m])) or 0 * (sum by (customer, model) (rate(mozia_vip_tokens_total{customer=~\"$customer\",direction=\"prompt\"}[5m])) > 0)) / (sum by (customer, model) (rate(mozia_vip_tokens_total{customer=~\"$customer\",direction=\"prompt\"}[5m])) > 0))", "legendFormat": "{{customer}} / {{model}} Cache%", "refId": "A" }
+      ],
+      "title": "大客户 Prompt Cache 命中率 (%)",
       "type": "timeseries"
     },
     {
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": { "defaults": { "min": 0 } },
-      "gridPos": { "h": 6, "w": 12, "x": 12, "y": 13 },
+      "gridPos": { "h": 6, "w": 8, "x": 16, "y": 13 },
       "id": 15,
       "targets": [
         { "expr": "sum by (customer, status, end_reason) (increase(mozia_vip_stream_outcomes_total{customer=~\"$customer\",status!=\"ok\"}[15m]))", "legendFormat": "{{customer}} {{status}}/{{end_reason}}", "refId": "A" }
@@ -290,10 +301,10 @@
       "gridPos": { "h": 7, "w": 12, "x": 12, "y": 28 },
       "id": 32,
       "targets": [
-        { "expr": "100 * (sum by (model) (rate(mozia_relay_channel_attempts_total{is_retry=\"true\",model=~\"$model\"}[5m])) / clamp_min(sum by (model) (rate(mozia_relay_channel_attempts_total{is_retry=\"false\",model=~\"$model\"}[5m])), 0.0001))", "legendFormat": "渠道重试率 {{model}}", "refId": "A" },
+        { "expr": "100 * (sum by (model) (rate(mozia_relay_channel_attempts_total{is_retry=\"true\",result!=\"upstream_4xx\",model=~\"$model\"}[5m])) / clamp_min(sum by (model) (rate(mozia_relay_channel_attempts_total{is_retry=\"false\",model=~\"$model\"}[5m])), 0.0001))", "legendFormat": "渠道重试率(不含4xx) {{model}}", "refId": "A" },
         { "expr": "100 * (sum by (model) (rate(mozia_relay_requests_total{error_class=~\"upstream_.*|gateway_5xx|panic\",model=~\"$model\"}[5m])) / clamp_min(sum by (model) (rate(mozia_relay_requests_total{model=~\"$model\"}[5m])), 0.0001))", "legendFormat": "最终失败率 {{model}}", "refId": "B" }
       ],
-      "title": "渠道重试率 vs 最终返回给客户的失败率 (%)",
+      "title": "渠道重试率 (不含4xx) vs 最终返回给客户的失败率 (%)",
       "type": "timeseries"
     },
     {
@@ -335,8 +346,31 @@
       "type": "timeseries"
     },
     {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "min": 0, "unit": "s" } },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 42 },
+      "id": 36,
+      "targets": [
+        { "expr": "histogram_quantile(0.95, sum by (le, channel_id, channel_name, model) (rate(mozia_channel_ttft_seconds_bucket{model=~\"$model\"}[5m])))", "legendFormat": "P95 #{{channel_id}} {{channel_name}} / {{model}}", "refId": "A" },
+        { "expr": "histogram_quantile(0.50, sum by (le, channel_id, channel_name, model) (rate(mozia_channel_ttft_seconds_bucket{model=~\"$model\"}[5m])))", "legendFormat": "P50 #{{channel_id}} {{channel_name}} / {{model}}", "refId": "B" }
+      ],
+      "title": "各上游渠道首字延迟 TTFT (P95 / P50)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "decimals": 1, "max": 100, "min": 0, "unit": "percent" } },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 42 },
+      "id": 37,
+      "targets": [
+        { "expr": "100 * ((sum by (model) (rate(mozia_relay_tokens_total{model=~\"$model\",direction=\"prompt_cached\"}[5m])) or 0 * (sum by (model) (rate(mozia_relay_tokens_total{model=~\"$model\",direction=\"prompt\"}[5m])) > 0)) / (sum by (model) (rate(mozia_relay_tokens_total{model=~\"$model\",direction=\"prompt\"}[5m])) > 0))", "legendFormat": "Cache 命中率 {{model}}", "refId": "A" }
+      ],
+      "title": "全站各模型 Prompt Cache 命中率 (%)",
+      "type": "timeseries"
+    },
+    {
       "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 42 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 49 },
       "id": 40,
       "title": "五、流式中断、渠道冗余余量与计费账务健康",
       "type": "row"
@@ -344,7 +378,7 @@
     {
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": { "defaults": { "min": 0 } },
-      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 43 },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 50 },
       "id": 41,
       "targets": [
         { "expr": "sum by (status, end_reason) (increase(mozia_relay_stream_outcomes_total{model=~\"$model\"}[15m]))", "legendFormat": "{{status}} / {{end_reason}}", "refId": "A" }
@@ -366,7 +400,7 @@
           }
         }
       },
-      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 43 },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 50 },
       "id": 42,
       "targets": [
         { "expr": "max by (group, model) (mozia_model_healthy_channels{model=~\"$model\"})", "format": "table", "instant": true, "refId": "A" }
@@ -377,7 +411,7 @@
     {
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": { "defaults": { "min": 0 } },
-      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 43 },
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 50 },
       "id": 43,
       "targets": [
         { "expr": "sum by (stage, reason) (increase(mozia_billing_errors_total[15m]))", "legendFormat": "BillingErr {{stage}}/{{reason}}", "refId": "A" },

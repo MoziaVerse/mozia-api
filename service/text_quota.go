@@ -490,7 +490,11 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		Group:            relayInfo.UsingGroup,
 		Other:            other,
 	})
-	recordRelayPerfMetrics(ctx, relayInfo, summary.PromptTokens, summary.CompletionTokens, customerQuota)
+	totalPromptTokens := summary.PromptTokens
+	if summary.IsClaudeUsageSemantic || isLegacyClaudeDerivedOpenAIUsage(relayInfo, originUsage) {
+		totalPromptTokens += summary.CacheTokens + cacheWriteTokens
+	}
+	recordRelayPerfMetrics(ctx, relayInfo, totalPromptTokens, summary.CompletionTokens, summary.CacheTokens, customerQuota)
 	gopool.Go(func() {
 		perfmetrics.RecordRelaySample(relayInfo, true, int64(summary.CompletionTokens))
 	})

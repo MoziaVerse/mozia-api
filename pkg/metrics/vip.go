@@ -168,7 +168,14 @@ func sanitizeLabelValue(raw string, maxLen int) string {
 		return r
 	}, cleaned)
 	if maxLen > 0 && len(cleaned) > maxLen {
-		cleaned = cleaned[:maxLen]
+		var cut int
+		for i := range cleaned {
+			if i > maxLen {
+				break
+			}
+			cut = i
+		}
+		cleaned = cleaned[:cut]
 	}
 	return cleaned
 }
@@ -236,4 +243,12 @@ func formatChannelID(id int) string {
 		return "0"
 	}
 	return fmt.Sprintf("%d", id)
+}
+
+func formatChannelName(name string) string {
+	cleaned := sanitizeLabelValue(name, 48)
+	if cleaned == "" {
+		return "unnamed"
+	}
+	return cleaned
 }
