@@ -2173,3 +2173,159 @@ func TestServeTaskPluginImageProtocolDisconnectDuringSubmissionKeepsDurableSettl
 	assert.False(t, c.Writer.Written())
 	assert.Empty(t, recorder.Body.String())
 }
+
+func TestTaskPluginVideoAndNativeRoutesApplyChannelOverrides(t *testing.T) {
+	source, err := plugins.Source("artsapi")
+	require.NoError(t, err)
+	registry := pluginruntime.NewRegistry()
+	plugin, err := registry.RegisterFactory(source, pluginruntime.Options{Key: "artsapi"})
+	require.NoError(t, err)
+	generation := registry.Generation()
+	require.NotNil(t, generation)
+
+	for _, tc := range []struct {
+		name            string
+		mode            string
+		clientModel     string
+		upstreamModel   string
+		clientBody      string
+		overrides       []string
+		wantResolutions []any
+		wantFactRes     []string
+		wantErrCode     string
+		wantNoRetry     bool
+	}{
+		{
+			name:            "openai_video applies 2K override and isolates retry",
+			mode:            "openai_video",
+			clientModel:     "artsdance-2-0",
+			upstreamModel:   "MiniMax-H3",
+			clientBody:      `{"model":"artsdance-2-0","prompt":"city skyline","seconds":"5"}`,
+			overrides:       []string{`{"operations":[{"path":"resolution","mode":"set","value":"2K"}]}`, `{}`},
+			wantResolutions: []any{"2K", nil},
+			wantFactRes:     []string{"4k", "768p"},
+		},
+		{
+			name:            "openai_responses applies 1080p override",
+			mode:            "openai_responses",
+			clientModel:     "doubao/seedance-2.0",
+			upstreamModel:   "artsdance-2-0-pro-260801",
+			clientBody:      `{"model":"doubao/seedance-2.0","input":"ocean waves","duration":5}`,
+			overrides:       []string{`{"operations":[{"path":"resolution","mode":"set","value":"1080p"}]}`},
+			wantResolutions: []any{"1080p"},
+			wantFactRes:     []string{"1080p"},
+		},
+		{
+			name:            "native route applies 2K override and restores clean body on empty retry",
+			mode:            "native",
+			clientModel:     "artsdance-2-0",
+			upstreamModel:   "MiniMax-H3",
+			clientBody:      `{"model":"artsdance-2-0","prompt":"mountain sunrise","duration":5}`,
+			overrides:       []string{`{"operations":[{"path":"resolution","mode":"set","value":"2K"}]}`, `{}`},
+			wantResolutions: []any{"2K", nil},
+			wantFactRes:     []string{"4k", "768p"},
+		},
+		{
+			name:          "openai_video rejects model override",
+			mode:          "openai_video",
+			clientModel:   "artsdance-2-0",
+			upstreamModel: "MiniMax-H3",
+			clientBody:    `{"model":"artsdance-2-0","prompt":"city skyline","seconds":"5"}`,
+			overrides:     []string{`{"model":"other-model"}`},
+			wantErrCode:   "channel_param_override_invalid",
+			wantNoRetry:   true,
+		},
+		{
+			name:          "native route rejects model override",
+			mode:          "native",
+			clientModel:   "artsdance-2-0",
+			upstreamModel: "MiniMax-H3",
+			clientBody:    `{"model":"artsdance-2-0","prompt":"city skyline","duration":5}`,
+			overrides:     []string{`{"model":"other-model"}`},
+			wantErrCode:   "channel_param_override_invalid",
+			wantNoRetry:   true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			var parsedBody map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(tc.clientBody, &parsedBody))
+			routeReq := pluginruntime.RouteRequestContext{
+				Method:      http.MethodPost,
+				Body:        map[string]any{"kind": "json", "value": parsedBody},
+				BodyText:    []byte(tc.clientBody),
+				RequestBody: parsedBody,
+			}
+			c.Set("resolved_task_model", tc.clientModel)
+			c.Set("task_request", parsedBody)
+			if tc.mode == "native" {
+				routeReq.Path = "/v1/video/generations"
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/video/generations", strings.NewReader(tc.clientBody))
+				c.Request.Header.Set("Content-Type", "application/json")
+				route := pluginruntime.Route{Method: http.MethodPost, Path: "/v1/video/generations", Type: pluginruntime.RouteTypeSubmit, Decode: "createVideo", Render: "videoCreated"}
+				c.Set(pluginruntime.ContextKeyRouteRequest, routeReq)
+				c.Set(pluginruntime.ContextKeyPinnedRoute, pluginruntime.PinnedRoute{
+					Generation: generation,
+					Plugin:     plugin,
+					Route:      route,
+					Candidates: []pluginruntime.RouteBinding{{Plugin: plugin, Route: route}},
+				})
+			} else {
+				path := "/v1/videos"
+				if tc.mode == "openai_responses" {
+					path = "/v1/responses"
+				}
+				routeReq.Path = path
+				c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(tc.clientBody))
+				c.Request.Header.Set("Content-Type", "application/json")
+				c.Set(pluginruntime.ContextKeyRouteRequest, routeReq)
+				c.Set(pluginruntime.ContextKeyProtocolRequest, pluginruntime.ProtocolRequestContext{
+					RouteRequestContext: routeReq,
+					Protocol:            tc.mode,
+					Operation:           "create",
+					Model:               tc.clientModel,
+				})
+				c.Set(pluginruntime.ContextKeyPinnedEndpoint, pluginruntime.PinnedEndpoint{
+					Generation: generation,
+					Plugin:     plugin,
+					Protocol:   tc.mode,
+					Model:      tc.clientModel,
+				})
+			}
+
+			for idx, rawOverride := range tc.overrides {
+				var override map[string]any
+				require.NoError(t, common.UnmarshalJsonStr(rawOverride, &override))
+				info := &relaycommon.RelayInfo{
+					OriginModelName: tc.clientModel,
+					TaskRelayInfo:   &relaycommon.TaskRelayInfo{PublicTaskID: "task_vid_override"},
+					ChannelMeta: &relaycommon.ChannelMeta{
+						ChannelBaseUrl:    "https://ai.artsapi.com",
+						ApiKey:            "sk-test",
+						UpstreamModelName: tc.upstreamModel,
+						ParamOverride:     override,
+					},
+				}
+				adaptor := taskjsplugin.New(plugin)
+				adaptor.Init(info)
+				taskErr := adaptor.ValidateRequestAndSetAction(c, info)
+				if tc.wantErrCode != "" {
+					require.NotNil(t, taskErr)
+					assert.Equal(t, tc.wantErrCode, taskErr.Code)
+					assert.Equal(t, tc.wantNoRetry, taskErr.NoRetry)
+					return
+				}
+				require.Nil(t, taskErr)
+				bodyReader, err := adaptor.BuildRequestBody(c, info)
+				require.NoError(t, err)
+				var upstream map[string]any
+				require.NoError(t, common.DecodeJson(bodyReader, &upstream))
+				assert.Equal(t, tc.wantResolutions[idx], upstream["resolution"])
+
+				facts, err := adaptor.ExtractUsageFactsValidated(c, info)
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantFactRes[idx], facts["resolution"])
+			}
+		})
+	}
+}

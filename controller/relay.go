@@ -1015,6 +1015,11 @@ func presentTaskSubmission(c *gin.Context, outcome *taskSubmissionOutcome) {
 			view, err := service.BuildTaskPluginView(outcome.Task)
 			requestValue, _ := c.Get(pluginruntime.ContextKeyRouteRequest)
 			requestContext, _ := requestValue.(pluginruntime.RouteRequestContext)
+			if effectiveValue, exists := c.Get(pluginruntime.ContextKeyEffectiveRouteRequest); exists {
+				if effectiveContext, ok := effectiveValue.(pluginruntime.RouteRequestContext); ok {
+					requestContext = effectiveContext
+				}
+			}
 			if err == nil {
 				viewValue, valueErr := taskPluginProtocolJSONValue(view)
 				if valueErr == nil {

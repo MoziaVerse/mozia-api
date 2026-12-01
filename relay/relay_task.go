@@ -236,12 +236,16 @@ func ApplyOriginTaskAffinity(c *gin.Context, info *relaycommon.RelayInfo) *dto.T
 // 共享控制器编排负责未落库退款、最终额度预留、落库和结算。
 func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitResult, *dto.TaskError) {
 	info.InitChannelMeta(c)
-	restoreRequestBody, taskErr := applyTaskParamOverride(c, info)
-	if taskErr != nil {
-		return nil, taskErr
-	}
-	if restoreRequestBody != nil {
-		defer restoreRequestBody()
+	_, pinnedEndpoint := c.Get(jsplugin.ContextKeyPinnedEndpoint)
+	_, pinnedRoute := c.Get(jsplugin.ContextKeyPinnedRoute)
+	if !pinnedEndpoint && !pinnedRoute {
+		restoreRequestBody, taskErr := applyTaskParamOverride(c, info)
+		if taskErr != nil {
+			return nil, taskErr
+		}
+		if restoreRequestBody != nil {
+			defer restoreRequestBody()
+		}
 	}
 
 	// The attempt's late request plugins see the client body before it is

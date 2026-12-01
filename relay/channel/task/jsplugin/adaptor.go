@@ -166,22 +166,17 @@ func (a *TaskAdaptor) Init(info *relaycommon.RelayInfo)   { a.info = info }
 
 func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskError {
 	c.Set(pluginruntime.ContextKeyEffectiveImageRequest, nil)
+	c.Set(pluginruntime.ContextKeyEffectiveRouteRequest, nil)
 	if pinnedValue, exists := c.Get(pluginruntime.ContextKeyPinnedEndpoint); exists {
 		if pinned, ok := pinnedValue.(pluginruntime.PinnedEndpoint); ok && pinned.Plugin == a.plugin {
 			if protocolValue, present := c.Get(pluginruntime.ContextKeyProtocolRequest); present {
 				if protocolContext, valid := protocolValue.(pluginruntime.ProtocolRequestContext); valid {
+					var err error
+					protocolContext, err = applyProtocolParamOverride(protocolContext, info)
+					if err != nil {
+						return paramOverrideTaskError(err)
+					}
 					if pinned.Protocol == pluginruntime.ProtocolOpenAIImage {
-						var err error
-						protocolContext, err = applyImageProtocolParamOverride(protocolContext, info)
-						if err != nil {
-							taskErr := service.TaskErrorWrapperLocal(err, "channel_param_override_invalid", http.StatusBadRequest)
-							taskErr.NoRetry = true
-							if fixed, ok := relaycommon.AsParamOverrideReturnError(err); ok {
-								taskErr.Code, taskErr.Message = fixed.Code, fixed.Message
-								taskErr.StatusCode, taskErr.NoRetry = fixed.StatusCode, fixed.SkipRetry
-							}
-							return taskErr
-						}
 						c.Set(pluginruntime.ContextKeyEffectiveImageRequest, protocolContext)
 					}
 					resolvedValue, requestBodyText, callErr := a.plugin.Engine.CallPathWithMemberJSON(
@@ -196,12 +191,15 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 					if _, forbidden := resolved["renderer"]; forbidden {
 						return service.TaskErrorWrapperLocal(fmt.Errorf("decoder must not return renderer"), "plugin_request_invalid", http.StatusBadRequest)
 					}
+					effectiveRoute := protocolContext.RouteRequestContext
 					if body, present := resolved["requestBody"]; present {
+						effectiveRoute.RequestBody = body
 						c.Set("task_request", body)
+					} else {
+						c.Set("task_request", effectiveRoute.RequestBody)
 					}
-					if requestBodyText != nil {
-						c.Set(pluginruntime.ContextKeyRequestBodyText, requestBodyText)
-					}
+					c.Set(pluginruntime.ContextKeyEffectiveRouteRequest, effectiveRoute)
+					c.Set(pluginruntime.ContextKeyRequestBodyText, requestBodyText)
 					if action, valid := resolved["action"].(string); valid && strings.TrimSpace(action) != "" {
 						c.Set("task_action", action)
 						info.Action = action
@@ -212,13 +210,25 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 	}
 	// On a native path several plugins declare, the channel may have bound a
 	// plugin other than the one that prepared the request; it decodes again,
-	// as after a request plugin changed the body.
+	// as after a request plugin changed the body or when channel parameter
+	// overrides apply to the selected attempt.
 	refreshed := c.GetBool(pluginruntime.ContextKeyRequestRefreshed)
+	hasParamOverride := info != nil && info.ChannelMeta != nil && len(info.ParamOverride) > 0
+	if hasParamOverride {
+		c.Set("task_plugin_route_overridden", true)
+	}
 	if pinnedValue, exists := c.Get(pluginruntime.ContextKeyPinnedRoute); exists {
-		if pinned, ok := pinnedValue.(pluginruntime.PinnedRoute); ok && (len(pinned.Candidates) > 1 || refreshed) && pinned.Plugin == a.plugin {
+		if pinned, ok := pinnedValue.(pluginruntime.PinnedRoute); ok &&
+			(len(pinned.Candidates) > 1 || refreshed || hasParamOverride || c.GetBool("task_plugin_route_overridden")) &&
+			pinned.Plugin == a.plugin && pinned.Route.Decode != "" {
 			if requestValue, present := c.Get(pluginruntime.ContextKeyRouteRequest); present {
 				if requestContext, valid := requestValue.(pluginruntime.RouteRequestContext); valid {
 					requestContext.Params = pluginruntime.RouteParams(c.Params, pinned.Route)
+					var err error
+					requestContext, err = applyRouteParamOverride(requestContext, c.GetString("resolved_task_model"), false, info)
+					if err != nil {
+						return paramOverrideTaskError(err)
+					}
 					resolvedValue, requestBodyText, callErr := a.plugin.Engine.CallPathWithMemberJSON(
 						context.WithoutCancel(c.Request.Context()), 0, a.plugin.Meta.JSONTextMember("requestBody"),
 						"native", []string{pinned.Route.Decode}, requestContext.JSValueFor(a.plugin.Meta),
@@ -233,8 +243,10 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 					if _, forbidden := resolved["renderer"]; forbidden {
 						return service.TaskErrorWrapperLocal(fmt.Errorf("decoder must not return renderer"), "plugin_request_invalid", http.StatusBadRequest)
 					}
-					requestContext.RequestBody = resolved["requestBody"]
-					c.Set(pluginruntime.ContextKeyRouteRequest, requestContext)
+					if body, present := resolved["requestBody"]; present {
+						requestContext.RequestBody = body
+					}
+					c.Set(pluginruntime.ContextKeyEffectiveRouteRequest, requestContext)
 					c.Set("task_request", requestContext.RequestBody)
 					c.Set(pluginruntime.ContextKeyRequestBodyText, requestBodyText)
 					action := pinned.Route.Action
@@ -1861,6 +1873,11 @@ func (a *TaskAdaptor) submitContext(c *gin.Context, info *relaycommon.RelayInfo)
 		files = make([]map[string]any, 0)
 		if prepared, exists := c.Get(pluginruntime.ContextKeyRouteRequest); exists {
 			if canonical, ok := prepared.(pluginruntime.RouteRequestContext); ok {
+				routeRequest = canonical
+			}
+		}
+		if effective, exists := c.Get(pluginruntime.ContextKeyEffectiveRouteRequest); exists {
+			if canonical, ok := effective.(pluginruntime.RouteRequestContext); ok {
 				routeRequest = canonical
 			}
 		}
