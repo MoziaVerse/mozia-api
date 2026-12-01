@@ -128,7 +128,6 @@ export interface ChannelSettings {
   request_plugins?: string[]
   force_format?: boolean
   thinking_to_content?: boolean
-  hide_reasoning_when_disabled?: boolean
   proxy?: string
   pass_through_body_enabled?: boolean
   responses_websocket_enabled?: boolean
@@ -156,7 +155,6 @@ export interface ChannelOtherSettings {
   claude_beta_query?: boolean
   ollama_openai_chat?: boolean
   disable_task_polling_sleep?: boolean
-  merge_inline_system_message?: boolean
   upstream_model_update_check_enabled?: boolean
   upstream_model_update_auto_sync_enabled?: boolean
   upstream_model_update_ignored_models?: string[]

@@ -13,7 +13,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-var expectedKeys = []string{"alibaba", "doubao", "google", "hailuo", "jimeng", "kling", "sora", "sunoapi", "vertex-ai", "vidu", "xai"}
+var expectedKeys = []string{"alibaba", "artsapi", "doubao", "google", "hailuo", "jimeng", "kling", "moziah3", "seedance", "sora", "sunoapi", "vertex-ai", "vidu", "xai"}
+
+var imageOnlyPluginKeys = []string{"qwen-image"}
+
+var providerPluginKeys = []string{"matrix-tts"}
 
 // The built-in request processing plugins and the stage hooks each exports.
 var requestPluginHooks = map[string][]string{
@@ -88,6 +92,10 @@ func TestBuiltInVendorPluginsDeclareNativeRoutesAndLegacyChannelTypes(t *testing
 		{"POST", "/v1" + vertexModel, "vertex-ai", jsplugin.RouteTypeDynamic, "", "operation", false, false},
 		{"POST", "/v1beta1" + vertexModel, "vertex-ai", jsplugin.RouteTypeDynamic, "", "operation", false, false},
 		{"POST", "/vertex-ai/v1beta1" + vertexModel, "vertex-ai", jsplugin.RouteTypeDynamic, "", "operation", true, false},
+		{"POST", "/artsapi/v1/video/generations", "artsapi", jsplugin.RouteTypeSubmit, "", "videoCreated", true, false},
+		{"GET", "/artsapi/v1/video/generations/:task_id", "artsapi", jsplugin.RouteTypeQuery, "", "videoStatus", true, false},
+		{"POST", "/moziah3/v1/video/generations", "moziah3", jsplugin.RouteTypeSubmit, "", "videoCreated", true, false},
+		{"GET", "/moziah3/v1/video/generations/:task_id", "moziah3", jsplugin.RouteTypeQuery, "", "videoStatus", true, false},
 	}
 	for _, expected := range routes {
 		t.Run(expected.method+" "+expected.path, func(t *testing.T) {
@@ -141,6 +149,9 @@ func TestBuiltInVendorPluginsDeclareNativeRoutesAndLegacyChannelTypes(t *testing
 		{54, "doubao"},
 		{55, "sora"},
 		{48, "xai"},
+		{204, "seedance"},
+		{206, "artsapi"},
+		{207, "moziah3"},
 	}
 	for _, channelType := range channelTypes {
 		plugins := generation.PluginsByChannelType(channelType.value)
@@ -161,9 +172,9 @@ func TestBuiltInTaskPluginResponsesAndUsageContracts(t *testing.T) {
 			actualKeys = append(actualKeys, entry.Name())
 		}
 	}
-	// Every other directory holds a request processing plugin, which has no
-	// task part.
-	allKeys := slices.Concat(expectedKeys, slices.Collect(maps.Keys(requestPluginHooks)))
+	// Every other directory holds an image-only task plugin, provider plugin,
+	// or request processing plugin.
+	allKeys := slices.Concat(expectedKeys, imageOnlyPluginKeys, providerPluginKeys, slices.Collect(maps.Keys(requestPluginHooks)))
 	slices.Sort(allKeys)
 	assert.Equal(t, allKeys, actualKeys)
 
@@ -378,6 +389,38 @@ func TestBuiltInPluginsAddressNewAPIUpstreamOnNativeRoutes(t *testing.T) {
 			gatewaySubmit:    "/vidu/ent/v2/text2video",
 			vendorQuery:      "/ent/v2/tasks/tid/creations",
 			gatewayQuery:     "/vidu/ent/v2/tasks/tid/creations",
+		},
+		{
+			key:              "artsapi",
+			driver:           map[string]any{"action": "text_to_video", "model": "artsdance-2-0", "upstreamModel": "artsdance-2-0", "requestBody": map[string]any{"model": "artsdance-2-0", "prompt": "a cat", "duration": 5}},
+			vendorKey:        "vendor-key",
+			vendorAuthPrefix: "Bearer vendor-key",
+			vendorSubmit:     "/v1/video/generations",
+			gatewaySubmit:    "/artsapi/v1/video/generations",
+			vendorQuery:      "/v1/video/generations/tid",
+			gatewayQuery:     "/artsapi/v1/video/generations/tid",
+		},
+		{
+			key:              "moziah3",
+			driver:           map[string]any{"action": "text_to_video", "model": "minimax/minimax-h3-t2va", "upstreamModel": "minimax/minimax-h3-t2va", "requestBody": map[string]any{"model": "minimax/minimax-h3-t2va", "prompt": "a cat", "duration": 5}},
+			vendorKey:        "vendor-key",
+			vendorAuthPrefix: "Bearer vendor-key",
+			vendorSubmit:     "/v1/videos",
+			gatewaySubmit:    "/moziah3/v1/video/generations",
+			vendorQuery:      "/v1/videos/tid",
+			gatewayQuery:     "/moziah3/v1/video/generations/tid",
+			content:          "/v1/videos/tid/content",
+		},
+		{
+			key:              "seedance",
+			driver:           map[string]any{"action": "text_to_video", "model": "seedance-compatible-videos", "upstreamModel": "seedance-compatible-videos", "requestBody": map[string]any{"model": "seedance-compatible-videos", "prompt": "a cat", "duration": 5}},
+			vendorKey:        "vendor-key",
+			vendorAuthPrefix: "Bearer vendor-key",
+			vendorSubmit:     "/v1/videos",
+			gatewaySubmit:    "/v1/videos",
+			vendorQuery:      "/v1/videos/tid",
+			gatewayQuery:     "/v1/videos/tid",
+			content:          "/v1/videos/tid/content",
 		},
 	}
 	variants := []struct {

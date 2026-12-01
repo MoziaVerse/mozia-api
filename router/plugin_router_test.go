@@ -588,6 +588,10 @@ func TestBuiltInPluginRoutesAreServedBesideHostRoutes(t *testing.T) {
 		{http.MethodPost, "/jimeng/api/common/v3/submit_task_v2", "jimeng"},
 		{http.MethodPost, "/suno/fetch", "sunoapi"},
 		{http.MethodGet, "/suno/fetch/task_sample", "sunoapi"},
+		{http.MethodPost, "/artsapi/v1/video/generations", "artsapi"},
+		{http.MethodGet, "/artsapi/v1/video/generations/task_sample", "artsapi"},
+		{http.MethodPost, "/moziah3/v1/video/generations", "moziah3"},
+		{http.MethodGet, "/moziah3/v1/video/generations/task_sample", "moziah3"},
 	} {
 		recorder := performPluginRequest(outer, request.method, request.path)
 		assert.Equal(t, request.plugin, recorder.Body.String(), request.method+" "+request.path)

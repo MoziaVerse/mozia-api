@@ -176,6 +176,21 @@ func RunH3WorkerProbeOnce(ctx context.Context) {
 			probeH3Channel(ctx, ch)
 		}
 	}
+	pluginChannels, err := model.GetEnabledChannelsByTypeAndGroup(constant.ChannelTypeTaskPlugin, "")
+	if err != nil {
+		logger.LogWarn(ctx, fmt.Sprintf("h3 worker probe: list task-plugin channels failed: %v", err))
+		return
+	}
+	for _, ch := range pluginChannels {
+		if ctx.Err() != nil {
+			return
+		}
+		if !ch.GetSetting().BindsTaskPlugin("moziah3") {
+			continue
+		}
+		seen[ch.Id] = true
+		probeH3Channel(ctx, ch)
+	}
 	pruneWorkerSnapshots(seen)
 }
 
@@ -195,6 +210,9 @@ func pruneWorkerSnapshots(seen map[int]bool) {
 func probeH3Channel(ctx context.Context, ch *model.Channel) {
 	now := h3ProbeNow()
 	fetch := workerProbeRegistry[ch.Type]
+	if fetch == nil && ch.Type == constant.ChannelTypeTaskPlugin && ch.GetSetting().BindsTaskPlugin("moziah3") {
+		fetch = fetchWorkerSnapshot
+	}
 	if fetch == nil {
 		return
 	}

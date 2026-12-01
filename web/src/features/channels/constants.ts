@@ -39,15 +39,9 @@ export const CHANNEL_TYPE_SGLANG = 63
 
 export const CHANNEL_TYPES = {
   // Mozia 私有渠道（200+，不与 upstream new-api 撞号）。
-  200: 'Globalaiopc',
-  201: 'Mulerun',
-  202: 'Cool',
-  203: 'SeedanceCompatible-Gen',
   204: 'SeedanceCompatible-Videos',
-  205: 'Globalaiopc-ModelCenter',
   206: 'Artsapi',
   207: 'MoziaH3',
-  208: 'MoziaH3-VDN',
   // NewAPI default channels
   0: 'Unknown',
   1: 'OpenAI',
@@ -192,22 +186,9 @@ export const CHANNEL_PROVIDER_PRESENTATION: Partial<
   },
   62: { descriptionKey: 'Connect to self-hosted models served by vLLM' },
   63: { descriptionKey: 'Connect to self-hosted models served by SGLang' },
-  200: { descriptionKey: 'Connect to Globalaiopc video generation services' },
-  201: { descriptionKey: 'Connect to Mulerun chat and multimodal task services' },
-  202: { descriptionKey: 'Connect to Cool image and video task services' },
-  203: {
-    descriptionKey:
-      'Connect to Seedance-compatible /v1/video/generations services',
-  },
   204: { descriptionKey: 'Connect to Seedance-compatible /v1/videos services' },
-  205: {
-    descriptionKey: 'Connect to Globalaiopc Model Center video task services',
-  },
   206: { descriptionKey: 'Connect to ArtsAPI video generation services' },
   207: { descriptionKey: 'Connect to Mozia H3 worker video generation services' },
-  208: {
-    descriptionKey: 'Connect to Mozia H3 VDN worker video generation services',
-  },
 } satisfies Record<
   Exclude<keyof typeof CHANNEL_TYPES, 0 | typeof CHANNEL_TYPE_TASK_PLUGIN>,
   ChannelProviderPresentation
@@ -215,7 +196,7 @@ export const CHANNEL_PROVIDER_PRESENTATION: Partial<
 
 const CHANNEL_TYPE_DISPLAY_ORDER: number[] = [
   // Mozia 私有渠道置顶，方便创建。
-  208, 207, 201, 200, 205, 206, 202, 203, 204, 1, 14, 24, 33, 43, 3, 41, 17, 45,
+  207, 206, 204, 1, 14, 24, 33, 43, 3, 41, 17, 45,
   25, 26, 23, 48, 60, 58, 59, 61, 42, 34, 20, 4, 62, 63, 40, 27, 15, 46, 18, 31,
   35, 49, 19, 47, 37, 38, 39, 11, 8, 57, 22, 21, 44, 2, 5, 36, 50, 51, 52, 53,
   54, 55, 56,

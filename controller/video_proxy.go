@@ -3,6 +3,7 @@ package controller
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,12 +25,54 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
-	taskcommon "github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/net/http/httpguts"
 )
+
+const signedVideoURLTTL = 24 * time.Hour
+
+var (
+	errSignedVideoExpired          = errors.New("signed video url expired")
+	errSignedVideoInvalidSignature = errors.New("invalid signed video url signature")
+)
+
+func sanitizeVideoFilename(filename, taskID string) string {
+	filename = strings.TrimSpace(filename)
+	filename = strings.ReplaceAll(filename, "\\", "/")
+	filename = strings.TrimSpace(path.Base(filename))
+	if filename == "" || filename == "." || filename == ".." || filename == "/" {
+		taskID = strings.TrimSpace(taskID)
+		taskID = strings.TrimSpace(path.Base(strings.ReplaceAll(taskID, "\\", "/")))
+		if taskID == "" || taskID == "." || taskID == ".." || taskID == "/" {
+			taskID = "video"
+		}
+		return taskID + ".mp4"
+	}
+	if path.Ext(filename) == "" {
+		filename += ".mp4"
+	}
+	return filename
+}
+
+func verifySignedVideoProxy(userID int, taskID, filename string, expires int64, signature string, now time.Time) error {
+	if now.Unix() > expires {
+		return errSignedVideoExpired
+	}
+	payload := strings.Join([]string{
+		"video-download:v1",
+		strconv.Itoa(userID),
+		taskID,
+		sanitizeVideoFilename(filename, taskID),
+		strconv.FormatInt(expires, 10),
+	}, "\n")
+	expected := common.GenerateHMAC(payload)
+	if !hmac.Equal([]byte(signature), []byte(expected)) {
+		return errSignedVideoInvalidSignature
+	}
+	return nil
+}
 
 var errTaskMediaRequestRejected = errors.New("task media request rejected")
 
@@ -83,7 +127,7 @@ func verifySignedVideoProxyRequest(c *gin.Context) (int, string, bool) {
 		videoProxyError(c, http.StatusBadRequest, "invalid_request_error", "task_id is required")
 		return 0, "", false
 	}
-	filename := taskcommon.SanitizeVideoFilename(c.Param("filename"), taskID)
+	filename := sanitizeVideoFilename(c.Param("filename"), taskID)
 	userID, err := strconv.Atoi(strings.TrimSpace(c.Query("uid")))
 	if err != nil || userID <= 0 {
 		videoProxyError(c, http.StatusBadRequest, "invalid_request_error", "uid is required")
@@ -104,8 +148,8 @@ func verifySignedVideoProxyRequest(c *gin.Context) (int, string, bool) {
 		videoProxyError(c, http.StatusBadRequest, "invalid_request_error", "signature is required")
 		return 0, "", false
 	}
-	if err := taskcommon.VerifySignedVideoProxy(userID, taskID, filename, expires, signature, now); err != nil {
-		if errors.Is(err, taskcommon.ErrSignedVideoExpired) {
+	if err := verifySignedVideoProxy(userID, taskID, filename, expires, signature, now); err != nil {
+		if errors.Is(err, errSignedVideoExpired) {
 			videoProxyError(c, http.StatusForbidden, "permission_error", "Signature expired")
 		} else {
 			videoProxyError(c, http.StatusForbidden, "permission_error", "Invalid signature")
@@ -196,7 +240,7 @@ func buildNonPluginVideoContentRequest(c *gin.Context, task *model.Task) *relayc
 					Credentialless: false,
 				}
 			}
-		case constant.ChannelTypeMoziaSeedanceGen, constant.ChannelTypeMoziaSeedanceVideos, constant.ChannelTypeMoziaH3, constant.ChannelTypeMoziaH3VDN:
+		case constant.ChannelTypeMoziaSeedanceVideos, constant.ChannelTypeMoziaH3:
 			videoURL, fromChannelBase := resolveMoziaVideoContentURL(channel.Type, baseURL, task)
 			if fromChannelBase {
 				return &relaychannel.TaskContentRequest{
@@ -226,7 +270,7 @@ func buildNonPluginVideoContentRequest(c *gin.Context, task *model.Task) *relayc
 	}
 }
 
-func resolveMoziaVideoContentURL(channelType int, baseURL string, task *model.Task) (string, bool) {
+func resolveMoziaVideoContentURL(_ int, baseURL string, task *model.Task) (string, bool) {
 	if resultURL := strings.TrimSpace(task.GetResultURL()); resultURL != "" && !isTaskMediaFallbackLoop(resultURL, task.TaskID) {
 		return resultURL, false
 	}
@@ -238,11 +282,7 @@ func resolveMoziaVideoContentURL(channelType int, baseURL string, task *model.Ta
 	if !strings.HasSuffix(baseURL, "/v1") {
 		baseURL += "/v1"
 	}
-	resourcePath := "/video/generations/"
-	if channelType == constant.ChannelTypeMoziaSeedanceVideos || channelType == constant.ChannelTypeMoziaH3 || channelType == constant.ChannelTypeMoziaH3VDN {
-		resourcePath = "/videos/"
-	}
-	return baseURL + resourcePath + url.PathEscape(task.GetUpstreamTaskID()) + "/content", true
+	return baseURL + "/videos/" + url.PathEscape(task.GetUpstreamTaskID()) + "/content", true
 }
 
 func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.TaskContentRequest, attachmentFilenames ...string) error {
@@ -336,10 +376,8 @@ func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.T
 	}
 	setting := channel.GetSetting()
 	proxy := strings.TrimSpace(setting.Proxy)
-	isMoziaVideoChannel := channel.Type == constant.ChannelTypeMoziaSeedanceGen ||
-		channel.Type == constant.ChannelTypeMoziaSeedanceVideos ||
-		channel.Type == constant.ChannelTypeMoziaH3 ||
-		channel.Type == constant.ChannelTypeMoziaH3VDN
+	isMoziaVideoChannel := channel.Type == constant.ChannelTypeMoziaSeedanceVideos ||
+		channel.Type == constant.ChannelTypeMoziaH3
 	var trustedOrigin *url.URL
 	if (taskHasPluginExecution(task) || isMoziaVideoChannel) && !descriptor.Credentialless {
 		baseURL := channel.GetBaseURL()
@@ -440,7 +478,7 @@ func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.T
 			c.Writer.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{
 				"filename": attachmentFilename,
 			}))
-			c.Writer.Header().Set("Cache-Control", fmt.Sprintf("private, max-age=%d", int(taskcommon.SignedVideoURLTTL/time.Second)))
+			c.Writer.Header().Set("Cache-Control", fmt.Sprintf("private, max-age=%d", int(signedVideoURLTTL/time.Second)))
 		}
 		c.Status(resp.StatusCode)
 		c.Writer.WriteHeaderNow()
@@ -868,7 +906,7 @@ func writeTaskMediaBase64(c *gin.Context, mimeType, payload, attachmentFilename 
 		c.Writer.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{
 			"filename": attachmentFilename,
 		}))
-		c.Writer.Header().Set("Cache-Control", fmt.Sprintf("private, max-age=%d", int(taskcommon.SignedVideoURLTTL/time.Second)))
+		c.Writer.Header().Set("Cache-Control", fmt.Sprintf("private, max-age=%d", int(signedVideoURLTTL/time.Second)))
 	}
 	c.Writer.WriteHeader(http.StatusOK)
 	if c.Request.Method == http.MethodHead {

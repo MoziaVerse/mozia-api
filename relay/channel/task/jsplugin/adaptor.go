@@ -260,6 +260,11 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 		taskErr.LocalError = true
 		return taskErr
 	}
+	if a.plugin.Meta.Key == "moziah3" {
+		if taskErr := validateMoziaH3SubmitMaterials(a.submit); taskErr != nil {
+			return taskErr
+		}
+	}
 	return nil
 }
 
@@ -457,8 +462,9 @@ func (a *TaskAdaptor) BuildRequestBody(c *gin.Context, info *relaycommon.RelayIn
 		return strings.NewReader(text), nil
 	}
 	value := descriptor.Body
+	needsH3MaterialRewrite := a.plugin.Meta.Key == "moziah3" && service.GetMaterialObjectStorage() != nil
 	if descriptor.BodyText != nil {
-		if !bytes.Contains(descriptor.BodyText, []byte(`"__fileRef":`)) {
+		if !bytes.Contains(descriptor.BodyText, []byte(`"__fileRef":`)) && !needsH3MaterialRewrite {
 			return bytes.NewReader(descriptor.BodyText), nil
 		}
 		// File placeholders resolve only in the decoded value, which writes
@@ -470,6 +476,11 @@ func (a *TaskAdaptor) BuildRequestBody(c *gin.Context, info *relaycommon.RelayIn
 	inlined, err := inlineJSONFilePlaceholders(c, value)
 	if err != nil {
 		return nil, err
+	}
+	if needsH3MaterialRewrite {
+		if err := rewriteMoziaH3SubmitMaterials(inlined); err != nil {
+			return nil, err
+		}
 	}
 	body, err := common.Marshal(inlined)
 	if err != nil {

@@ -104,13 +104,15 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 	if info.OriginModelName == "" {
 		if originTask.Properties.OriginModelName != "" {
 			info.OriginModelName = originTask.Properties.OriginModelName
+		} else if originTask.Properties.UpstreamModelName != "" {
+			info.OriginModelName = originTask.Properties.UpstreamModelName
 		} else {
-			info.OriginModelName = originTask.PublicModelName()
+			var taskData map[string]any
+			_ = common.Unmarshal(originTask.Data, &taskData)
+			if m, ok := taskData["model"].(string); ok && m != "" {
+				info.OriginModelName = m
+			}
 		}
-		if info.OriginModelName == "" {
-			return service.TaskErrorWrapperLocal(errors.New("original task has no public model name"), "model_not_found", http.StatusBadRequest)
-		}
-		common.SetContextKey(c, constant.ContextKeyUserVisibleModel, originTask.PublicModelName())
 	}
 
 	// 锁定到原始任务的渠道（重试时复用同一渠道，轮换 key）
@@ -308,8 +310,11 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	//    最后回退到基础模型价格。重试可能换了插件或渠道，每次尝试都重新定价。
 	info.OriginModelName = modelName
 	info.TieredBillingSnapshot = nil
+	type taskBillingRequestProvider interface {
+		BillingRequestBody() ([]byte, error)
+	}
 	var billingBody []byte
-	if provider, ok := adaptor.(channel.TaskBillingRequestProvider); ok {
+	if provider, ok := adaptor.(taskBillingRequestProvider); ok {
 		var err error
 		billingBody, err = provider.BillingRequestBody()
 		if err != nil {
@@ -710,17 +715,6 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
 		return
 	}
 
-	// Polling has no request model: restore the public name saved at submission.
-	defer func() {
-		if taskResp != nil || len(respBody) == 0 {
-			return
-		}
-		respBody, err = common.ReplaceResponseModel(respBody, originTask.PublicModelName())
-		if err != nil {
-			taskResp = service.TaskErrorWrapper(err, "invalid_response", http.StatusBadGateway)
-		}
-	}()
-
 	isOpenAIVideoAPI := strings.HasPrefix(c.Request.RequestURI, "/v1/videos/")
 
 	// Gemini/Vertex 支持实时查询：用户 fetch 时直接从上游拉取最新状态
@@ -749,7 +743,11 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
 		return
 	}
 
-	respBody, err = publicVideoTaskResponseBody(originTask, originTask.Data)
+	// 通用 TaskDto 格式
+	respBody, err = common.Marshal(dto.TaskResponse[any]{
+		Code: "success",
+		Data: TaskModel2Dto(originTask),
+	})
 	if err != nil {
 		taskResp = service.TaskErrorWrapper(err, "marshal_response_failed", http.StatusInternalServerError)
 	}
@@ -758,7 +756,7 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
 
 // tryRealtimeFetch 尝试从上游实时拉取 Gemini/Vertex 任务状态。
 // 仅当渠道类型为 Gemini 或 Vertex 时触发；其他渠道或出错时返回 nil。
-// 当非 OpenAI Video API 时，使用最新上游响应构建统一的公开视频任务响应。
+// 当非 OpenAI Video API 时，还会构建自定义格式的响应体。
 func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 	channelModel, err := model.GetChannelById(task.ChannelId, true)
 	if err != nil {
@@ -811,9 +809,13 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 		_ = service.UpdateVideoTasks(context.Background(), task.Platform,
 			map[int][]string{task.ChannelId: {upstreamID}}, map[string]*model.Task{upstreamID: task})
 	} else {
-		applyRealtimeTaskInfo(task, ti)
-
-		// 将上游最新结果更新到 task
+		// 将上游最新状态更新到 task
+		if ti.Status != "" {
+			task.Status = status
+		}
+		if ti.Progress != "" {
+			task.Progress = ti.Progress
+		}
 		if strings.HasPrefix(ti.Url, "data:") {
 			// data: URI — kept in Data, not ResultURL
 		} else if ti.Url != "" {
@@ -833,164 +835,60 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 		return nil
 	}
 
-	respBody, _ := publicVideoTaskResponseBody(task, body)
+	// 非 OpenAI Video API: 构建自定义格式响应
+	format := detectVideoFormat(body)
+	out := map[string]any{
+		"error":    nil,
+		"format":   format,
+		"metadata": nil,
+		"status":   mapTaskStatusToSimple(task.Status),
+		"task_id":  task.TaskID,
+		"url":      task.GetResultURL(),
+	}
+	respBody, _ := common.Marshal(dto.TaskResponse[any]{
+		Code: "success",
+		Data: out,
+	})
 	return respBody
 }
 
-func applyRealtimeTaskInfo(task *model.Task, ti *relaycommon.TaskInfo) {
-	if ti.Status != "" {
-		task.Status = model.TaskStatus(ti.Status)
-	}
-	if ti.Progress != "" {
-		task.Progress = ti.Progress
-	}
-	if ti.Reason != "" || model.TaskStatus(ti.Status) == model.TaskStatusFailure {
-		task.FailReason = ti.Reason
-	}
-}
-
-func normalizePublicVideoTaskStatus(status model.TaskStatus) string {
-	switch strings.ToUpper(strings.TrimSpace(string(status))) {
-	case string(model.TaskStatusNotStart), string(model.TaskStatusSubmitted), string(model.TaskStatusQueued):
-		return "queued"
-	case string(model.TaskStatusInProgress):
-		return "running"
-	case string(model.TaskStatusSuccess):
-		return "succeeded"
-	case string(model.TaskStatusFailure):
-		return "failed"
-	case "CANCELLED", "CANCELED":
-		return "cancelled"
-	case "EXPIRED":
-		return "expired"
-	default:
-		return "unknown"
-	}
-}
-
-func publicVideoTaskProgress(status string, progress string) int {
-	switch status {
-	case "succeeded", "failed", "cancelled", "expired":
-		return 100
-	}
-	progress = strings.TrimSpace(strings.TrimSuffix(progress, "%"))
-	if progress == "" {
-		return 0
-	}
-	value, err := strconv.Atoi(progress)
-	if err != nil {
-		return 0
-	}
-	if value < 0 {
-		return 0
-	}
-	if value > 100 {
-		return 100
-	}
-	return value
-}
-
-func publicVideoTaskMetadata(data []byte, resp *dto.PublicVideoTaskResponse) {
-	if len(data) == 0 {
-		return
-	}
-	completionTokens := int(gjson.GetBytes(data, "usage.completion_tokens").Int())
-	totalTokens := int(gjson.GetBytes(data, "usage.total_tokens").Int())
-	if totalTokens == 0 {
-		totalTokens = completionTokens
-	}
-	if totalTokens > 0 {
-		resp.Usage = &dto.VideoTaskUsage{CompletionTokens: completionTokens, TotalTokens: totalTokens}
-	}
+// detectVideoFormat 从 Gemini/Vertex 原始响应中探测视频格式
+func detectVideoFormat(rawBody []byte) string {
 	var raw map[string]any
-	if err := common.Unmarshal(data, &raw); err != nil {
-		return
+	if err := common.Unmarshal(rawBody, &raw); err != nil {
+		return "mp4"
 	}
-
-	candidates := make([]map[string]any, 0, 5)
-	if taskData, ok := raw["task"].(map[string]any); ok {
-		if result, ok := taskData["result"].(map[string]any); ok {
-			candidates = append(candidates, result)
-		}
-		candidates = append(candidates, taskData)
+	respObj, ok := raw["response"].(map[string]any)
+	if !ok {
+		return "mp4"
 	}
-	if result, ok := raw["result"].(map[string]any); ok {
-		candidates = append(candidates, result)
+	vids, ok := respObj["videos"].([]any)
+	if !ok || len(vids) == 0 {
+		return "mp4"
 	}
-	if output, ok := raw["output"].(map[string]any); ok {
-		candidates = append(candidates, output)
+	v0, ok := vids[0].(map[string]any)
+	if !ok {
+		return "mp4"
 	}
-	candidates = append(candidates, raw)
-
-	for _, candidate := range candidates {
-		if resp.Resolution == "" {
-			resp.Resolution = publicVideoTaskString(candidate["resolution"])
-		}
-		if resp.Ratio == "" {
-			resp.Ratio = publicVideoTaskString(candidate["ratio"])
-			if resp.Ratio == "" {
-				resp.Ratio = publicVideoTaskString(candidate["aspect_ratio"])
-			}
-		}
-		if resp.Duration == nil {
-			if duration, ok := publicVideoTaskDuration(candidate["duration"]); ok {
-				resp.Duration = &duration
-			} else if duration, ok := publicVideoTaskDuration(candidate["seconds"]); ok {
-				resp.Duration = &duration
-			}
-		}
+	mt, ok := v0["mimeType"].(string)
+	if !ok || mt == "" || strings.Contains(mt, "mp4") {
+		return "mp4"
 	}
+	return mt
 }
 
-func publicVideoTaskString(value any) string {
-	text, _ := value.(string)
-	return strings.TrimSpace(text)
-}
-
-func publicVideoTaskDuration(value any) (float64, bool) {
-	switch value := value.(type) {
-	case float64:
-		return value, value > 0
-	case string:
-		duration, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
-		return duration, err == nil && duration > 0
+// mapTaskStatusToSimple 将内部 TaskStatus 映射为简化状态字符串
+func mapTaskStatusToSimple(status model.TaskStatus) string {
+	switch status {
+	case model.TaskStatusSuccess:
+		return "succeeded"
+	case model.TaskStatusFailure:
+		return "failed"
+	case model.TaskStatusQueued, model.TaskStatusSubmitted:
+		return "queued"
 	default:
-		return 0, false
+		return "processing"
 	}
-}
-
-func publicVideoTaskResponse(task *model.Task, metadataData []byte) *dto.PublicVideoTaskResponse {
-	status := normalizePublicVideoTaskStatus(task.Status)
-	resp := &dto.PublicVideoTaskResponse{
-		ID:        task.TaskID,
-		TaskID:    task.TaskID,
-		Object:    "video",
-		Model:     task.PublicModelName(),
-		Status:    status,
-		Progress:  publicVideoTaskProgress(status, task.Progress),
-		CreatedAt: task.CreatedAt,
-		UpdatedAt: task.UpdatedAt,
-	}
-	if status == "succeeded" && task.GetResultURL() != "" {
-		resp.Content = &dto.PublicVideoTaskContent{URL: task.GetResultURL()}
-		if task.Platform != constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeMoziaArtsapi)) {
-			if artifactURL, err := service.BuildTaskArtifactContentURL(task.TaskID, "video"); err == nil {
-				resp.Content.URL = artifactURL
-			}
-		}
-	}
-	if status == "failed" {
-		resp.Error = &dto.PublicVideoTaskFailure{
-			Code:    "task_failed",
-			Message: task.FailReason,
-		}
-	}
-	publicVideoTaskMetadata(metadataData, resp)
-	return resp
-}
-
-func publicVideoTaskResponseBody(task *model.Task, metadataData []byte) ([]byte, error) {
-	return common.MarshalNoEscapeHTML(publicVideoTaskResponse(task, metadataData))
 }
 
 func TaskModel2Dto(task *model.Task) *dto.TaskDto {

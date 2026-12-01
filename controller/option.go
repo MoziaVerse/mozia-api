@@ -106,7 +106,7 @@ func GetOptions(c *gin.Context) {
 			strings.HasSuffix(k, "secret") ||
 			strings.HasSuffix(k, "api_key") ||
 			strings.HasSuffix(k, "private_key")
-		if isSensitiveKey || (k == model.SupplierRoutingOptionKey || k == model.SupplierResourceStateKey || k == model.SupplierRoutingSettingsKey) {
+		if isSensitiveKey {
 			continue
 		}
 		options = append(options, &model.Option{
@@ -380,10 +380,6 @@ func UpdateOption(c *gin.Context) {
 	err := common.DecodeJson(c.Request.Body, &option)
 	if err != nil {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
-		return
-	}
-	if option.Key == model.SupplierRoutingOptionKey || option.Key == model.SupplierResourceStateKey || option.Key == model.SupplierRoutingSettingsKey {
-		common.ApiErrorMsg(c, "Supplier routing must use its dedicated publication endpoint")
 		return
 	}
 

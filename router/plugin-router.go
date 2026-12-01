@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,9 +66,11 @@ var defaultPluginDispatcher = &pluginRouteDispatcher{registry: jsplugin.DefaultR
 // them: GET /v1/videos/:task_id offers a task to its own plugin's query route
 // (handOffNativeTaskQuery) and the Gemini relay offers :predictLongRunning.
 var pluginHandoffRoutes = map[string]struct{}{
-	http.MethodGet + " /v1/videos/:task_id":                            {},
-	http.MethodPost + " /v1beta/models/*path":                          {},
-	http.MethodPost + " " + constant.VolcengineVideoTaskPath:           {},
+	http.MethodGet + " /v1/videos/:task_id":                               {},
+	http.MethodPost + " /v1/video/generations":                            {},
+	http.MethodGet + " /v1/video/generations/:task_id":                    {},
+	http.MethodPost + " /v1beta/models/*path":                             {},
+	http.MethodPost + " " + constant.VolcengineVideoTaskPath:              {},
 	http.MethodGet + " " + constant.VolcengineVideoTaskPath + "/:task_id": {},
 }
 
@@ -440,6 +443,16 @@ func (d *pluginRouteDispatcher) dispatch(c *gin.Context) {
 		return
 	}
 
+	var cachedStorage common.BodyStorage
+	if rawStorage, hasStorage := c.Get(common.KeyBodyStorage); hasStorage && rawStorage != nil {
+		cachedStorage, _ = rawStorage.(common.BodyStorage)
+		if cachedStorage != nil {
+			if reader, err := cachedStorage.NewReader(); err == nil {
+				c.Request.Body = reader
+			}
+		}
+	}
+
 	previousTag, hadPreviousTag := c.Get(middleware.RouteTagKey)
 	c.Set(middleware.RouteTagKey, "relay")
 	originalContext := c.Request.Context()
@@ -461,6 +474,11 @@ func (d *pluginRouteDispatcher) dispatch(c *gin.Context) {
 		return
 	}
 
+	if cachedStorage != nil {
+		if reader, err := cachedStorage.NewReader(); err == nil {
+			c.Request.Body = reader
+		}
+	}
 	c.Request = c.Request.WithContext(originalContext)
 	if hadPreviousTag {
 		c.Set(middleware.RouteTagKey, previousTag)
@@ -519,9 +537,13 @@ func (d *pluginRouteDispatcher) handOffVolcengineSubmit(c *gin.Context) {
 		Model string `json:"model"`
 	}
 	if err := common.UnmarshalBodyReusable(c, &payload); err == nil && strings.TrimSpace(payload.Model) != "" && model.DB != nil {
+		modelName := strings.TrimSpace(payload.Model)
+		artsapiChannelIDs := model.DB.Model(&model.Channel{}).
+			Select("id").
+			Where("type = ? AND status = ?", constant.ChannelTypeMoziaArtsapi, common.ChannelStatusEnabled)
 		var count int64
-		if dbErr := model.DB.Model(&model.Channel{}).
-			Where("type = ? AND status = ?", constant.ChannelTypeMoziaArtsapi, common.ChannelStatusEnabled).
+		if dbErr := model.DB.Model(&model.Ability{}).
+			Where("model = ? AND enabled = ? AND channel_id IN (?)", modelName, true, artsapiChannelIDs).
 			Count(&count).Error; dbErr == nil && count > 0 {
 			return
 		}
@@ -540,6 +562,53 @@ func (d *pluginRouteDispatcher) handOffVolcengineQuery(c *gin.Context) {
 		}
 	}
 	d.dispatch(c)
+}
+
+func (d *pluginRouteDispatcher) handOffVideoGenerationsSubmit(c *gin.Context) {
+	generation := d.registry.Generation()
+	if generation == nil || generation.RuntimeHandler() == nil {
+		return
+	}
+	var payload struct {
+		Model string `json:"model"`
+	}
+	if err := common.UnmarshalBodyReusable(c, &payload); err != nil {
+		return
+	}
+	modelName := strings.TrimSpace(payload.Model)
+	if modelName == "" {
+		return
+	}
+	for _, binding := range generation.LookupDeclaredRoutes(http.MethodPost, "/v1/video/generations") {
+		if _, _, ok := model.ResolveTaskPluginModel(generation, modelName, binding.Plugin.Meta.Models); ok {
+			d.dispatch(c)
+			return
+		}
+	}
+}
+
+func (d *pluginRouteDispatcher) handOffVideoGenerationsQuery(c *gin.Context) {
+	generation := d.registry.Generation()
+	if generation == nil || generation.RuntimeHandler() == nil || model.DB == nil {
+		return
+	}
+	task, exists, err := model.GetByTaskId(c.GetInt("id"), c.Param("task_id"))
+	if err != nil || !exists || !task.ResultRetrievable() {
+		return
+	}
+	for _, binding := range generation.LookupDeclaredRoutes(http.MethodGet, "/v1/video/generations/:task_id") {
+		meta := binding.Plugin.Meta
+		if task.Platform == constant.TaskPlatform(meta.Key) {
+			d.dispatch(c)
+			return
+		}
+		for _, channelType := range meta.ChannelTypes {
+			if channelType > 0 && task.Platform == constant.TaskPlatform(strconv.Itoa(channelType)) {
+				d.dispatch(c)
+				return
+			}
+		}
+	}
 }
 
 type gatedResponseWriter struct {

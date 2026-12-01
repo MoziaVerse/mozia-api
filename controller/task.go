@@ -260,7 +260,7 @@ func legacyVideoAvailable(task *model.Task) bool {
 	}
 	if channelType, err := strconv.Atoi(string(task.Platform)); err == nil && constant.IsMoziaVideoTaskChannel(channelType) {
 		switch channelType {
-		case constant.ChannelTypeMoziaSeedanceGen, constant.ChannelTypeMoziaSeedanceVideos, constant.ChannelTypeMoziaH3, constant.ChannelTypeMoziaH3VDN:
+		case constant.ChannelTypeMoziaSeedanceVideos, constant.ChannelTypeMoziaH3:
 			return strings.TrimSpace(task.GetResultURL()) != "" || strings.TrimSpace(task.GetUpstreamTaskID()) != ""
 		default:
 			return strings.TrimSpace(task.GetResultURL()) != ""

@@ -66,7 +66,6 @@ const CONFIGURATION_BLOCKS = {
     fields: [
       'force_format',
       'thinking_to_content',
-      'hide_reasoning_when_disabled',
       'pass_through_body_enabled',
       'responses_websocket_enabled',
       'ollama_openai_chat',
@@ -94,7 +93,6 @@ const CONFIGURATION_BLOCKS = {
       'http2_connection_shards',
       'tls_insecure_skip_verify',
       'disable_task_polling_sleep',
-      'merge_inline_system_message',
     ],
   },
   upstreamModelDetection: {
@@ -174,7 +172,6 @@ export function getChannelConfigurationState(
     requestProcessing: Boolean(
       (values.type === 1 && values.force_format) ||
       values.thinking_to_content ||
-      values.hide_reasoning_when_disabled ||
       (values.type !== CHANNEL_TYPE_ADVANCED_CUSTOM &&
         values.pass_through_body_enabled) ||
       ((supportsResponsesWebSocket(values.type) ||
@@ -200,8 +197,7 @@ export function getChannelConfigurationState(
       (values.http_protocol && values.http_protocol !== 'auto') ||
       (values.http2_connection_shards ?? 1) > 1 ||
       values.tls_insecure_skip_verify ||
-      values.disable_task_polling_sleep ||
-      values.merge_inline_system_message
+      values.disable_task_polling_sleep
     ),
     upstreamModelDetection:
       (MODEL_FETCHABLE_TYPES.has(values.type) ||

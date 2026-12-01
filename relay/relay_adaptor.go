@@ -50,10 +50,6 @@ import (
 )
 
 func GetAdaptor(apiType int) channel.Adaptor {
-	// Mozia 私有渠道见 relay_adaptor_mozia.go；命中则直接返回，不进入 upstream switch。
-	if a := GetMoziaAdaptor(apiType); a != nil {
-		return a
-	}
 	switch apiType {
 	case constant.APITypeAli:
 		return &ali.Adaptor{}
@@ -156,9 +152,12 @@ var taskPluginKeys = map[constant.TaskPlatform]string{
 	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeVolcEngine)):  "doubao",
 	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeGemini)):      "google",
 	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeMiniMax)):     "hailuo",
-	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeSora)):        "sora",
-	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeOpenAI)):      "sora",
-	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeVertexAi)):    "vertex-ai",
+	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeSora)):         "sora",
+	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeOpenAI)):       "sora",
+	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeVertexAi)):            "vertex-ai",
+	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeMoziaSeedanceVideos)): "seedance",
+	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeMoziaArtsapi)):        "artsapi",
+	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeMoziaH3)):             "moziah3",
 }
 
 func ResolveTaskPluginForPlatform(generation *pluginruntime.RoutingGeneration, platform constant.TaskPlatform) (*pluginruntime.LoadedPlugin, bool) {
@@ -176,11 +175,6 @@ func ResolveTaskPluginForPlatform(generation *pluginruntime.RoutingGeneration, p
 func resolveNativeTaskAdaptor(platform constant.TaskPlatform) channel.TaskAdaptor {
 	if platform == constant.TaskPlatformVolcengineVideo {
 		return &taskdoubao.NativeTaskAdaptor{}
-	}
-	if channelType, err := strconv.ParseInt(string(platform), 10, 64); err == nil {
-		if a := GetMoziaTaskAdaptor(int(channelType)); a != nil {
-			return a
-		}
 	}
 	return nil
 }

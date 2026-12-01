@@ -3,7 +3,9 @@ package router
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -16,6 +18,8 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/plugins"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -74,51 +78,48 @@ func TestVideoTaskFetchWithDistribution(t *testing.T) {
 		Data:       []byte(`{"status":"queued"}`),
 	}
 	require.NoError(t, db.Create(&task).Error)
-	for _, route := range []string{"/v1/video/generations/:task_id", "/v1/videos/:task_id"} {
-		for _, tc := range []struct {
-			name, allowedModel, specificChannel, errorText string
-			userID, status                                 int
-		}{
-			{name: "owner", userID: 42, status: http.StatusOK},
-			{name: "allowed model", userID: 42, allowedModel: "public/h3", status: http.StatusOK},
-			{name: "other user", userID: 99, status: http.StatusBadRequest, errorText: "task_not_exist"},
-			{name: "blocked model", userID: 42, allowedModel: "other-model", status: http.StatusForbidden},
-			{name: "selected channel has no keys", userID: 42, specificChannel: "2", status: http.StatusInternalServerError, errorText: "no keys available"},
-		} {
-			t.Run(route+"/"+tc.name, func(t *testing.T) {
-				r := gin.New()
-				r.GET(route, func(c *gin.Context) {
-					c.Set("id", tc.userID)
-					if tc.allowedModel != "" {
-						common.SetContextKey(c, constant.ContextKeyTokenModelLimitEnabled, true)
-						common.SetContextKey(c, constant.ContextKeyTokenModelLimit, map[string]bool{tc.allowedModel: true})
-					}
-					if tc.specificChannel != "" {
-						channelID, err := strconv.Atoi(tc.specificChannel)
-						require.NoError(t, err)
-						service.GetChannelConstraints(c).AddPin(dto.ChannelPin{
-							ChannelId: channelID,
-							Source:    dto.PinSourceToken,
-							Rank:      dto.PinRankToken,
-							RetryMode: dto.PinRetrySingleAttempt,
-						})
-					}
-				}, middleware.Distribute(), controller.RelayTaskFetch)
-				response := httptest.NewRecorder()
-				path := route[:len(route)-len(":task_id")] + task.TaskID
-				r.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
-				require.Equal(t, tc.status, response.Code, response.Body.String())
-				if tc.status == http.StatusOK {
-					var result struct{ ID, Model, Status string }
-					require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
-					assert.Equal(t, task.TaskID, result.ID)
-					assert.Equal(t, "public/h3", result.Model)
-					assert.Equal(t, "queued", result.Status)
-				} else if tc.errorText != "" {
-					assert.Contains(t, response.Body.String(), tc.errorText)
+	for _, tc := range []struct {
+		name, allowedModel, specificChannel, errorText string
+		userID, status                                 int
+	}{
+		{name: "owner", userID: 42, status: http.StatusOK},
+		{name: "allowed model", userID: 42, allowedModel: "public/h3", status: http.StatusOK},
+		{name: "other user", userID: 99, status: http.StatusBadRequest, errorText: "task_not_exist"},
+		{name: "blocked model", userID: 42, allowedModel: "other-model", status: http.StatusForbidden},
+		{name: "selected channel has no keys", userID: 42, specificChannel: "2", status: http.StatusInternalServerError, errorText: "no keys available"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := gin.New()
+			r.GET("/v1/videos/:task_id", func(c *gin.Context) {
+				c.Set("id", tc.userID)
+				if tc.allowedModel != "" {
+					common.SetContextKey(c, constant.ContextKeyTokenModelLimitEnabled, true)
+					common.SetContextKey(c, constant.ContextKeyTokenModelLimit, map[string]bool{tc.allowedModel: true})
 				}
-			})
-		}
+				if tc.specificChannel != "" {
+					channelID, err := strconv.Atoi(tc.specificChannel)
+					require.NoError(t, err)
+					service.GetChannelConstraints(c).AddPin(dto.ChannelPin{
+						ChannelId: channelID,
+						Source:    dto.PinSourceToken,
+						Rank:      dto.PinRankToken,
+						RetryMode: dto.PinRetrySingleAttempt,
+					})
+				}
+			}, middleware.Distribute(), controller.RelayTaskFetch)
+			response := httptest.NewRecorder()
+			r.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/v1/videos/"+task.TaskID, nil))
+			require.Equal(t, tc.status, response.Code, response.Body.String())
+			if tc.status == http.StatusOK {
+				var result struct{ ID, Model, Status string }
+				require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+				assert.Equal(t, task.TaskID, result.ID)
+				assert.Equal(t, "public/h3", result.Model)
+				assert.Equal(t, "queued", result.Status)
+			} else if tc.errorText != "" {
+				assert.Contains(t, response.Body.String(), tc.errorText)
+			}
+		})
 	}
 }
 
@@ -352,4 +353,194 @@ func TestGetOpenAIVideoRouteHandsNativeXAITaskToPluginQuery(t *testing.T) {
 			assert.NotContains(t, recorder.Body.String(), "xai-private-1")
 		})
 	}
+}
+
+func TestVideoGenerationsPluginRoutesAndLegacyFlatContract(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(
+		&model.Channel{}, &model.Ability{}, &model.Task{}, &model.Log{}, &model.Model{},
+		&model.Reseller{}, &model.ResellerCustomer{}, &model.UserSSO{}, &model.MoziaModelQuotaPolicy{},
+		&model.MoziaWalletReservation{}, &model.MoziaWalletTransaction{}, &model.UserSubscription{},
+	))
+	oldLogDB, oldCache, oldRedis, oldBatch := model.LOG_DB, common.MemoryCacheEnabled, common.RedisEnabled, common.BatchUpdateEnabled
+	oldPrices := ratio_setting.ModelPrice2JSONString()
+	oldServerAddress := system_setting.ServerAddress
+	model.LOG_DB, common.MemoryCacheEnabled, common.RedisEnabled, common.BatchUpdateEnabled = model.DB, false, false, false
+	system_setting.ServerAddress = "https://gateway.example"
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"doubao/seedance-2.0-fast":0,"minimax/minimax-h3-t2va":0}`))
+	t.Cleanup(func() {
+		model.LOG_DB, common.MemoryCacheEnabled, common.RedisEnabled, common.BatchUpdateEnabled = oldLogDB, oldCache, oldRedis, oldBatch
+		system_setting.ServerAddress = oldServerAddress
+		_ = ratio_setting.UpdateModelPriceByJSONString(oldPrices)
+	})
+	service.InitHttpClient()
+
+	require.NoError(t, model.DB.Create(&model.User{Id: 95, Username: "video-gen-owner", AffCode: "aff95", Status: common.UserStatusEnabled, Group: "default", Quota: 100000}).Error)
+	require.NoError(t, model.DB.Create(&model.User{Id: 96, Username: "video-gen-other", AffCode: "aff96", Status: common.UserStatusEnabled, Group: "default", Quota: 100000}).Error)
+	require.NoError(t, model.DB.Create(&model.Token{UserId: 95, Key: "videogenowner", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true, Group: "default"}).Error)
+	require.NoError(t, model.DB.Create(&model.Token{UserId: 95, Key: "videogenblocked", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true, Group: "default", ModelLimitsEnabled: true, ModelLimits: "unrelated-model"}).Error)
+	require.NoError(t, model.DB.Create(&model.Token{UserId: 96, Key: "videogenother", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true, Group: "default"}).Error)
+
+	artsUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v1/video/generations", r.URL.Path)
+		assert.Equal(t, "Bearer arts-secret", r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"cgt-arts-1","status":"pending"}`))
+	}))
+	defer artsUpstream.Close()
+
+	h3Upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v1/videos", r.URL.Path)
+		assert.Equal(t, "Bearer h3-secret", r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"h3-job-1","status":"queued"}`))
+	}))
+	defer h3Upstream.Close()
+
+	artsBase, artsMap := artsUpstream.URL, `{"doubao/seedance-2.0-fast":"artsdance-2-0-fast-260801"}`
+	artsChannel := model.Channel{
+		Id: 206, Type: constant.ChannelTypeMoziaArtsapi, Key: "arts-secret",
+		BaseURL: &artsBase, ModelMapping: &artsMap, Models: "doubao/seedance-2.0-fast",
+		Group: "default", Status: common.ChannelStatusEnabled,
+	}
+	require.NoError(t, model.DB.Create(&artsChannel).Error)
+	require.NoError(t, artsChannel.AddAbilities(model.DB))
+
+	h3Base := h3Upstream.URL
+	h3Channel := model.Channel{
+		Id: 207, Type: constant.ChannelTypeMoziaH3, Key: "h3-secret",
+		BaseURL: &h3Base, Models: "minimax/minimax-h3-t2va",
+		Group: "default", Status: common.ChannelStatusEnabled,
+	}
+	require.NoError(t, model.DB.Create(&h3Channel).Error)
+	require.NoError(t, h3Channel.AddAbilities(model.DB))
+
+	// Pre-upgrade legacy DB tasks (Platform = "206" and "207")
+	legacyH3 := &model.Task{
+		TaskID: "task_legacy_h3", UserId: 95, ChannelId: 207,
+		Platform:   constant.TaskPlatform("207"),
+		Status:     model.TaskStatusSuccess,
+		Progress:   "30%",
+		CreatedAt:  100,
+		UpdatedAt:  200,
+		Properties: model.Properties{OriginModelName: "minimax/minimax-h3-t2va", UpstreamModelName: "MiniMax/MiniMax-H3"},
+	}
+	legacyH3.SetData(map[string]any{
+		"ratio":  "16:9",
+		"usage":  map[string]any{"completion_tokens": 68361, "total_tokens": 68361},
+		"result": map[string]any{"duration": 5.5, "resolution": "720p"},
+	})
+	require.NoError(t, model.DB.Create(legacyH3).Error)
+
+	legacyArts := &model.Task{
+		TaskID: "task_legacy_arts", UserId: 95, ChannelId: 206,
+		Platform:   constant.TaskPlatform("206"),
+		Status:     model.TaskStatusSuccess,
+		CreatedAt:  110,
+		UpdatedAt:  210,
+		Properties: model.Properties{OriginModelName: "doubao/seedance-2.0-fast", UpstreamModelName: "artsdance-2-0-fast-260801"},
+	}
+	legacyArts.SetData(map[string]any{
+		"status": "succeeded",
+		"result": map[string]any{"data": []any{map[string]any{"url": "https://upstream.example/video.mp4?token=secret"}}},
+	})
+	require.NoError(t, model.DB.Create(legacyArts).Error)
+
+	engine := gin.New()
+	SetVideoRouter(engine)
+	SetTaskPluginProtocolRouter(engine)
+	registry := jsplugin.NewRegistry()
+	for _, key := range []string{"artsapi", "moziah3"} {
+		source, err := plugins.Source(key)
+		require.NoError(t, err)
+		_, err = registry.RegisterFactory(source, jsplugin.Options{Key: key})
+		require.NoError(t, err)
+	}
+	require.NoError(t, registry.SetGenerationPreparer(newPluginGenerationBuilder(engine.Routes(), nil, productionPluginRouteHandlers).prepare))
+	require.Empty(t, registry.RoutingErrors())
+	require.Empty(t, registry.Generation().SkippedRoutes())
+	previousRegistry := defaultPluginDispatcher.registry
+	defaultPluginDispatcher.registry = registry
+	t.Cleanup(func() { defaultPluginDispatcher.registry = previousRegistry })
+	engine.NoRoute((&pluginRouteDispatcher{registry: registry}).dispatch, controller.RelayNotFound)
+
+	// 1. Submit via POST /v1/video/generations for both Artsapi (custom alias) and MoziaH3
+	for _, submitCase := range []struct {
+		model string
+		body  string
+	}{
+		{"doubao/seedance-2.0-fast", `{"model":"doubao/seedance-2.0-fast","prompt":"a cabin","duration":5,"size":"16:9"}`},
+		{"minimax/minimax-h3-t2va", `{"model":"minimax/minimax-h3-t2va","prompt":"ocean waves","duration":5}`},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/video/generations", strings.NewReader(submitCase.body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer sk-videogenowner")
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+		var created map[string]any
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &created))
+		assert.NotEmpty(t, created["id"])
+		assert.Equal(t, created["id"], created["task_id"])
+		assert.Equal(t, "video", created["object"])
+		assert.Equal(t, "queued", created["status"])
+		assert.Equal(t, submitCase.model, created["model"])
+	}
+
+	// 2. Query GET /v1/video/generations/:task_id for H3 -> flat PublicVideoTaskResponse with signed gateway artifact URL
+	recH3 := httptest.NewRecorder()
+	reqH3 := httptest.NewRequest(http.MethodGet, "/v1/video/generations/task_legacy_h3", nil)
+	reqH3.Header.Set("Authorization", "Bearer sk-videogenowner")
+	engine.ServeHTTP(recH3, reqH3)
+	require.Equal(t, http.StatusOK, recH3.Code, recH3.Body.String())
+
+	var flatH3 map[string]any
+	require.NoError(t, common.Unmarshal(recH3.Body.Bytes(), &flatH3))
+	assert.Equal(t, "task_legacy_h3", flatH3["id"])
+	assert.Equal(t, "task_legacy_h3", flatH3["task_id"])
+	assert.Equal(t, "video", flatH3["object"])
+	assert.Equal(t, "minimax/minimax-h3-t2va", flatH3["model"])
+	assert.Equal(t, "succeeded", flatH3["status"])
+	assert.Equal(t, float64(100), flatH3["progress"])
+	assert.Equal(t, "720p", flatH3["resolution"])
+	assert.Equal(t, "16:9", flatH3["ratio"])
+	assert.Equal(t, 5.5, flatH3["duration"])
+	assert.NotContains(t, flatH3, "user_id")
+	assert.NotContains(t, flatH3, "channel_id")
+	contentH3, ok := flatH3["content"].(map[string]any)
+	require.True(t, ok)
+	signedURL, err := url.Parse(contentH3["url"].(string))
+	require.NoError(t, err)
+	assert.Equal(t, "/v1/tasks/task_legacy_h3/artifacts/video/content", signedURL.Path)
+	assert.NotEmpty(t, signedURL.Query().Get("access"))
+
+	// 3. Query GET /v1/video/generations/:task_id for ArtsAPI -> raw provider URL preserved
+	recArts := httptest.NewRecorder()
+	reqArts := httptest.NewRequest(http.MethodGet, "/v1/video/generations/task_legacy_arts", nil)
+	reqArts.Header.Set("Authorization", "Bearer sk-videogenowner")
+	engine.ServeHTTP(recArts, reqArts)
+	require.Equal(t, http.StatusOK, recArts.Code, recArts.Body.String())
+
+	var flatArts map[string]any
+	require.NoError(t, common.Unmarshal(recArts.Body.Bytes(), &flatArts))
+	assert.Equal(t, "doubao/seedance-2.0-fast", flatArts["model"])
+	assert.Equal(t, "succeeded", flatArts["status"])
+	contentArts, ok := flatArts["content"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "https://upstream.example/video.mp4?token=secret", contentArts["url"])
+
+	// 4. Token model limit & other-user isolation on GET /v1/video/generations/:task_id
+	recBlocked := httptest.NewRecorder()
+	reqBlocked := httptest.NewRequest(http.MethodGet, "/v1/video/generations/task_legacy_h3", nil)
+	reqBlocked.Header.Set("Authorization", "Bearer sk-videogenblocked")
+	engine.ServeHTTP(recBlocked, reqBlocked)
+	assert.Equal(t, http.StatusForbidden, recBlocked.Code, recBlocked.Body.String())
+
+	recOther := httptest.NewRecorder()
+	reqOther := httptest.NewRequest(http.MethodGet, "/v1/video/generations/task_legacy_h3", nil)
+	reqOther.Header.Set("Authorization", "Bearer sk-videogenother")
+	engine.ServeHTTP(recOther, reqOther)
+	assert.Equal(t, http.StatusBadRequest, recOther.Code, recOther.Body.String())
+	assert.Contains(t, recOther.Body.String(), "task_not_exist")
 }

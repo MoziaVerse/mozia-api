@@ -2,11 +2,13 @@ package model
 
 import (
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 )
 
@@ -114,7 +116,7 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 	}
 
 	var channels []Channel
-	err := DB.Select("id", "type", "models", "model_mapping").
+	err := DB.Select("id", "type", "models", "model_mapping", "setting").
 		Where("status = ?", common.ChannelStatusEnabled).
 		Find(&channels).Error
 	if err != nil {
@@ -125,18 +127,20 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 	drafts := make(map[string]*taskAliasDraft)
 	for i := range channels {
 		channel := &channels[i]
-		mappingJSON := channel.GetModelMapping()
-		if mappingJSON == "" || mappingJSON == "{}" {
-			continue
-		}
-		modelMap := make(map[string]string)
-		if err := common.UnmarshalJsonStr(mappingJSON, &modelMap); err != nil {
-			common.SysError(common.LogText("task alias view: channel %d model_mapping: %s", channel.Id, err.Error()))
-			continue
-		}
-		inModels := make(map[string]struct{})
-		for _, modelName := range channel.GetModels() {
+		exposedList := channel.GetModels()
+		inModels := make(map[string]struct{}, len(exposedList))
+		for _, modelName := range exposedList {
 			inModels[modelName] = struct{}{}
+		}
+		var modelMap map[string]string
+		mappingJSON := channel.GetModelMapping()
+		if mappingJSON != "" && mappingJSON != "{}" {
+			parsedMap := make(map[string]string)
+			if err := common.UnmarshalJsonStr(mappingJSON, &parsedMap); err != nil {
+				common.SysError(common.LogText("task alias view: channel %d model_mapping: %s", channel.Id, err.Error()))
+				continue
+			}
+			modelMap = parsedMap
 		}
 		for alias, mapped := range modelMap {
 			if mapped == "" {
@@ -168,6 +172,78 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 				drafts[fold] = draft
 			}
 			draft.spellings = append(draft.spellings, alias)
+			declareds := draft.byPlugin[plugin.Meta.Key]
+			if declareds == nil {
+				declareds = make(map[string]struct{})
+				draft.byPlugin[plugin.Meta.Key] = declareds
+			}
+			declareds[declared] = struct{}{}
+		}
+
+		// Dedicated video task channels (Artsapi 206, MoziaH3 207, or task-plugin
+		// channels bound to them) allow operators to expose arbitrary model IDs in
+		// channel.Models without hardcoding every endpoint name in plugin.js.
+		dedicatedKey := ""
+		switch channel.Type {
+		case constant.ChannelTypeMoziaArtsapi:
+			dedicatedKey = "artsapi"
+		case constant.ChannelTypeMoziaH3:
+			dedicatedKey = "moziah3"
+		case constant.ChannelTypeTaskPlugin:
+			setting := channel.GetSetting()
+			switch {
+			case setting.BindsTaskPlugin("artsapi") && !setting.BindsTaskPlugin("moziah3"):
+				dedicatedKey = "artsapi"
+			case setting.BindsTaskPlugin("moziah3") && !setting.BindsTaskPlugin("artsapi"):
+				dedicatedKey = "moziah3"
+			}
+		}
+		if dedicatedKey == "" || generation == nil {
+			continue
+		}
+		plugin, ok := generation.Get(dedicatedKey)
+		if !ok || len(plugin.Meta.Models) == 0 {
+			continue
+		}
+		for _, exposed := range exposedList {
+			exposed = strings.TrimSpace(exposed)
+			if exposed == "" {
+				continue
+			}
+			if _, alreadyDeclared := generation.CanonicalModel(exposed); alreadyDeclared {
+				continue
+			}
+			fold := jsplugin.ASCIIFold(exposed)
+			if existing := drafts[fold]; existing != nil {
+				if _, alreadyForPlugin := existing.byPlugin[plugin.Meta.Key]; alreadyForPlugin {
+					continue
+				}
+			}
+			declared := plugin.Meta.Models[0]
+			tail := exposed
+			if len(modelMap) > 0 {
+				if mappedTail, cyclic := followChannelModelMapping(modelMap, exposed); !cyclic && mappedTail != "" {
+					tail = mappedTail
+					if canon, found := generation.CanonicalModel(mappedTail); found && slices.Contains(plugin.Meta.Models, canon) {
+						declared = canon
+					}
+				}
+			}
+			if dedicatedKey == "moziah3" {
+				lowerHint := strings.ToLower(exposed + " " + tail)
+				switch {
+				case strings.Contains(lowerHint, "ref2va") && slices.Contains(plugin.Meta.Models, "minimax/minimax-h3-ref2va"):
+					declared = "minimax/minimax-h3-ref2va"
+				case strings.Contains(lowerHint, "fl2va") && slices.Contains(plugin.Meta.Models, "minimax/minimax-h3-fl2va"):
+					declared = "minimax/minimax-h3-fl2va"
+				}
+			}
+			draft := drafts[fold]
+			if draft == nil {
+				draft = &taskAliasDraft{byPlugin: make(map[string]map[string]struct{})}
+				drafts[fold] = draft
+			}
+			draft.spellings = append(draft.spellings, exposed)
 			declareds := draft.byPlugin[plugin.Meta.Key]
 			if declareds == nil {
 				declareds = make(map[string]struct{})

@@ -89,7 +89,6 @@ func InitOptionMap() {
 	common.OptionMap["SystemName"] = common.SystemName
 	common.OptionMap["Logo"] = common.Logo
 	common.OptionMap["ServerAddress"] = ""
-	common.OptionMap["PublicVideoAddress"] = system_setting.PublicVideoAddress
 	common.OptionMap["TaskPublicAddress"] = system_setting.TaskPublicAddress
 	common.OptionMap["WorkerUrl"] = system_setting.WorkerUrl
 	common.OptionMap["WorkerValidKey"] = system_setting.WorkerValidKey
@@ -660,7 +659,6 @@ func updateOptionMap(key string, value string) (err error) {
 	case "ServerAddress":
 		system_setting.ServerAddress = value
 	case "PublicVideoAddress":
-		system_setting.PublicVideoAddress = value
 		if system_setting.TaskPublicAddress == "" {
 			system_setting.TaskPublicAddress = value
 		}

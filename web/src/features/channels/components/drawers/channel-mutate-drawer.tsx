@@ -336,7 +336,6 @@ const SENSITIVE_FORM_FIELDS = [
   'azure_responses_version',
   'force_format',
   'thinking_to_content',
-  'hide_reasoning_when_disabled',
   'proxy',
   'http_protocol',
   'http2_connection_shards',
@@ -354,7 +353,6 @@ const SENSITIVE_FORM_FIELDS = [
   'claude_beta_query',
   'ollama_openai_chat',
   'disable_task_polling_sleep',
-  'merge_inline_system_message',
   'upstream_model_update_check_enabled',
   'upstream_model_update_auto_sync_enabled',
   'upstream_model_update_ignored_models',
@@ -2055,105 +2053,53 @@ export function ChannelMutateDrawer({
   )
 
   const thinkingFields = (
-    <>
-      <FormField
-        control={form.control}
-        name='thinking_to_content'
-        render={({ field }) => (
-          <FormItem className='flex items-center justify-between px-4 py-3'>
-            <div className='space-y-0.5'>
-              <FormLabel>{t('Thinking to Content')}</FormLabel>
-              <FormDescription>
-                {t('Convert reasoning_content to <think> tag in content')}
-              </FormDescription>
-            </div>
-            <FormControl>
-              <Switch
-                disabled={sensitiveLocked}
-                checked={field.value}
-                onCheckedChange={field.onChange}
-              />
-            </FormControl>
-          </FormItem>
-        )}
-      />
-      <FormField
-        control={form.control}
-        name='hide_reasoning_when_disabled'
-        render={({ field }) => (
-          <FormItem className='flex items-center justify-between px-4 py-3'>
-            <div className='space-y-0.5'>
-              <FormLabel>{t('Hide Reasoning When Disabled')}</FormLabel>
-              <FormDescription>
-                {t(
-                  'Strip reasoning_content from responses when the client sends reasoning_effort=none or thinking.type=disabled but the upstream still returns it'
-                )}
-              </FormDescription>
-            </div>
-            <FormControl>
-              <Switch
-                disabled={sensitiveLocked}
-                checked={field.value}
-                onCheckedChange={field.onChange}
-              />
-            </FormControl>
-          </FormItem>
-        )}
-      />
-    </>
+    <FormField
+      control={form.control}
+      name='thinking_to_content'
+      render={({ field }) => (
+        <FormItem className='flex items-center justify-between px-4 py-3'>
+          <div className='space-y-0.5'>
+            <FormLabel>{t('Thinking to Content')}</FormLabel>
+            <FormDescription>
+              {t('Convert reasoning_content to <think> tag in content')}
+            </FormDescription>
+          </div>
+          <FormControl>
+            <Switch
+              disabled={sensitiveLocked}
+              checked={field.value}
+              onCheckedChange={field.onChange}
+            />
+          </FormControl>
+        </FormItem>
+      )}
+    />
   )
 
   const taskPollingFields = (
-    <>
-      <FormField
-        control={form.control}
-        name='disable_task_polling_sleep'
-        render={({ field }) => (
-          <FormItem className='flex items-center justify-between px-4 py-3'>
-            <div className='space-y-0.5'>
-              <FormLabel>{t('Skip async task polling delay')}</FormLabel>
-              <FormDescription>
-                {t(
-                  'Do not wait one second between polling async tasks for this channel'
-                )}
-              </FormDescription>
-            </div>
-            <FormControl>
-              <Switch
-                disabled={sensitiveLocked}
-                checked={field.value}
-                onCheckedChange={field.onChange}
-              />
-            </FormControl>
-          </FormItem>
-        )}
-      />
-      <FormField
-        control={form.control}
-        name='merge_inline_system_message'
-        render={({ field }) => (
-          <FormItem className='flex items-center justify-between px-4 py-3'>
-            <div className='space-y-0.5'>
-              <FormLabel>
-                {t('Merge mid-conversation system messages')}
-              </FormLabel>
-              <FormDescription>
-                {t(
-                  'Merge role=system messages inside messages into the leading system message. Enable only for upstreams that require system to be the first message.'
-                )}
-              </FormDescription>
-            </div>
-            <FormControl>
-              <Switch
-                disabled={sensitiveLocked}
-                checked={field.value}
-                onCheckedChange={field.onChange}
-              />
-            </FormControl>
-          </FormItem>
-        )}
-      />
-    </>
+    <FormField
+      control={form.control}
+      name='disable_task_polling_sleep'
+      render={({ field }) => (
+        <FormItem className='flex items-center justify-between px-4 py-3'>
+          <div className='space-y-0.5'>
+            <FormLabel>{t('Skip async task polling delay')}</FormLabel>
+            <FormDescription>
+              {t(
+                'Do not wait one second between polling async tasks for this channel'
+              )}
+            </FormDescription>
+          </div>
+          <FormControl>
+            <Switch
+              disabled={sensitiveLocked}
+              checked={field.value}
+              onCheckedChange={field.onChange}
+            />
+          </FormControl>
+        </FormItem>
+      )}
+    />
   )
 
   const formatFields = currentType === 1 && (

@@ -1515,6 +1515,9 @@ func renderTaskPluginQuery(
 	presenterContext := requestContext.JSValue()
 	artifacts := map[string]any{}
 	if !multiple {
+		if originModel := strings.TrimSpace(tasksByID[taskIDs[0]].Properties.OriginModelName); originModel != "" {
+			presenterContext["model"] = originModel
+		}
 		projected, projectErr := taskjsplugin.RendererArtifacts(pinned.Plugin, tasksByID[taskIDs[0]], service.BuildTaskArtifactContentURL)
 		if projectErr != nil {
 			logger.LogWarn(c, common.LogText("task_plugin subsystem=query event=artifacts_unavailable generation=%d plugin=%q err=%q", generation, pinned.Plugin.Meta.Key, projectErr.Error()))
@@ -1642,9 +1645,9 @@ func RespondTaskPluginError(c *gin.Context, taskErr *dto.TaskError) bool {
 		return false
 	}
 	sanitized := sanitizedTaskPluginError(taskErr.StatusCode, taskErr.Message)
-	if requestplugin.Stopped(taskErr) {
-		// A request plugin's stop keeps its code and message, as on chat
-		// routes.
+	if requestplugin.Stopped(taskErr) || taskErr.Code == "material_url_expired" || taskErr.Code == "invalid_material_url" {
+		// A request plugin's stop and platform material validation errors keep
+		// their explicit code and message across native and protocol routes.
 		sanitized.Code, sanitized.Message, sanitized.Retryable = taskErr.Code, taskErr.Message, false
 	}
 	requestID := c.GetString(common.RequestIdKey)
