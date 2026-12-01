@@ -27,8 +27,8 @@ func (r *sqlDDLRecorder) LogMode(gormlogger.LogLevel) gormlogger.Interface {
 	return r
 }
 
-func (r *sqlDDLRecorder) Info(context.Context, string, ...any) {}
-func (r *sqlDDLRecorder) Warn(context.Context, string, ...any) {}
+func (r *sqlDDLRecorder) Info(context.Context, string, ...any)  {}
+func (r *sqlDDLRecorder) Warn(context.Context, string, ...any)  {}
 func (r *sqlDDLRecorder) Error(context.Context, string, ...any) {}
 
 func (r *sqlDDLRecorder) Trace(_ context.Context, _ time.Time, fc func() (sql string, rowsAffected int64), _ error) {
@@ -329,10 +329,10 @@ func TestExternalDatabaseMigrationAndUpgrade(t *testing.T) {
 					")").Error)
 			}
 
-			require.NoError(t, seedDB.AutoMigrate(&MoziaWalletBalance{}, &Task{}, &Reseller{}, &ResellerDomain{}))
+			require.NoError(t, seedDB.AutoMigrate(&MoziaWalletBalance{}, &Task{}, &Reseller{}, &ResellerDomain{}, &Channel{}))
 			require.NoError(t, seedDB.Exec(
 				"INSERT INTO users (username, password, quota, used_quota, aff_code) VALUES (?, ?, ?, ?, ?)",
-				"mozia_u1", "hashed", 130000, 20000, "AFF001",
+				"mozia_u1", "hashed", 145000, 20000, "AFF001",
 			).Error)
 			require.NoError(t, seedDB.Create(&MoziaWalletBalance{
 				UserId: 1, Source: MoziaWalletSourcePaid, Balance: 100000,
@@ -340,13 +340,19 @@ func TestExternalDatabaseMigrationAndUpgrade(t *testing.T) {
 			require.NoError(t, seedDB.Create(&MoziaWalletBalance{
 				UserId: 1, Source: MoziaWalletSourceGift, Balance: 30000,
 			}).Error)
+			require.NoError(t, seedDB.Create(&MoziaWalletBalance{
+				UserId: 1, Source: "legacy", Balance: 15000,
+			}).Error)
+			require.NoError(t, seedDB.Create(&Channel{
+				Name: "legacy-artsapi", Type: 206, Status: 1, Models: "doubao-seedance-1-5-pro", Group: "default",
+			}).Error)
 			require.NoError(t, seedDB.Exec(
 				"INSERT INTO tokens (user_id, "+commonKeyCol+", status, name, remain_quota, self_funded, model_limits) VALUES (?, ?, ?, ?, ?, ?, ?)",
 				1, "1234567890abcdef1234567890abcdef1234567890abcdef", 1, "pack-h3", 50000, true, "minimax/minimax-h3-t2va",
 			).Error)
 			require.NoError(t, seedDB.Exec(
 				"INSERT INTO mozia_wallet_reservations (request_id, user_id, model_name, status, pre_consumed_quota, actual_quota, gift_quota, paid_quota, legacy_quota, consume_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-				"req-legacy-1", 1, "minimax/minimax-h3-t2va", MoziaWalletReservationReserved, 10000, 0, 0, 10000, 0, MoziaQuotaPolicyConsumePaidFirst,
+				"req-legacy-1", 1, "minimax/minimax-h3-t2va", MoziaWalletReservationReserved, 14000, 0, 0, 10000, 4000, MoziaQuotaPolicyConsumePaidFirst,
 			).Error)
 
 			require.NoError(t, InitDB())
@@ -355,11 +361,30 @@ func TestExternalDatabaseMigrationAndUpgrade(t *testing.T) {
 			defer sqlUpgraded.Close()
 			require.NoError(t, InitLogDB())
 
-			// Verify pre-existing balances, reservation unpaid_quota default, and self-funded token survived
+			// Verify pre-existing balances, legacy->gift migration, reservation unpaid_quota default, and self-funded token survived
 			var upgradedRes MoziaWalletReservation
 			require.NoError(t, DB.Where("request_id = ?", "req-legacy-1").First(&upgradedRes).Error)
 			assert.Equal(t, 10000, upgradedRes.PaidQuota)
+			assert.Equal(t, 4000, upgradedRes.GiftQuota)
+			assert.Equal(t, 0, upgradedRes.LegacyQuota)
 			assert.Equal(t, 0, upgradedRes.UnpaidQuota)
+
+			var giftBal MoziaWalletBalance
+			require.NoError(t, DB.Where("user_id = ? AND source = ?", 1, MoziaWalletSourceGift).First(&giftBal).Error)
+			assert.Equal(t, 45000, giftBal.Balance)
+
+			// Verify gradual legacy task channel migration (206 -> 61 artsapi) and idempotency on real DB
+			migRes1, err := MigrateLegacyMoziaTaskPluginChannels(nil, false)
+			require.NoError(t, err)
+			assert.Equal(t, 1, migRes1.MigratedCount)
+			migRes2, err := MigrateLegacyMoziaTaskPluginChannels(nil, false)
+			require.NoError(t, err)
+			assert.Equal(t, 0, migRes2.MigratedCount)
+			var migratedCh Channel
+			require.NoError(t, DB.Where("name = ?", "legacy-artsapi").First(&migratedCh).Error)
+			assert.Equal(t, 61, migratedCh.Type)
+			assert.Equal(t, "artsapi", migratedCh.GetSetting().TaskPluginKey)
+			assert.Equal(t, "https://ai.artsapi.com", migratedCh.GetBaseURL())
 
 			var upgradedTok Token
 			require.NoError(t, DB.Where("name = ?", "pack-h3").First(&upgradedTok).Error)
