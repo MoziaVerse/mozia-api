@@ -222,10 +222,9 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 			(len(pinned.Candidates) > 1 || refreshed || hasParamOverride || c.GetBool("task_plugin_route_overridden")) &&
 			pinned.Plugin == a.plugin && pinned.Route.Decode != "" {
 			if requestValue, present := c.Get(pluginruntime.ContextKeyRouteRequest); present {
-				if requestContext, valid := requestValue.(pluginruntime.RouteRequestContext); valid {
-					requestContext.Params = pluginruntime.RouteParams(c.Params, pinned.Route)
-					var err error
-					requestContext, err = applyRouteParamOverride(requestContext, c.GetString("resolved_task_model"), false, info)
+				if baseContext, valid := requestValue.(pluginruntime.RouteRequestContext); valid {
+					baseContext.Params = pluginruntime.RouteParams(c.Params, pinned.Route)
+					requestContext, err := applyRouteParamOverride(baseContext, c.GetString("resolved_task_model"), false, info)
 					if err != nil {
 						return paramOverrideTaskError(err)
 					}
@@ -246,6 +245,10 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 					if body, present := resolved["requestBody"]; present {
 						requestContext.RequestBody = body
 					}
+					if !hasParamOverride {
+						baseContext.RequestBody = requestContext.RequestBody
+					}
+					c.Set(pluginruntime.ContextKeyRouteRequest, baseContext)
 					c.Set(pluginruntime.ContextKeyEffectiveRouteRequest, requestContext)
 					c.Set("task_request", requestContext.RequestBody)
 					c.Set(pluginruntime.ContextKeyRequestBodyText, requestBodyText)
