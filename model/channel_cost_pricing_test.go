@@ -3,6 +3,8 @@ package model
 import (
 	"testing"
 
+	"github.com/QuantumNous/new-api/constant"
+	_ "github.com/QuantumNous/new-api/plugins"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -77,6 +79,26 @@ func TestChannelCostPricingUpsertAndValidation(t *testing.T) {
 	deleted, err := DeleteChannelCostPricing(cost.Id)
 	require.NoError(t, err)
 	assert.True(t, deleted)
+
+	seedreamMapping := `{"doubao/seedream-4.5":"doubao-seedream-4-5-251128"}`
+	volcChannel := Channel{
+		Name:         "volcengine seedream",
+		Key:          "test",
+		Type:         constant.ChannelTypeVolcEngine,
+		Models:       "doubao/seedream-4.5",
+		ModelMapping: &seedreamMapping,
+	}
+	require.NoError(t, db.Create(&volcChannel).Error)
+	seedreamCost := ChannelCostPricing{
+		ChannelId: volcChannel.Id,
+		ModelName: "doubao/seedream-4.5",
+		Currency:  "CNY",
+		Mode:      ChannelCostModeTieredExpr,
+		Config: ChannelCostConfig{
+			BillingExpr: `tier("base", u("images_above_1_5k") * 0.25)`,
+		},
+	}
+	require.NoError(t, UpsertChannelCostPricing(db, &seedreamCost))
 }
 
 func TestChannelDeploymentUpdatesPreserveRouting(t *testing.T) {

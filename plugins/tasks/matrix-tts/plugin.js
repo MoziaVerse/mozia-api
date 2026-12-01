@@ -8,7 +8,7 @@ export const meta = {
   },
   version: "1.0.0",
   author: { name: "Mozia" },
-  models: ["matrix-tts-v1", "voxcpm2", "index-tts-v2"],
+  models: ["matrix-tts-v1", "matrix-tts-v1-hd", "matrix-tts-v1-test", "voxcpm2", "index-tts-v2"],
   relay: [
     {
       incoming_path: "/v1/audio/speech",

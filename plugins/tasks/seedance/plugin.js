@@ -12,7 +12,7 @@ export const meta = {
   version: "1.0.0",
   author: { name: "Mozia" },
   channelTypes: [204],
-  models: ["seedance-compatible-videos"],
+  models: ["seedance-compatible-videos", "mozia/video-upscale-1920", "mozia/video-upscale-2560"],
   fetchMode: "per_task",
   upstreams: ["vendor", "new_api"],
   usageSchema: {

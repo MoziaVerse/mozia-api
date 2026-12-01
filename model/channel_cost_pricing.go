@@ -56,7 +56,7 @@ func validateChannelCostPricing(db *gorm.DB, cost *ChannelCostPricing) error {
 		return fmt.Errorf("note is too long")
 	}
 	var channel Channel
-	if err := db.Select("id", "type", "models", "deployment_type", "setting").First(&channel, cost.ChannelId).Error; err != nil {
+	if err := db.Select("id", "type", "models", "model_mapping", "deployment_type", "setting").First(&channel, cost.ChannelId).Error; err != nil {
 		return fmt.Errorf("channel does not exist: %w", err)
 	}
 	if !slices.Contains(channel.GetModels(), cost.ModelName) {
@@ -129,7 +129,18 @@ func validateChannelCostBillingExpr(channel *Channel, modelName, expr string) er
 			}
 		}
 		if plugin != nil {
-			schema, _ := plugin.Meta.UsageForModel(modelName)
+			targetModel := modelName
+			if mappingJSON := channel.GetModelMapping(); mappingJSON != "" && mappingJSON != "{}" {
+				modelMap := make(map[string]string)
+				if err := common.UnmarshalJsonStr(mappingJSON, &modelMap); err == nil {
+					if mappedTail, cyclic := followChannelModelMapping(modelMap, modelName); !cyclic && mappedTail != "" {
+						if canon, found := generation.CanonicalModel(mappedTail); found && slices.Contains(plugin.Meta.Models, canon) {
+							targetModel = canon
+						}
+					}
+				}
+			}
+			schema, _ := plugin.Meta.UsageForModel(targetModel)
 			if len(schema) > 0 {
 				return billing_setting.SmokeTestTaskExpr(expr, schema)
 			}

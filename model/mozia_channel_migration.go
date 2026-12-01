@@ -31,23 +31,59 @@ type MoziaTaskPluginChannelMigrationResult struct {
 	Items          []MoziaTaskPluginChannelMigrationItem `json:"items"`
 }
 
-func legacyMoziaChannelPluginMapping(channelType int) (pluginKey string, defaultBaseURL string, ok bool) {
-	switch channelType {
+var (
+	moziaMigratedPluginKeys = []string{"seedance", "artsapi", "moziah3", "qwen-image", "matrix-tts"}
+	moziaQwenImageModels    = []string{"qwen/qwen-image", "qwen/qwen-image-edit", "qwen-image-2512", "qwen-image-edit-2511"}
+	moziaMatrixTTSModels    = []string{"matrix-tts-v1", "matrix-tts-v1-hd", "matrix-tts-v1-test", "voxcpm2", "index-tts-v2"}
+)
+
+func legacyMoziaChannelPluginMapping(ch *Channel) (pluginKey string, defaultBaseURL string, ok bool) {
+	if ch == nil {
+		return "", "", false
+	}
+	switch ch.Type {
 	case constant.ChannelTypeMoziaSeedanceVideos:
 		return "seedance", "", true
 	case constant.ChannelTypeMoziaArtsapi:
 		return "artsapi", "https://ai.artsapi.com", true
 	case constant.ChannelTypeMoziaH3:
 		return "moziah3", "", true
+	case constant.ChannelTypeOpenAI:
+		models := ch.GetModels()
+		if len(models) == 0 {
+			return "", "", false
+		}
+		allQwenImage := true
+		allMatrixTTS := true
+		for _, raw := range models {
+			lower := strings.ToLower(strings.TrimSpace(raw))
+			if lower == "" {
+				return "", "", false
+			}
+			if !slices.Contains(moziaQwenImageModels, lower) {
+				allQwenImage = false
+			}
+			if !slices.Contains(moziaMatrixTTSModels, lower) {
+				allMatrixTTS = false
+			}
+		}
+		if allQwenImage {
+			return "qwen-image", "", true
+		}
+		if allMatrixTTS {
+			return "matrix-tts", "", true
+		}
+		return "", "", false
 	default:
 		return "", "", false
 	}
 }
 
-// MigrateLegacyMoziaTaskPluginChannels converts legacy Mozia video task channels
-// (204 -> seedance, 206 -> artsapi, 207 -> moziah3) into upstream type-61
-// ChannelTypeTaskPlugin channels bound by setting.task_plugin_key.
-// When channelIDs is empty, all remaining 204/206/207 channels are selected.
+// MigrateLegacyMoziaTaskPluginChannels converts legacy Mozia channels
+// (204 -> seedance, 206 -> artsapi, 207 -> moziah3, plus dedicated OpenAI-type
+// Qwen Image -> qwen-image and Matrix TTS -> matrix-tts channels) into upstream
+// type-61 ChannelTypeTaskPlugin channels bound by setting.task_plugin_key.
+// When channelIDs is empty, all remaining candidate channels are selected.
 func MigrateLegacyMoziaTaskPluginChannels(channelIDs []int, dryRun bool) (*MoziaTaskPluginChannelMigrationResult, error) {
 	if DB == nil {
 		return nil, fmt.Errorf("database is not initialized")
@@ -64,9 +100,10 @@ func MigrateLegacyMoziaTaskPluginChannels(channelIDs []int, dryRun bool) (*Mozia
 	}
 	slices.Sort(normalizedIDs)
 
+	explicitSelection := len(normalizedIDs) > 0
 	var channels []Channel
 	query := DB.Order("id ASC")
-	if len(normalizedIDs) > 0 {
+	if explicitSelection {
 		if err := query.Where("id IN ?", normalizedIDs).Find(&channels).Error; err != nil {
 			return nil, err
 		}
@@ -82,12 +119,13 @@ func MigrateLegacyMoziaTaskPluginChannels(channelIDs []int, dryRun bool) (*Mozia
 			}
 		}
 	} else {
-		legacyTypes := []int{
+		candidateTypes := []int{
+			constant.ChannelTypeOpenAI,
 			constant.ChannelTypeMoziaSeedanceVideos,
 			constant.ChannelTypeMoziaArtsapi,
 			constant.ChannelTypeMoziaH3,
 		}
-		if err := query.Where("type IN ?", legacyTypes).Find(&channels).Error; err != nil {
+		if err := query.Where("type IN ?", candidateTypes).Find(&channels).Error; err != nil {
 			return nil, err
 		}
 	}
@@ -100,9 +138,12 @@ func MigrateLegacyMoziaTaskPluginChannels(channelIDs []int, dryRun bool) (*Mozia
 
 	for i := range channels {
 		ch := &channels[i]
-		pluginKey, defaultBaseURL, isLegacy := legacyMoziaChannelPluginMapping(ch.Type)
+		pluginKey, defaultBaseURL, isLegacy := legacyMoziaChannelPluginMapping(ch)
 		baseURL := strings.TrimSpace(ch.GetBaseURL())
 		if !isLegacy {
+			if !explicitSelection {
+				continue
+			}
 			item := MoziaTaskPluginChannelMigrationItem{
 				ChannelID: ch.Id,
 				Name:      ch.Name,
@@ -113,7 +154,7 @@ func MigrateLegacyMoziaTaskPluginChannels(channelIDs []int, dryRun bool) (*Mozia
 				Models:    ch.GetModels(),
 			}
 			existingKey := strings.TrimSpace(ch.GetSetting().TaskPluginKey)
-			if ch.Type == constant.ChannelTypeTaskPlugin && slices.Contains([]string{"seedance", "artsapi", "moziah3"}, existingKey) {
+			if ch.Type == constant.ChannelTypeTaskPlugin && slices.Contains(moziaMigratedPluginKeys, existingKey) {
 				item.TaskPluginKey = existingKey
 				item.SkippedReason = "already_migrated"
 			} else {
@@ -155,7 +196,7 @@ func MigrateLegacyMoziaTaskPluginChannels(channelIDs []int, dryRun bool) (*Mozia
 			if err := lockForUpdate(tx).First(&current, id).Error; err != nil {
 				return err
 			}
-			pluginKey, defaultBaseURL, isLegacy := legacyMoziaChannelPluginMapping(current.Type)
+			pluginKey, defaultBaseURL, isLegacy := legacyMoziaChannelPluginMapping(&current)
 			if !isLegacy {
 				continue
 			}

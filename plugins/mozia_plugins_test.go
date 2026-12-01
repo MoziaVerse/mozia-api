@@ -4,7 +4,9 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -185,7 +187,7 @@ func TestBuiltInMatrixTTSProviderPluginContracts(t *testing.T) {
 	require.True(t, plugin.Meta.HasProviderPart())
 	assert.False(t, plugin.Meta.HasTaskPart())
 
-	for _, model := range []string{"matrix-tts-v1", "voxcpm2", "index-tts-v2"} {
+	for _, model := range []string{"matrix-tts-v1", "matrix-tts-v1-hd", "matrix-tts-v1-test", "voxcpm2", "index-tts-v2"} {
 		route, ok := plugin.Meta.RelayRoute("/v1/audio/speech", model)
 		require.True(t, ok, model)
 		assert.Equal(t, "/v1/audio/speech", route.UpstreamPath)
@@ -261,4 +263,102 @@ func TestBuiltInSeedancePluginContracts(t *testing.T) {
 	assert.Equal(t, "1344x576", body["size"])
 	assert.Equal(t, []any{"https://cdn.example/ref.png"}, body["images"])
 	assert.Equal(t, true, body["async"])
+}
+
+func TestBuiltInArtsAPIInputImagesAndProductionExpressions(t *testing.T) {
+	generation := jsplugin.DefaultRegistry.Generation()
+	require.NotNil(t, generation)
+	artsapi, ok := generation.Get("artsapi")
+	require.True(t, ok)
+	moziah3, ok := generation.Get("moziah3")
+	require.True(t, ok)
+	seedance, ok := generation.Get("seedance")
+	require.True(t, ok)
+	qwenImage, ok := generation.Get("qwen-image")
+	require.True(t, ok)
+
+	usage := callPluginJSON(t, artsapi, "extractUsage", map[string]any{
+		"model":         "minimax/minimax-h3-2k",
+		"upstreamModel": "MiniMax-H3",
+		"requestBody": map[string]any{
+			"model":    "minimax/minimax-h3-2k",
+			"prompt":   "cinematic pan",
+			"duration": 5,
+			"images": []any{
+				"https://cdn.example/1.png",
+				"https://cdn.example/2.png",
+				"https://cdn.example/3.png",
+				"https://cdn.example/4.png",
+				"https://cdn.example/5.png",
+				"https://cdn.example/6.png",
+				"https://cdn.example/7.png",
+			},
+		},
+	})
+	assert.Equal(t, float64(5), usage["seconds"])
+	assert.Equal(t, float64(7), usage["input_images"])
+	assert.Equal(t, "768p", usage["resolution"])
+
+	resUsage := callPluginJSON(t, artsapi, "extractUsage", map[string]any{
+		"model":         "doubao/seedance-2.0-pro-1080p",
+		"upstreamModel": "artsdance-2-0-pro-260801",
+		"requestBody": map[string]any{
+			"model":    "doubao/seedance-2.0-pro-1080p",
+			"prompt":   "ocean waves",
+			"duration": 5,
+		},
+	})
+	assert.Equal(t, "1080p", resUsage["resolution"])
+
+	prodExprs := []struct {
+		plugin *jsplugin.LoadedPlugin
+		expr   string
+		facts  map[string]any
+		want   float64
+	}{
+		{
+			plugin: artsapi,
+			expr:   `tier("base", ceil(u("seconds")) * 0.9 + max(0, u("input_images") - 5) * 0.2)`,
+			facts:  map[string]any{"seconds": float64(5), "input_images": float64(7), "completion_tokens": float64(0), "total_tokens": float64(0), "resolution": "768p", "video_input": "none"},
+			want:   4.9,
+		},
+		{
+			plugin: artsapi,
+			expr:   `u("resolution") == "4k" ? (u("video_input") == "video" ? tier("4k_ref", u("completion_tokens") * 16 / 1000000) : tier("4k", u("completion_tokens") * 26 / 1000000)) : (u("resolution") == "1080p" ? (u("video_input") == "video" ? tier("1080p_ref", u("completion_tokens") * 31 / 1000000) : tier("1080p", u("completion_tokens") * 51 / 1000000)) : (u("video_input") == "video" ? tier("720p_ref", u("completion_tokens") * 28 / 1000000) : tier("720p", u("completion_tokens") * 46 / 1000000)))`,
+			facts:  map[string]any{"seconds": float64(5), "input_images": float64(0), "completion_tokens": float64(500000), "total_tokens": float64(500000), "resolution": "1080p", "video_input": "video"},
+			want:   15.5,
+		},
+		{
+			plugin: artsapi,
+			expr:   `u("resolution") == "1080p" ? tier("1080p", ceil(u("seconds")) * 0.84) : (u("resolution") == "480p" ? tier("480p", ceil(u("seconds")) * 0.21) : tier("720p", ceil(u("seconds")) * 0.42))`,
+			facts:  map[string]any{"seconds": float64(5), "input_images": float64(0), "completion_tokens": float64(0), "total_tokens": float64(0), "resolution": "1080p", "video_input": "none"},
+			want:   4.2,
+		},
+		{
+			plugin: moziah3,
+			expr:   `tier("base", ceil(u("seconds")) * 0.1)`,
+			facts:  map[string]any{"seconds": float64(14.375), "input_images": float64(0), "task": "fl2va"},
+			want:   1.5,
+		},
+		{
+			plugin: seedance,
+			expr:   `tier("base", ceil(u("seconds")) * 0.2)`,
+			facts:  map[string]any{"seconds": float64(16), "completion_tokens": float64(0), "total_tokens": float64(0), "resolution": "720p", "video_input": "none"},
+			want:   3.2,
+		},
+		{
+			plugin: qwenImage,
+			expr:   `tier("base", u("image_count") * 0.15)`,
+			facts:  map[string]any{"image_count": float64(2), "input_images": float64(1)},
+			want:   0.3,
+		},
+	}
+
+	for _, tc := range prodExprs {
+		schema, _ := tc.plugin.Meta.UsageForModel(tc.plugin.Meta.Models[0])
+		require.NoError(t, billing_setting.SmokeTestTaskExpr(tc.expr, schema), tc.expr)
+		cost, _, err := billingexpr.RunExprWithRequest(tc.expr, billingexpr.TokenParams{}, billingexpr.RequestInput{Usage: tc.facts})
+		require.NoError(t, err)
+		assert.InDelta(t, tc.want, cost, 1e-9, tc.expr)
+	}
 }

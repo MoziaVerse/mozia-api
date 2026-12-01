@@ -146,48 +146,11 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 			}
 			modelMap = parsedMap
 		}
-		for alias, mapped := range modelMap {
-			if mapped == "" {
-				continue
-			}
-			if _, exposed := inModels[alias]; !exposed {
-				continue
-			}
-			if _, declared := generation.CanonicalModel(alias); declared {
-				continue
-			}
-			tail, cyclic := followChannelModelMapping(modelMap, alias)
-			if cyclic {
-				common.SysError(common.LogText("task alias mapping cycle dropped: channel=%d key=%q", channel.Id, alias))
-				continue
-			}
-			declared, ok := generation.CanonicalModel(tail)
-			if !ok {
-				continue
-			}
-			plugin, ok := generation.GetByModel(declared)
-			if !ok {
-				continue
-			}
-			fold := jsplugin.ASCIIFold(alias)
-			draft := drafts[fold]
-			if draft == nil {
-				draft = &taskAliasDraft{byPlugin: make(map[string]map[string]struct{})}
-				drafts[fold] = draft
-			}
-			draft.spellings = append(draft.spellings, alias)
-			declareds := draft.byPlugin[plugin.Meta.Key]
-			if declareds == nil {
-				declareds = make(map[string]struct{})
-				draft.byPlugin[plugin.Meta.Key] = declareds
-			}
-			declareds[declared] = struct{}{}
-		}
-
 		// Dedicated task channels (Seedance 204, Artsapi 206, MoziaH3 207, or
 		// task-plugin channels bound to Mozia plugins) allow operators to expose
 		// arbitrary model IDs in channel.Models without hardcoding every endpoint
-		// name in plugin.js.
+		// name in plugin.js, and must not misattribute vendor mapped names (such as
+		// "MiniMax-H3" on an ArtsAPI channel) to unrelated vendor plugins.
 		dedicatedKey := ""
 		switch channel.Type {
 		case constant.ChannelTypeMoziaSeedanceVideos:
@@ -209,7 +172,48 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 				dedicatedKey = candidateKey
 			}
 		}
-		if dedicatedKey == "" || generation == nil {
+
+		if dedicatedKey == "" {
+			for alias, mapped := range modelMap {
+				if mapped == "" {
+					continue
+				}
+				if _, exposed := inModels[alias]; !exposed {
+					continue
+				}
+				if _, declared := generation.CanonicalModel(alias); declared {
+					continue
+				}
+				tail, cyclic := followChannelModelMapping(modelMap, alias)
+				if cyclic {
+					common.SysError(common.LogText("task alias mapping cycle dropped: channel=%d key=%q", channel.Id, alias))
+					continue
+				}
+				declared, ok := generation.CanonicalModel(tail)
+				if !ok {
+					continue
+				}
+				plugin, ok := generation.GetByModel(declared)
+				if !ok {
+					continue
+				}
+				fold := jsplugin.ASCIIFold(alias)
+				draft := drafts[fold]
+				if draft == nil {
+					draft = &taskAliasDraft{byPlugin: make(map[string]map[string]struct{})}
+					drafts[fold] = draft
+				}
+				draft.spellings = append(draft.spellings, alias)
+				declareds := draft.byPlugin[plugin.Meta.Key]
+				if declareds == nil {
+					declareds = make(map[string]struct{})
+					draft.byPlugin[plugin.Meta.Key] = declareds
+				}
+				declareds[declared] = struct{}{}
+			}
+			continue
+		}
+		if generation == nil {
 			continue
 		}
 		plugin, ok := generation.Get(dedicatedKey)

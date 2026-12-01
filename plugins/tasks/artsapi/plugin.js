@@ -1,11 +1,19 @@
-const DEFAULT_MODELS = ["artsdance-2-0", "artsdance-2-0-fast"];
+const DEFAULT_MODELS = ["artsdance-2-0", "artsdance-2-0-fast", "doubao/seedance-2.0", "doubao/seedance-2.0-fast-1080p"];
 const MAX_DURATION_SECONDS = 3600;
+const MAX_INPUT_IMAGES = 128;
 const RESOLUTIONS = ["480p", "720p", "768p", "1080p", "4k"];
 
 const SECONDS_FIELD = {
   type: "number",
   unit: "second",
   description: { en: "Video generation unit price", zh: "视频生成单价" },
+};
+
+const INPUT_IMAGES_FIELD = {
+  type: "number",
+  unit: "count",
+  unitLabel: { en: "image", zh: "张", "zh-TW": "張" },
+  description: { en: "Input image unit price", zh: "输入图片单价" },
 };
 
 const COMPLETION_TOKENS_FIELD = {
@@ -58,6 +66,7 @@ export const meta = {
   upstreams: ["vendor", "new_api"],
   usageSchema: {
     seconds: SECONDS_FIELD,
+    input_images: INPUT_IMAGES_FIELD,
     completion_tokens: COMPLETION_TOKENS_FIELD,
     total_tokens: TOTAL_TOKENS_FIELD,
     resolution: RESOLUTION_FIELD,
@@ -66,15 +75,19 @@ export const meta = {
   usageExamples: [
     {
       label: "720p · 5s",
-      facts: { seconds: 5, completion_tokens: 108000, total_tokens: 108000, resolution: "720p", video_input: "none" },
+      facts: { seconds: 5, input_images: 0, completion_tokens: 108000, total_tokens: 108000, resolution: "720p", video_input: "none" },
     },
     {
       label: "720p · 5s · with reference video",
-      facts: { seconds: 5, completion_tokens: 108000, total_tokens: 108000, resolution: "720p", video_input: "video" },
+      facts: { seconds: 5, input_images: 0, completion_tokens: 108000, total_tokens: 108000, resolution: "720p", video_input: "video" },
+    },
+    {
+      label: "768p · 5s · 6 reference images",
+      facts: { seconds: 5, input_images: 6, completion_tokens: 120960, total_tokens: 120960, resolution: "768p", video_input: "none" },
     },
     {
       label: "1080p · 10s",
-      facts: { seconds: 10, completion_tokens: 486000, total_tokens: 486000, resolution: "1080p", video_input: "none" },
+      facts: { seconds: 10, input_images: 0, completion_tokens: 486000, total_tokens: 486000, resolution: "1080p", video_input: "none" },
     },
   ],
   routes: [
@@ -179,7 +192,7 @@ function resolveDuration(req) {
   throw new Error("duration is required and must be a positive number of seconds");
 }
 
-function normalizeBillingResolution(merged, modelName) {
+function normalizeBillingResolution(merged, modelName, originModelName) {
   const raw = trimmed(merged.resolution).toLowerCase();
   if (RESOLUTIONS.includes(raw)) return raw;
   if (raw === "2k") return "4k";
@@ -190,7 +203,47 @@ function normalizeBillingResolution(merged, modelName) {
   if (isMiniMaxH3Model(modelName) || isExternalMiniMaxH3Model(modelName) || size.includes("768")) {
     return "768p";
   }
+  for (const candidate of [originModelName, modelName]) {
+    const lowerName = trimmed(candidate).toLowerCase();
+    for (const suffix of ["480p", "720p", "768p", "1080p", "4k"]) {
+      if (lowerName.endsWith("-" + suffix)) return suffix;
+    }
+  }
   return "720p";
+}
+
+function countInputImages(merged, summary) {
+  let count = 0;
+  if (Array.isArray(merged.conditions) && merged.conditions.length > 0) {
+    for (const item of merged.conditions) {
+      const obj = plainObject(item);
+      if (!obj) continue;
+      const type = trimmed(obj.type).toLowerCase();
+      if (type === "image" || type === "image_url" || type === "input_image") {
+        count++;
+      }
+    }
+  } else if (Array.isArray(merged.content) && merged.content.length > 0) {
+    if (summary.firstFrameUrl) count++;
+    if (summary.lastFrameUrl) count++;
+    count += summary.referenceImages.length;
+  } else if (Array.isArray(merged.images) && merged.images.length > 0) {
+    for (const entry of merged.images) {
+      if (typeof entry === "string") {
+        if (trimmed(entry) !== "") count++;
+      } else if (plainObject(entry)) {
+        count++;
+      }
+    }
+  } else if (merged.image !== undefined && merged.image !== null && trimmed(merged.image) !== "") {
+    count = 1;
+  } else if (merged.input_reference !== undefined && merged.input_reference !== null && trimmed(merged.input_reference) !== "") {
+    count = 1;
+  }
+  if (count > MAX_INPUT_IMAGES) {
+    throw new Error("at most " + MAX_INPUT_IMAGES + " input images are supported");
+  }
+  return count;
 }
 
 function estimateVideoTokens(seconds, resolution) {
@@ -311,12 +364,18 @@ function buildNormalizedPayload(ctx) {
   payload.duration = duration;
   payload["async"] = true;
 
+  const inputImages = countInputImages(merged, summary);
   const hasImageInput =
-    summary.hasMedia || payload.image !== undefined || (Array.isArray(payload.images) && payload.images.length > 0) || payload.ref_assets !== undefined;
+    inputImages > 0 ||
+    summary.hasMedia ||
+    payload.image !== undefined ||
+    (Array.isArray(payload.images) && payload.images.length > 0) ||
+    payload.ref_assets !== undefined;
   return {
     payload: payload,
     duration: duration,
-    resolution: normalizeBillingResolution(merged, modelName),
+    inputImages: inputImages,
+    resolution: normalizeBillingResolution(merged, modelName, ctx.model || merged.model),
     videoInput: hasReferenceVideoInput(merged, summary) ? "video" : "none",
     action: hasImageInput ? "image_to_video" : "text_to_video",
   };
@@ -583,6 +642,7 @@ export function extractUsage(ctx) {
   const estimatedTokens = estimateVideoTokens(normalized.duration, normalized.resolution);
   return {
     seconds: normalized.duration,
+    input_images: normalized.inputImages,
     completion_tokens: estimatedTokens,
     total_tokens: estimatedTokens,
     resolution: normalized.resolution,

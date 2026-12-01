@@ -1,5 +1,12 @@
 const DEFAULT_UPSTREAM_MODEL = "MiniMax/MiniMax-H3";
-const DECLARED_MODELS = ["minimax/minimax-h3-t2va", "minimax/minimax-h3-fl2va", "minimax/minimax-h3-ref2va"];
+const DECLARED_MODELS = [
+  "minimax/minimax-h3-t2va",
+  "minimax/minimax-h3-fl2va",
+  "minimax/minimax-h3-ref2va",
+  "minimax/minimax-h3-fl2va-lora",
+  "minimax/minimax-h3-ref2va-lora",
+  "minimax/minimax-h3-fl2va-vdn",
+];
 const MIN_DURATION = 4;
 const MAX_DURATION = 15;
 const MAX_CONDITION_ITEMS = 128;
