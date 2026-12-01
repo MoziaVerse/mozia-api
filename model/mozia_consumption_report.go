@@ -21,12 +21,31 @@ func GetMoziaConsumptionReport(start, end int64) ([]MoziaConsumptionReportRow, e
 	rows := make([]MoziaConsumptionReportRow, 0)
 	// Keep refunds negative, including refunds of earlier days. Clamping each
 	// user/source to zero would inflate the platform total and break reconciliation.
+	var rawRows []MoziaConsumptionReportRow
 	if err := DB.Model(&MoziaWalletTransaction{}).
 		Select("user_id, model_name, source, -SUM(delta) AS quota").
 		Where("created_time >= ? AND created_time < ?", start, end).
 		Where("event_type IN ?", []string{MoziaWalletEventConsume, MoziaWalletEventRefund}).
-		Group("user_id, model_name, source").Scan(&rows).Error; err != nil {
+		Group("user_id, model_name, source").Scan(&rawRows).Error; err != nil {
 		return nil, err
+	}
+	type reportKey struct {
+		userId    int
+		modelName string
+		source    string
+	}
+	indexByKey := make(map[reportKey]int, len(rawRows))
+	for _, row := range rawRows {
+		if row.Source == mozLegacyWalletSource {
+			row.Source = MoziaWalletSourceGift
+		}
+		key := reportKey{userId: row.UserId, modelName: row.ModelName, source: row.Source}
+		if idx, exists := indexByKey[key]; exists {
+			rows[idx].Quota += row.Quota
+			continue
+		}
+		indexByKey[key] = len(rows)
+		rows = append(rows, row)
 	}
 
 	// Logs and wallets can live in different databases. Aggregate on the log

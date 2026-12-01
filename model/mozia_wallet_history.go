@@ -70,9 +70,13 @@ func GetMoziaWalletHistory(userId, beforeId, limit int) (*MoziaWalletHistory, er
 		if row.Delta > 0 && arrearsOffset > 0 {
 			availableDelta = max(row.Delta-arrearsOffset, 0)
 		}
+		source := row.Source
+		if source == mozLegacyWalletSource {
+			source = MoziaWalletSourceGift
+		}
 		result.Items = append(result.Items, MoziaWalletHistoryItem{
 			Id:             row.Id,
-			Source:         row.Source,
+			Source:         source,
 			Delta:          row.Delta,
 			ArrearsOffset:  arrearsOffset,
 			AvailableDelta: availableDelta,

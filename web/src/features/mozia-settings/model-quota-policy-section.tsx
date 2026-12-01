@@ -93,7 +93,7 @@ import { SettingsCard } from '@/features/system-settings/components/settings-car
 import { SettingsSection } from '@/features/system-settings/components/settings-section'
 import { api } from '@/lib/api'
 
-type QuotaSource = 'gift' | 'paid' | 'legacy'
+type QuotaSource = 'gift' | 'paid'
 type MatchType = 'exact' | 'prefix' | 'wildcard'
 type ConsumeOrder = 'gift_first' | 'paid_first'
 
@@ -128,7 +128,6 @@ type PolicyFormState = {
 const sourceOptions: Array<{ value: QuotaSource; labelKey: string }> = [
   { value: 'gift', labelKey: 'Gift quota' },
   { value: 'paid', labelKey: 'Paid quota' },
-  { value: 'legacy', labelKey: 'Legacy quota' },
 ]
 
 const matchTypeOptions: Array<{ value: MatchType; labelKey: string }> = [
@@ -145,19 +144,19 @@ const consumeOrderOptions: Array<{ value: ConsumeOrder; labelKey: string }> = [
 const emptyPolicyForm: PolicyFormState = {
   model_pattern: '',
   match_type: 'exact',
-  allowed_sources: ['gift', 'paid', 'legacy'],
+  allowed_sources: ['gift', 'paid'],
   consume_order: 'gift_first',
   enabled: true,
   priority: 0,
 }
 
 function parseSources(value: string): QuotaSource[] {
-  const allowed = new Set<QuotaSource>(['gift', 'paid', 'legacy'])
+  const allowed = new Set<QuotaSource>(['gift', 'paid'])
   const parsed = value
     .split(',')
     .map((item) => item.trim())
     .filter((item): item is QuotaSource => allowed.has(item as QuotaSource))
-  return parsed.length > 0 ? parsed : ['gift', 'paid', 'legacy']
+  return parsed.length > 0 ? parsed : ['gift', 'paid']
 }
 
 function policyToForm(policy: MoziaQuotaPolicy): PolicyFormState {
@@ -619,7 +618,7 @@ export function MoziaQuotaPolicySection() {
           <div className='text-muted-foreground space-y-3'>
             <p>
               {t(
-                'If no policy matches a model, gift, paid, and legacy quota are all allowed.'
+                'If no policy matches a model, both gift and paid quota are allowed.'
               )}
             </p>
             <p>
@@ -654,7 +653,7 @@ priority: 100`}
                 <code className='bg-muted text-foreground block rounded-md p-2 text-xs whitespace-pre-wrap'>
                   {`model_pattern: gpt-4o-mini
 match_type: exact
-allowed_sources: gift,paid,legacy
+allowed_sources: gift,paid
 consume_order: gift_first
 priority: 10`}
                 </code>

@@ -76,7 +76,7 @@ import { api } from '@/lib/api'
 import { getCurrencyDisplay, getCurrencyLabel } from '@/lib/currency'
 import { formatQuota, parseQuotaFromDollars } from '@/lib/format'
 
-type QuotaSource = 'gift' | 'paid' | 'legacy'
+type QuotaSource = 'gift' | 'paid'
 type AdjustMode = 'add' | 'subtract' | 'set'
 
 type MoziaWalletView = {
@@ -105,11 +105,6 @@ const quotaSources: Array<{
     value: 'paid',
     labelKey: 'Paid quota',
     descriptionKey: 'Paid top-ups, redemption codes, and SSO top-ups.',
-  },
-  {
-    value: 'legacy',
-    labelKey: 'Legacy quota',
-    descriptionKey: 'Legacy balance synchronized from users.quota.',
   },
 ]
 
@@ -334,7 +329,7 @@ export function MoziaWalletBalancesSection() {
             wallet
               ? t('User {{id}}', { id: wallet.user_id })
               : t(
-                  'Search by user ID or username to load gift, paid, and legacy balances.'
+                  'Search by user ID or username to load gift and paid balances.'
                 )
           }
         >
@@ -388,7 +383,7 @@ export function MoziaWalletBalancesSection() {
                 <EmptyTitle>{t('No wallet loaded')}</EmptyTitle>
                 <EmptyDescription>
                   {t(
-                    'Search by user ID or username to load gift, paid, and legacy balances.'
+                    'Search by user ID or username to load gift and paid balances.'
                   )}
                 </EmptyDescription>
               </EmptyHeader>
@@ -487,7 +482,7 @@ export function MoziaWalletBalancesSection() {
               />
               <FieldDescription>
                 {t(
-                  'This keeps the built-in balance equal to gift + paid + legacy.'
+                  'This keeps the built-in balance equal to gift + paid.'
                 )}
               </FieldDescription>
             </Field>

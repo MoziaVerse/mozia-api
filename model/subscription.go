@@ -799,11 +799,11 @@ func PurchaseSubscriptionWithBalance(userId int, planId int) error {
 
 		now := common.GetTimestamp()
 		tradeNo := fmt.Sprintf("SUBBALUSR%dNO%s%d", userId, common.GetRandomString(6), time.Now().UnixNano())
-		if err := syncMoziaLegacyBalanceForUserTx(tx, userId); err != nil {
+		if err := syncMoziaGiftBalanceForUserTx(tx, userId); err != nil {
 			return err
 		}
 		if requiredQuota > 0 {
-			for _, source := range []string{MoziaWalletSourcePaid, MoziaWalletSourceLegacy, MoziaWalletSourceGift} {
+			for _, source := range []string{MoziaWalletSourcePaid, MoziaWalletSourceGift} {
 				if err := ensureMoziaWalletBalanceTx(tx, userId, source); err != nil {
 					return err
 				}
@@ -812,15 +812,11 @@ func PurchaseSubscriptionWithBalance(userId int, planId int) error {
 			if err != nil {
 				return err
 			}
-			legacyBalance, err := getMoziaWalletBalanceTx(tx, userId, MoziaWalletSourceLegacy)
-			if err != nil {
-				return err
-			}
 			giftBalance, err := getMoziaWalletBalanceTx(tx, userId, MoziaWalletSourceGift)
 			if err != nil {
 				return err
 			}
-			eligibleBalance := max(paidBalance, 0) + max(legacyBalance, 0)
+			eligibleBalance := max(paidBalance, 0)
 			if eligibleBalance < requiredQuota {
 				if eligibleBalance+max(giftBalance, 0) >= requiredQuota {
 					return common.NewMessage("Gift credits cannot be used to purchase subscriptions")
@@ -828,49 +824,30 @@ func PurchaseSubscriptionWithBalance(userId int, planId int) error {
 				return common.NewMessage("Insufficient balance")
 			}
 
-			remaining := requiredQuota
-			sourceBalances := map[string]int{
-				MoziaWalletSourcePaid:   paidBalance,
-				MoziaWalletSourceLegacy: legacyBalance,
+			res := tx.Model(&MoziaWalletBalance{}).
+				Where("user_id = ? AND source = ? AND balance >= ?", userId, MoziaWalletSourcePaid, requiredQuota).
+				Updates(map[string]any{
+					"balance":      gorm.Expr("balance - ?", requiredQuota),
+					"updated_time": now,
+				})
+			if res.Error != nil {
+				return res.Error
 			}
-			for _, source := range []string{MoziaWalletSourcePaid, MoziaWalletSourceLegacy} {
-				if remaining <= 0 {
-					break
-				}
-				available := sourceBalances[source]
-				use := min(available, remaining)
-				if use <= 0 {
-					continue
-				}
-				res := tx.Model(&MoziaWalletBalance{}).
-					Where("user_id = ? AND source = ? AND balance >= ?", userId, source, use).
-					Updates(map[string]interface{}{
-						"balance":      gorm.Expr("balance - ?", use),
-						"updated_time": now,
-					})
-				if res.Error != nil {
-					return res.Error
-				}
-				if res.RowsAffected == 0 {
-					return common.NewMessage("Insufficient balance")
-				}
-				if err := createMoziaWalletTransactionTx(tx, MoziaWalletGrantInput{
-					UserId:        userId,
-					Source:        source,
-					EventType:     MoziaWalletEventSubscriptionPurchase,
-					ReferenceType: "subscription_order",
-					ReferenceId:   tradeNo,
-					Metadata: map[string]interface{}{
-						"plan_id":    plan.Id,
-						"plan_title": plan.Title,
-					},
-				}, -use, available-use); err != nil {
-					return err
-				}
-				remaining -= use
-			}
-			if remaining > 0 {
+			if res.RowsAffected == 0 {
 				return common.NewMessage("Insufficient balance")
+			}
+			if err := createMoziaWalletTransactionTx(tx, MoziaWalletGrantInput{
+				UserId:        userId,
+				Source:        MoziaWalletSourcePaid,
+				EventType:     MoziaWalletEventSubscriptionPurchase,
+				ReferenceType: "subscription_order",
+				ReferenceId:   tradeNo,
+				Metadata: map[string]any{
+					"plan_id":    plan.Id,
+					"plan_title": plan.Title,
+				},
+			}, -requiredQuota, paidBalance-requiredQuota); err != nil {
+				return err
 			}
 			if err := tx.Model(&User{}).Where("id = ?", userId).
 				Update("quota", gorm.Expr("quota - ?", requiredQuota)).Error; err != nil {

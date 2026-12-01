@@ -412,6 +412,9 @@ func migrateDB() error {
 	if err := InitializeExternalIdentityClaims(); err != nil {
 		return err
 	}
+	if err := MigrateMoziaLegacyWalletToGift(); err != nil {
+		return fmt.Errorf("migrate mozia legacy wallet to gift: %w", err)
+	}
 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
 		if err := ensureSubscriptionPlanTableSQLite(); err != nil {
 			return err

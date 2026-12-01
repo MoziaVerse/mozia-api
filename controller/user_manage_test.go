@@ -78,10 +78,12 @@ func setupManageUserTestDB(t *testing.T) *gorm.DB {
 		&model.TwoFA{},
 		&model.PasskeyCredential{},
 		&model.UserAccessToken{},
+		&model.Option{},
 		&model.MoziaWalletBalance{},
 		&model.MoziaWalletTransaction{},
 		&model.MoziaWalletReservation{},
 	))
+	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(common.GetTimestamp()))
 	require.NoError(t, logDB.AutoMigrate(&model.Log{}, &model.AuditLog{}))
 	versionQuery := "SELECT version()"
 	if dialect == "sqlite" {

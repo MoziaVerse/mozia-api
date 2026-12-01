@@ -67,7 +67,7 @@ func AdjustUserQuota(userID, operatorRole int, mode string, value int) (*UserQuo
 		if netTracked := initialTracked - unpaidTotal; oldUserQuota > netTracked {
 			if _, err := grantMoziaWalletQuotaUnlockedUserTx(tx, MoziaWalletGrantInput{
 				UserId:        userID,
-				Source:        MoziaWalletSourceLegacy,
+				Source:        MoziaWalletSourceGift,
 				Amount:        oldUserQuota - netTracked,
 				EventType:     MoziaWalletEventLegacySync,
 				ReferenceType: "users.quota",
@@ -124,7 +124,7 @@ func AdjustUserQuota(userID, operatorRole int, mode string, value int) (*UserQuo
 		delta := sourcesAfter - sourcesBefore
 		input := MoziaWalletAdjustInput{UserId: userID, Reason: "user.quota_" + mode}
 		if delta > 0 {
-			input.Source, input.Delta = MoziaWalletSourceLegacy, &delta
+			input.Source, input.Delta = MoziaWalletSourceGift, &delta
 			if _, err := adjustMoziaWalletBalanceTx(tx, input); err != nil {
 				return err
 			}
