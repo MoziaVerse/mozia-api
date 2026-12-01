@@ -471,9 +471,12 @@ Mozia 原把登录和管理操作写入用量表 `logs`（类型 7、3）。采�
   - 旧条件参数路由（`user_model_redirect` / `/api/mozia/user-model-redirect` 全套前后端、`route_condition`、`distributor.go` 选路钩子与 `stripThinkingForModelRedirect`）；
   - 已停用的 6 个旧 Go 视频/多模态渠道及配套回退链路：`200 Globalaiopc`、`201 Mulerun`（含 `scripts/refresh_mulerun_studio.sh` 与 `common/api_type_mozia.go`，`common/api_type.go` 及 `relay.GetAdaptor` 已 100% 恢复对齐 `main`）、`202 Cool`（含素材上传未配对象存储时的 `/v1/cool/upload*` 代理回退与 `CopyChannel` 的 `material_only` 参数）、`203 SeedanceCompatible-Gen`、`205 Globalaiopc-ModelCenter`、`208 MoziaH3-VDN`（含 `vdn.go` 与 `decideTaskRetry` 特判）；
   - `204 SeedanceCompatible-Videos`、`206 Artsapi` 与 `207 MoziaH3` 的旧 Go `TaskAdaptor`（`relay/channel/seedance/`、`relay/channel/artsapi/`、`relay/channel/moziah3/`、`relay/relay_adaptor_mozia.go`）及 `relay/relay_task.go` / `dto/video.go` 中的私有 `PublicVideoTaskResponse` 代码已整体移除（`relay/relay_task.go`、`dto/video.go` 与 `resolveNativeTaskAdaptor` 已恢复对齐 `main`），统一迁入内置 JS 任务插件 `plugins/tasks/seedance/plugin.js`、`plugins/tasks/artsapi/plugin.js` 与 `plugins/tasks/moziah3/plugin.js`；
-  - OpenRouter 模型元数据功能整体下线：已移除 `mozia-api` 侧的 `OpenRouterModelMeta` 数据模型、`/api/mozia/openrouter-model/*` 管理接口及 `/api/openrouter/models` 展示目录接口，并同步移除 `mozia-mega` 侧的页面与代理路由；`mozia-mega` 供应商备案（`/api/mozia/vendor-filing/*`）已切换为携带独立凭证 `MOZIA_MEGA_CATALOG_SERVICE_TOKEN`（`moziaMegaCatalogFetch`）；
-  - 跨仓鉴权代码迁移已完成（2026-12-01）：`matrix` 侧全部 `/api/sso/*` 调用与运维脚本已切至 `MOZIA_SSO_SERVICE_TOKEN`（Q09），`matrix` 与 `mozia-mega` 的网关管理侧调用已统一改为规范化 `Bearer nap_*` Scoped PAT 并移除已退役的 `MOZIA_API_ADMIN_ID` / `New-Api-User`（Q08）；
-  - 三类数据库启动迁移与二次重启幂等已在本地 SQLite、PostgreSQL 15、MySQL 8.0 实跑通过（覆盖空库新装、独立日志库、存量 `mozia` 表结构原地升级、D35 任务状态写回保留结算关联字段及 32 位 `users.quota` 预检拦截，并修复了 `resellers.logo/favicon` 在 MySQL 8.0 下的 `TEXT DEFAULT ''` 1101 错误与 `reseller_invitations.consumed_by_subject` 在 PostgreSQL 下的重复 `ALTER TABLE`）；
+  - OpenRouter 模型元数据功能整体下线：已移除 `mozia-api` 侧的 `OpenRouterModelMeta` 数据模型、`/api/mozia/openrouter-model/*` 管理接口及 `/api/openrouter/models` 展示目录接口，并同步移除 `mozia-mega` 侧的页面与代理路由；
+  - 跨仓鉴权统一收敛至 Root Scoped PAT（2026-12-01 更新）：不再新增 `MOZIA_SSO_SERVICE_TOKEN` 或 `MOZIA_MEGA_CATALOG_SERVICE_TOKEN` 环境变量，网关在「安全与访问」新增 Root 专属 `sso_bridge:read/write` 与 `vendor_filing:read/write` 令牌权限范围，`matrix` 与 `mozia-mega` 统一通过 `MOZIA_API_ADMIN_TOKEN=nap_*` 调用 `/api/sso/*`、`/api/mozia/vendor-filing/*` 及受管后台接口（`/api/sso/funded-token*` 仍额外强制校验 `X-SSO-Funding-Key`）；
+  - 退役三钱包中的 `legacy`（历史额度，[#41](https://github.com/MoziaVerse/mozia-api/issues/41)）：启动时幂等执行 `MigrateMoziaLegacyWalletToGift` 将存量 `legacy` 余额及未结预留 `legacy_quota` 合并至 `gift`（赠送额度），钱包精简为 `gift` / `paid` 双桶，套餐余额购买仅扣 `paid`；
+  - 模型定价全面切换为 `main` 计费表达式并支持存量渠道渐进迁移：整体移除 `pkg/taskbilling`（`TaskBilling`）、`VideoInputRatio` 与 `ReferenceVideoPrice`（保留 `user_model_ratio`、`channel_cost_pricing`、`official_pricing`），内置插件对齐 `main` `usageSchema` 表达式计费，并提供 `GET/POST /api/mozia/channels/migrate-task-plugins`、`MOZIA_AUTO_MIGRATE_PLUGIN_CHANNELS` 及 Mozia Settings 页面将存量 `204/206/207` 渠道逐步迁移为 `type=61 (TaskPlugin)`；
+  - 合并 `origin/mozia` 新增的 5 个 Prometheus 监控提交（`pkg/metrics`、`/metrics`、`monitoring/feishu-webhook`），保持下线 `LogTypeRequestOutcome=8` 落库；代理商（`reseller_*`）模块暂按现状保留并由 [#44](https://github.com/MoziaVerse/mozia-api/issues/44) 跟踪后续重构；
+  - 三类数据库启动迁移与二次重启幂等已在本地 SQLite、PostgreSQL、MySQL 实跑通过（覆盖空库新装、独立日志库、存量 `mozia` 表结构原地升级、`legacy -> gift` 钱包合并、`204/206/207 -> 61` 渠道迁移及 D35 任务状态写回保留结算关联字段）；
   - 废弃旧 `PublicVideoAddress` 界面配置项（启动时仅单向回退注入 `main` 的 `TaskPublicAddress`）。
 - **视频、生图与语音插件化收口说明**：
   - `artsapi` 与 `moziah3` 两个内置任务插件除接入标准 `/v1/videos`（`openai_video`）与 `/v1/responses`（`openai_responses`）外，直接通过 `meta.routes` 声明暴露 `POST /v1/video/generations` 与 `GET /v1/video/generations/:task_id`（扁平响应契约：MoziaH3 返回网关签名产物地址 `/v1/tasks/:id/artifacts/video/content?access=...`，ArtsAPI 返回上游直链），宿主 `router/plugin-router.go` 通过 `pluginHandoffRoutes` 优先向插件路由转交（存量 `platform="206"` / `"207"` 任务无缝兼容），不再侵入 `relay_task.go`；`seedance` 任务插件绑定 `channelTypes: [204]`，承接 `/v1/videos` 与 `/v1/responses` 及存量 `platform="204"` 任务。
@@ -487,8 +490,9 @@ Mozia 原把登录和管理操作写入用量表 `logs`（类型 7、3）。采�
 ## 6. 发布前数据盘点与延期观察待办（先记账，稍后再议）
 
 1. **生产环境变量与配置核对（发布前必查）**
-   - 配齐新增服务凭证：`MOZIA_SSO_SERVICE_TOKEN`（网关与 `matrix` / 运营脚本同步）、`MOZIA_MEGA_CATALOG_SERVICE_TOKEN`（网关与 `mozia-mega` 同步）。
-   - 核查任务配置项：`TaskPublicAddress`（替代旧 `PublicVideoAddress`）及 `TASK_TIMEOUT_MINUTES`（未显式设置时默认已改为 4,320 分钟 / 72 小时）。
+   - 在网关「安全与访问」以 Root 账户创建最小权限 `nap_*` Scoped PAT 并同步至调用方 `MOZIA_API_ADMIN_TOKEN`：`matrix` 包含 `sso_bridge:read/write` 与所需管理范围，`mozia-mega` 包含 `vendor_filing:read/write` 与所需管理范围；无需配置 `MOZIA_SSO_SERVICE_TOKEN` 或 `MOZIA_MEGA_CATALOG_SERVICE_TOKEN`。
+   - 核查任务配置项：`TaskPublicAddress`（替代旧 `PublicVideoAddress`）、`TASK_TIMEOUT_MINUTES`（未显式设置时默认已改为 4,320 分钟 / 72 小时），以及按需渐进执行 `204/206/207 -> 61` 任务插件渠道迁移（控制台「Mozia 设置 → 任务插件渠道迁移」、API `POST /api/mozia/channels/migrate-task-plugins` 或环境变量 `MOZIA_AUTO_MIGRATE_PLUGIN_CHANNELS`）。
+   - 如开启 Prometheus 指标抓取，按需配置 `METRICS_BEARER_TOKEN`。
 2. **存量生产数据只读盘点与维护窗口收尾**
    - **火山原生超期在途任务（Q03）**：只读盘点提交已超过 72 小时的未完成火山原生任务（升级启动后会被统一超时扫描退款）。
    - **2025-02-22 ～ 2026-02-22 历史未结任务**：只读核对是否存在未结、已预扣旧任务，避免因新旧分界常量差异影响退款资格。
@@ -497,4 +501,5 @@ Mozia 原把登录和管理操作写入用量表 `logs`（类型 7、3）。采�
    - **停机切换收尾（Q19）**：停机窗口内让可完成任务自然收尾，无法接续的在途任务按原计费上下文判失败并核对单次退款幂等。
 3. **延期与观察清理项（不阻塞上线）**
    - **火山原生列表/删除接口下线**：确认外部无客户直连调用 `GET/DELETE /api/v3/contents/generations/tasks` 后，整体移除 `controller/volcengine_video.go`。
-   - **工单闭环与历史余额评估**：生产切换并回归验收通过后关闭 [#39](https://github.com/MoziaVerse/mozia-api/issues/39) 与 [#40](https://github.com/MoziaVerse/mozia-api/issues/40)；`legacy` 历史余额是否退役按 [#41](https://github.com/MoziaVerse/mozia-api/issues/41) 后续独立只读评估，本轮保持现状。
+   - **代理商模块重构**：按 [#44](https://github.com/MoziaVerse/mozia-api/issues/44) 在后续迭代中对 `reseller_*` 多租户模块进行统一重构。
+   - **工单闭环**：生产切换并回归验收通过后关闭 [#39](https://github.com/MoziaVerse/mozia-api/issues/39)、[#40](https://github.com/MoziaVerse/mozia-api/issues/40) 与 [#41](https://github.com/MoziaVerse/mozia-api/issues/41)。
