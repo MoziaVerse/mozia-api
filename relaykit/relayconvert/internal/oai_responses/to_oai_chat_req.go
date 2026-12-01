@@ -134,7 +134,7 @@ func validateResponsesRequestChatUnsupportedFields(req *dto.OpenAIResponsesReque
 		unsupported = append(unsupported, "context_management")
 	}
 	if len(unsupported) > 0 {
-		return reasoning.AsClientError(fmt.Errorf("responses to chat conversion does not support stateful fields: %s", strings.Join(unsupported, ", ")))
+		return fmt.Errorf("responses to chat conversion does not support stateful fields: %s", strings.Join(unsupported, ", "))
 	}
 	return nil
 }
@@ -395,19 +395,12 @@ func responsesRequestToolsToChat(raw json.RawMessage) ([]dto.ToolCallRequest, er
 		}
 		toolType := strings.TrimSpace(kitutil.Interface2String(tool["type"]))
 		if toolType == "function" {
-			var strict *bool
-			if rawStrict, hasStrict := tool["strict"]; hasStrict && rawStrict != nil {
-				if v, ok := rawStrict.(bool); ok {
-					strict = &v
-				}
-			}
 			out = append(out, dto.ToolCallRequest{
 				Type: "function",
 				Function: dto.FunctionRequest{
 					Name:        strings.TrimSpace(kitutil.Interface2String(tool["name"])),
 					Description: kitutil.Interface2String(tool["description"]),
 					Parameters:  kitutil.ObjectMember(rawTool, "parameters"),
-					Strict:      strict,
 				},
 			})
 			continue

@@ -2,7 +2,6 @@ package claudemessages
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -49,9 +48,7 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 		return nil, reasoning.AsClientError(err)
 	}
 
-	options := convmeta.OptionsOf(info)
-	isOpenRouter := options.OpenRouterDialect
-	requiresStringAssistantContent := false
+	isOpenRouter := convmeta.OptionsOf(info).OpenRouterDialect
 	if isOpenRouter {
 		if effort := claudeRequest.GetEfforts(); effort != "" {
 			effortBytes, _ := kitutil.Marshal(effort)
@@ -93,35 +90,6 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 				openAIRequest.Model = openAIRequest.Model + thinkingSuffix
 			}
 		}
-		shortModel := strings.ToLower(openAIRequest.Model[strings.LastIndex(openAIRequest.Model, "/")+1:])
-		switch {
-		case shortModel == "deepseek-v4-flash" || shortModel == "deepseek-v4-pro" || shortModel == "kimi-k3":
-			requiresStringAssistantContent = true
-			openAIRequest.ReasoningConversion = nil
-			openAIRequest.ReasoningEffort = ""
-			if shortModel != "kimi-k3" && claudeRequest.Thinking != nil {
-				switch claudeRequest.Thinking.Type {
-				case "enabled", "adaptive":
-					openAIRequest.THINKING = json.RawMessage(`{"type":"enabled"}`)
-				case "disabled":
-					openAIRequest.THINKING = json.RawMessage(`{"type":"disabled"}`)
-				default:
-					return nil, reasoning.AsClientError(fmt.Errorf("unsupported thinking type: %q", claudeRequest.Thinking.Type))
-				}
-			}
-			if shortModel == "kimi-k3" || claudeRequest.Thinking == nil || claudeRequest.Thinking.Type != "disabled" {
-				effort := claudeRequest.GetEfforts()
-				if effort == "medium" || effort == "xhigh" {
-					effort = "high"
-				}
-				openAIRequest.ReasoningEffort = effort
-				effectiveEffort = reasoning.Effort(effort)
-			} else {
-				effectiveEffort = reasoning.EffortNone
-			}
-		case strings.HasPrefix(shortModel, "gpt-4"):
-			openAIRequest.ReasoningEffort = ""
-		}
 	}
 	if info != nil && effectiveEffort != "" {
 		info.SetReasoningEffort(string(effectiveEffort))
@@ -142,91 +110,20 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 				Name:        claudeTool.Name,
 				Description: claudeTool.Description,
 				Parameters:  claudeTool.InputSchema,
-				Strict:      claudeTool.Strict,
 			},
 		}
 		openAITools = append(openAITools, openAITool)
 	}
 	openAIRequest.Tools = openAITools
-	if claudeRequest.ToolChoice != nil {
-		rawChoice, err := kitutil.Marshal(claudeRequest.ToolChoice)
-		if err != nil {
-			return nil, reasoning.AsClientError(fmt.Errorf("invalid tool_choice: %w", err))
-		}
-		trimmedChoice := strings.TrimSpace(string(rawChoice))
-		if trimmedChoice != "" && trimmedChoice != "null" {
-			if !strings.HasPrefix(trimmedChoice, "{") {
-				return nil, reasoning.AsClientError(fmt.Errorf("invalid tool_choice: expected object"))
-			}
-			var choice struct {
-				Type                   string `json:"type"`
-				Name                   string `json:"name"`
-				DisableParallelToolUse *bool  `json:"disable_parallel_tool_use"`
-			}
-			if err := kitutil.Unmarshal(rawChoice, &choice); err != nil {
-				return nil, reasoning.AsClientError(fmt.Errorf("invalid tool_choice: %w", err))
-			}
-			switch choice.Type {
-			case "auto", "none":
-				openAIRequest.ToolChoice = choice.Type
-			case "any":
-				openAIRequest.ToolChoice = "required"
-			case "tool":
-				if choice.Name == "" {
-					return nil, reasoning.AsClientError(fmt.Errorf("tool_choice.name is required for type tool"))
-				}
-				openAIRequest.ToolChoice = map[string]any{
-					"type":     "function",
-					"function": map[string]string{"name": choice.Name},
-				}
-			default:
-				return nil, reasoning.AsClientError(fmt.Errorf("unsupported tool_choice type: %q", choice.Type))
-			}
-			if choice.DisableParallelToolUse != nil && choice.Type != "none" {
-				openAIRequest.ParallelTooCalls = kitutil.GetPointer(!*choice.DisableParallelToolUse)
-			}
-		}
-	}
 
 	openAIMessages := make([]dto.Message, 0)
-	mergeInlineSystem := options.Claude.MergeInlineSystemMessage
-	inlineSystem := ""
-	if mergeInlineSystem {
-		inlineParts := make([]string, 0, len(claudeRequest.Messages))
-		for _, m := range claudeRequest.Messages {
-			if m.Role != "system" {
-				continue
-			}
-			if m.IsStringContent() {
-				if text := m.GetStringContent(); text != "" {
-					inlineParts = append(inlineParts, text)
-				}
-				continue
-			}
-			contents, err := m.ParseContent()
-			if err != nil {
-				return nil, err
-			}
-			for _, c := range contents {
-				if c.Type != "text" && c.Type != "input_text" {
-					continue
-				}
-				if text := c.GetText(); text != "" {
-					inlineParts = append(inlineParts, text)
-				}
-			}
-		}
-		inlineSystem = strings.Join(inlineParts, "\n")
-	}
-
 	if claudeRequest.System != nil {
 		if claudeRequest.IsStringSystem() && claudeRequest.GetStringSystem() != "" {
 			openAIMessage := dto.Message{
 				Role: "system",
 			}
-			openAIMessage.SetStringContent(joinClaudeSystemText(claudeRequest.GetStringSystem(), inlineSystem))
+			openAIMessage.SetStringContent(claudeRequest.GetStringSystem())
 			openAIMessages = append(openAIMessages, openAIMessage)
-			inlineSystem = ""
 		} else {
 			systems := claudeRequest.ParseSystem()
 			if len(systems) > 0 {
@@ -235,7 +132,7 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 				}
 				isOpenRouterClaude := isOpenRouter && strings.HasPrefix(convmeta.UpstreamModelName(info), "anthropic/claude")
 				if isOpenRouterClaude {
-					systemMediaMessages := make([]dto.MediaContent, 0, len(systems)+1)
+					systemMediaMessages := make([]dto.MediaContent, 0, len(systems))
 					for _, system := range systems {
 						message := dto.MediaContent{
 							Type:         "text",
@@ -243,12 +140,6 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 							CacheControl: system.CacheControl,
 						}
 						systemMediaMessages = append(systemMediaMessages, message)
-					}
-					if inlineSystem != "" {
-						systemMediaMessages = append(systemMediaMessages, dto.MediaContent{
-							Type: "text",
-							Text: inlineSystem,
-						})
 					}
 					openAIMessage.SetMediaContent(systemMediaMessages)
 				} else {
@@ -258,17 +149,11 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 							systemStr.WriteString(*system.Text)
 						}
 					}
-					openAIMessage.SetStringContent(joinClaudeSystemText(systemStr.String(), inlineSystem))
+					openAIMessage.SetStringContent(systemStr.String())
 				}
 				openAIMessages = append(openAIMessages, openAIMessage)
-				inlineSystem = ""
 			}
 		}
-	}
-	if inlineSystem != "" {
-		sysMsg := dto.Message{Role: "system"}
-		sysMsg.SetStringContent(inlineSystem)
-		openAIMessages = append(openAIMessages, sysMsg)
 	}
 
 	type unnamedToolResult struct {
@@ -278,9 +163,6 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 	toolNames := make(map[string]string)
 	var unnamedToolResults []unnamedToolResult
 	for messageIndex, claudeMessage := range claudeRequest.Messages {
-		if mergeInlineSystem && claudeMessage.Role == "system" {
-			continue
-		}
 		openAIMessage := dto.Message{
 			Role: claudeMessage.Role,
 		}
@@ -293,36 +175,20 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 			}
 			var toolCalls []dto.ToolCallRequest
 			mediaMessages := make([]dto.MediaContent, 0, len(content))
-			var textBuilder strings.Builder
-			textOnly := true
 
 			for blockIndex, mediaMsg := range content {
 				if _, exists := toolNames[mediaMsg.Id]; !exists {
 					toolNames[mediaMsg.Id] = mediaMsg.Name
 				}
 				switch mediaMsg.Type {
-				case "thinking":
-					if mediaMsg.Thinking != nil {
-						openAIMessage.ReasoningContent = kitutil.GetPointer(openAIMessage.GetReasoningContent() + *mediaMsg.Thinking)
-					}
 				case "text", "input_text":
-					text := mediaMsg.GetText()
-					textBuilder.WriteString(text)
-					cacheControl := mediaMsg.CacheControl
-					if requiresStringAssistantContent && claudeMessage.Role == "assistant" {
-						cacheControl = nil
-					}
-					if len(cacheControl) > 0 {
-						textOnly = false
-					}
 					message := dto.MediaContent{
 						Type:         "text",
-						Text:         text,
-						CacheControl: cacheControl,
+						Text:         mediaMsg.GetText(),
+						CacheControl: mediaMsg.CacheControl,
 					}
 					mediaMessages = append(mediaMessages, message)
 				case "image":
-					textOnly = false
 					url := claudeImageSourceURL(mediaMsg.Source)
 					if url == "" {
 						sourceType := ""
@@ -344,12 +210,9 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 				case "document":
 					if mediaMsg.Source != nil && mediaMsg.Source.Type == "text" {
 						// A plain-text document keeps its content as a Chat text part.
-						docText := kitutil.Interface2String(mediaMsg.Source.Data)
-						textBuilder.WriteString(docText)
-						mediaMessages = append(mediaMessages, dto.MediaContent{Type: "text", Text: docText})
+						mediaMessages = append(mediaMessages, dto.MediaContent{Type: "text", Text: kitutil.Interface2String(mediaMsg.Source.Data)})
 						continue
 					}
-					textOnly = false
 					if mediaMsg.Source == nil || mediaMsg.Source.Type != "base64" || mediaMsg.Source.MediaType != "application/pdf" {
 						sourceType, mediaType := "", ""
 						if mediaMsg.Source != nil {
@@ -395,9 +258,6 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 					} else {
 						content, media := claudeToolResultToChat(mediaMsg.ParseMediaContent())
 						oaiToolMessage.SetStringContent(content)
-						if len(media) > 0 {
-							textOnly = false
-						}
 						// A Chat tool message only carries text. Images from the tool result
 						// join the user message this Claude message becomes, which lands right
 						// after the tool batch and keeps the tool messages contiguous.
@@ -411,14 +271,10 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 				openAIMessage.SetToolCalls(toolCalls)
 			}
 			if len(mediaMessages) > 0 {
-				if textOnly {
-					openAIMessage.SetStringContent(textBuilder.String())
-				} else {
-					openAIMessage.SetMediaContent(mediaMessages)
-				}
+				openAIMessage.SetMediaContent(mediaMessages)
 			}
 		}
-		if len(openAIMessage.ParseContent()) > 0 || len(openAIMessage.ToolCalls) > 0 || openAIMessage.ReasoningContent != nil {
+		if len(openAIMessage.ParseContent()) > 0 || len(openAIMessage.ToolCalls) > 0 {
 			openAIMessages = append(openAIMessages, openAIMessage)
 		}
 	}
@@ -480,16 +336,6 @@ func claudeImageSourceURL(source *dto.ClaudeMessageSource) string {
 		return ""
 	}
 	return fmt.Sprintf("data:%s;base64,%s", source.MediaType, data)
-}
-
-func joinClaudeSystemText(base, extra string) string {
-	if base == "" {
-		return extra
-	}
-	if extra == "" {
-		return base
-	}
-	return base + "\n" + extra
 }
 
 func requestToJSONString(v any) string {

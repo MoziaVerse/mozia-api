@@ -220,51 +220,15 @@ func GetAndValidOpenAIImageRequest(c *gin.Context, relayMode int) (*dto.ImageReq
 			c.Request.PostForm = formData
 			imageRequest.Prompt = formData.Get("prompt")
 			imageRequest.Model = formData.Get("model")
-			imageRequest.Quality = formData.Get("quality")
-			imageRequest.Size = formData.Get("size")
-			imageRequest.ResponseFormat = formData.Get("response_format")
-
 			if nValue := strings.TrimSpace(formData.Get("n")); nValue != "" {
 				n, err := strconv.Atoi(nValue)
-				if err != nil {
-					return nil, fmt.Errorf("invalid n value: %w", err)
-				}
-				if n < 0 || n > dto.MaxImageN {
+				if err != nil || n < 0 || n > dto.MaxImageN {
 					return nil, fmt.Errorf("n must be an integer between 1 and %d", dto.MaxImageN)
 				}
 				imageRequest.N = common.GetPointer(uint(n))
 			}
-			if value := strings.TrimSpace(formData.Get("num_inference_steps")); value != "" {
-				parsed, err := strconv.ParseInt(value, 10, strconv.IntSize)
-				if err != nil {
-					return nil, fmt.Errorf("invalid num_inference_steps value: %w", err)
-				}
-				imageRequest.NumInferenceSteps = common.GetPointer(int(parsed))
-			}
-			if value := strings.TrimSpace(formData.Get("guidance_scale")); value != "" {
-				parsed, err := strconv.ParseFloat(value, 64)
-				if err != nil {
-					return nil, fmt.Errorf("invalid guidance_scale value: %w", err)
-				}
-				imageRequest.GuidanceScale = common.GetPointer(parsed)
-			}
-			if value := strings.TrimSpace(formData.Get("true_cfg_scale")); value != "" {
-				parsed, err := strconv.ParseFloat(value, 64)
-				if err != nil {
-					return nil, fmt.Errorf("invalid true_cfg_scale value: %w", err)
-				}
-				imageRequest.TrueCfgScale = common.GetPointer(parsed)
-			}
-			if value := strings.TrimSpace(formData.Get("seed")); value != "" {
-				parsed, err := strconv.ParseInt(value, 10, 64)
-				if err != nil {
-					return nil, fmt.Errorf("invalid seed value: %w", err)
-				}
-				imageRequest.Seed = common.GetPointer(parsed)
-			}
-			if formData.Has("negative_prompt") {
-				imageRequest.NegativePrompt = common.GetPointer(formData.Get("negative_prompt"))
-			}
+			imageRequest.Quality = formData.Get("quality")
+			imageRequest.Size = formData.Get("size")
 			if parameters := formData.Get("parameters"); parameters != "" {
 				imageRequest.Extra = map[string]json.RawMessage{"parameters": json.RawMessage(parameters)}
 			}
@@ -286,12 +250,6 @@ func GetAndValidOpenAIImageRequest(c *gin.Context, relayMode int) (*dto.ImageReq
 			}
 			if imageRequest.N == nil || *imageRequest.N == 0 {
 				imageRequest.N = common.GetPointer(uint(1))
-			}
-			if strings.TrimSpace(imageRequest.Model) == "" {
-				return nil, errors.New("model is required")
-			}
-			if strings.TrimSpace(imageRequest.Prompt) == "" {
-				return nil, errors.New("prompt is required")
 			}
 
 			hasWatermark := formData.Has("watermark")

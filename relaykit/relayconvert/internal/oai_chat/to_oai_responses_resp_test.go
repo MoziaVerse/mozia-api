@@ -262,12 +262,12 @@ func TestChatCompletionsStreamToResponsesEmitsReasoningSummaryPartLifecycle(t *t
 	assert.Equal(t, 0, lo.FromPtr(partAdded.OutputIndex))
 	assert.Equal(t, 0, lo.FromPtr(partAdded.SummaryIndex))
 	require.NotNil(t, partAdded.Part)
-	assert.Equal(t, &dto.ResponsesReasoningSummaryPart{Type: "summary_text"}, partAdded.Part)
+	assert.Equal(t, dto.ResponsesReasoningSummaryPart{Type: "summary_text"}, *partAdded.Part)
 
 	partDone := events[9].Payload
 	assert.Equal(t, "resp_1_reasoning_0", partDone.ItemID)
 	require.NotNil(t, partDone.Part)
-	assert.Equal(t, &dto.ResponsesReasoningSummaryPart{Type: "summary_text", Text: "think"}, partDone.Part)
+	assert.Equal(t, dto.ResponsesReasoningSummaryPart{Type: "summary_text", Text: "think"}, *partDone.Part)
 }
 
 func TestChatCompletionsStreamToResponsesReopensItemsAfterMidStreamFinishReason(t *testing.T) {

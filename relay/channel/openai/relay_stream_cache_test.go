@@ -46,7 +46,6 @@ func TestOaiStreamHandlerNormalizesCachedTokens(t *testing.T) {
 	usage, err := OaiStreamHandler(c, info, resp)
 	require.Nil(t, err)
 	require.Equal(t, 1280, usage.PromptTokensDetails.CachedTokens)
-	assert.True(t, usage.CacheUsageReported)
 	require.Contains(t, recorder.Body.String(), `"prompt_tokens_details":{"cached_tokens":1280},"cached_tokens":1280`)
 }
 
@@ -70,7 +69,6 @@ func TestOpenaiHandlerNormalizesMissingCachedTokens(t *testing.T) {
 	usage, err := OpenaiHandler(c, info, resp)
 	require.Nil(t, err)
 	require.Zero(t, usage.PromptTokensDetails.CachedTokens)
-	assert.False(t, usage.CacheUsageReported, "normalizing an absent field to zero must not invent upstream reporting")
 	require.Contains(t, recorder.Body.String(), `"prompt_tokens_details":{"cached_tokens":0}`)
 	require.Contains(t, recorder.Body.String(), `"cached_tokens":0`)
 }
@@ -83,15 +81,14 @@ func TestOaiStreamHandlerPreservesEarlierCacheReport(t *testing.T) {
 		name      string
 		channel   int
 		cacheData string
-		reported  bool
 		cached    int
 		estimated bool
 	}{
-		{"missing", constant.ChannelTypeOpenAI, `"choices":[{"delta":{"content":"OK"}}]`, false, 0, false},
-		{"explicit-zero", constant.ChannelTypeOpenAI, `"usage":{"prompt_tokens_details":{"cached_tokens":0}}`, true, 0, false},
-		{"positive", constant.ChannelTypeOpenAI, `"usage":{"prompt_tokens_details":{"cached_tokens":80}}`, true, 80, false},
-		{"moonshot-zero", constant.ChannelTypeMoonshot, `"choices":[{"usage":{"cached_tokens":0}}]`, true, 0, false},
-		{"estimated", constant.ChannelTypeOpenAI, `"usage":{"prompt_tokens_details":{"cached_tokens":80}}`, true, 80, true},
+		{"missing", constant.ChannelTypeOpenAI, `"choices":[{"delta":{"content":"OK"}}]`, 0, false},
+		{"explicit-zero", constant.ChannelTypeOpenAI, `"usage":{"prompt_tokens_details":{"cached_tokens":0}}`, 0, false},
+		{"positive", constant.ChannelTypeOpenAI, `"usage":{"prompt_tokens_details":{"cached_tokens":80}}`, 80, false},
+		{"moonshot-zero", constant.ChannelTypeMoonshot, `"choices":[{"usage":{"cached_tokens":0}}]`, 0, false},
+		{"estimated", constant.ChannelTypeOpenAI, `"usage":{"prompt_tokens_details":{"cached_tokens":80}}`, 80, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			finalUsage := `,"usage":{"prompt_tokens":100,"completion_tokens":1,"total_tokens":101}`
@@ -112,7 +109,6 @@ func TestOaiStreamHandlerPreservesEarlierCacheReport(t *testing.T) {
 			require.Nil(t, apiErr)
 			require.NotNil(t, usage)
 			assert.Equal(t, 100, usage.PromptTokens)
-			assert.Equal(t, test.reported, usage.CacheUsageReported)
 			assert.Equal(t, test.cached, usage.PromptTokensDetails.CachedTokens)
 		})
 	}

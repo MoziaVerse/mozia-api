@@ -2,10 +2,12 @@ package openai
 
 import (
 	"bytes"
-	"fmt"
 	"io"
 	"math"
+	"mime"
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -17,6 +19,33 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
+
+func audioFormatFromContentType(contentType string) string {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		mediaType = strings.TrimSpace(strings.Split(contentType, ";")[0])
+	}
+	switch strings.ToLower(strings.TrimSpace(mediaType)) {
+	case "audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave":
+		return "wav"
+	case "audio/flac", "audio/x-flac":
+		return "flac"
+	case "audio/ogg", "application/ogg":
+		return "ogg"
+	case "audio/opus":
+		return "opus"
+	case "audio/mpeg", "audio/mp3":
+		return "mp3"
+	case "audio/aac", "audio/x-aac":
+		return "aac"
+	case "audio/webm":
+		return "webm"
+	case "audio/mp4", "audio/m4a", "audio/x-m4a":
+		return "m4a"
+	default:
+		return ""
+	}
+}
 
 func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) *dto.Usage {
 	// the status code has been judged before, if there is a body reading failure,
@@ -35,6 +64,7 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 		}
 		c.Writer.Header().Set(k, v[0])
 	}
+
 	if info.IsStream {
 		c.Writer.WriteHeader(resp.StatusCode)
 		helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
@@ -59,22 +89,27 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 		bodyBytes, err := io.ReadAll(resp.Body)
 		if err != nil {
 			logger.LogError(c, common.LogText("failed to read TTS response body: %v", err))
+			c.Writer.WriteHeader(resp.StatusCode)
 			c.Writer.WriteHeaderNow()
 			return usage
 		}
 
-		// 必须在写响应头前设置，避免客户端退回 chunked 传输。
-		c.Writer.Header().Set("Content-Length", fmt.Sprintf("%d", len(bodyBytes)))
+		// 必须在写响应头前设置 Content-Length，避免客户端（含经由 Provider Plugin 转换后的响应）退回 chunked 传输。
+		c.Writer.Header().Set("Content-Length", strconv.Itoa(len(bodyBytes)))
+		c.Writer.WriteHeader(resp.StatusCode)
 		c.Writer.WriteHeaderNow()
 		_, err = c.Writer.Write(bodyBytes)
 		if err != nil {
 			logger.LogError(c, common.LogText("failed to write TTS response: %v", err))
 		}
 
-		// 计算音频时长并更新 usage
-		audioFormat := "mp3" // 默认格式
-		if audioReq, ok := info.Request.(*dto.AudioRequest); ok && audioReq.ResponseFormat != "" {
-			audioFormat = audioReq.ResponseFormat
+		// 计算音频时长并更新 usage：优先按实际返回的音频容器类型解析（例如自部署 TTS 默认或回退返回 audio/wav），否则按请求格式
+		audioFormat := audioFormatFromContentType(resp.Header.Get("Content-Type"))
+		if audioFormat == "" {
+			audioFormat = "mp3"
+			if audioReq, ok := info.Request.(*dto.AudioRequest); ok && audioReq.ResponseFormat != "" {
+				audioFormat = audioReq.ResponseFormat
+			}
 		}
 
 		var duration float64

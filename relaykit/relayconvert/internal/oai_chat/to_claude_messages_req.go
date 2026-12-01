@@ -17,9 +17,6 @@ import (
 )
 
 func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, textRequest dto.GeneralOpenAIRequest) (*dto.ClaudeRequest, error) {
-	if textRequest.N != nil && *textRequest.N != 1 {
-		return nil, reasoning.AsClientError(fmt.Errorf("Claude conversion only supports n=1"))
-	}
 	opts := convmeta.OptionsOf(info)
 	claudeTools := make([]any, 0, len(textRequest.Tools))
 
@@ -32,7 +29,6 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 			Name:        tool.Function.Name,
 			Description: tool.Function.Description,
 			InputSchema: inputSchema,
-			Strict:      tool.Function.Strict,
 		})
 	}
 
@@ -108,26 +104,6 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 	convdiag.Add(c, diagnostics...)
 	if err := sharedclaude.ApplyReasoning(c, &claudeRequest, info, sourceReasoning, true); err != nil {
 		return nil, reasoning.AsClientError(err)
-	}
-	if format := textRequest.ResponseFormat; format != nil && format.Type != "" && format.Type != "text" {
-		if format.Type != "json_schema" {
-			return nil, reasoning.AsClientError(fmt.Errorf("Claude conversion requires response_format.type=json_schema, got %q", format.Type))
-		}
-		var schema dto.FormatJsonSchema
-		if err := kitutil.Unmarshal(format.JsonSchema, &schema); err != nil {
-			return nil, reasoning.AsClientError(fmt.Errorf("invalid response_format.json_schema: %w", err))
-		}
-		if _, ok := schema.Schema.(map[string]any); !ok {
-			return nil, reasoning.AsClientError(fmt.Errorf("response_format.json_schema.schema must be an object"))
-		}
-		config := map[string]any{}
-		if len(claudeRequest.OutputConfig) > 0 {
-			if err := kitutil.Unmarshal(claudeRequest.OutputConfig, &config); err != nil {
-				return nil, err
-			}
-		}
-		config["format"] = map[string]any{"type": "json_schema", "schema": schema.Schema}
-		claudeRequest.OutputConfig, _ = kitutil.Marshal(config)
 	}
 	if claudeRequest.MaxTokens == nil {
 		if defaultMaxTokens, configured := opts.Claude.DefaultMaxTokensFor(claudeRequest.Model); configured {
@@ -232,9 +208,8 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 				for _, ctx := range message.ParseContent() {
 					if ctx.Type == "text" && ctx.Text != "" {
 						systemMessages = append(systemMessages, dto.ClaudeMediaMessage{
-							Type:         "text",
-							Text:         kitutil.GetPointer[string](ctx.Text),
-							CacheControl: ctx.CacheControl,
+							Type: "text",
+							Text: kitutil.GetPointer[string](ctx.Text),
 						})
 					}
 				}
@@ -293,9 +268,8 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 				case "text":
 					if mediaMessage.Text != "" {
 						claudeMediaMessages = append(claudeMediaMessages, dto.ClaudeMediaMessage{
-							Type:         "text",
-							Text:         kitutil.GetPointer[string](mediaMessage.Text),
-							CacheControl: mediaMessage.CacheControl,
+							Type: "text",
+							Text: kitutil.GetPointer[string](mediaMessage.Text),
 						})
 					}
 				default:
@@ -322,9 +296,6 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 							Severity: types.ConversionDiagnosticError,
 						})
 						continue
-					}
-					if len(mediaMessage.CacheControl) > 0 {
-						block.CacheControl = mediaMessage.CacheControl
 					}
 					claudeMediaMessages = append(claudeMediaMessages, block)
 					continue

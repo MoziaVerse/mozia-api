@@ -64,9 +64,6 @@ type ClaudeOptions struct {
 	// emitted by cross-protocol conversion. Empty keeps the compatibility
 	// baseline web_search_20250305.
 	WebSearchToolVersion string
-	// MergeInlineSystemMessage merges inline role="system" messages into the
-	// leading system message for upstreams that require system at index 0.
-	MergeInlineSystemMessage bool
 }
 
 type GeminiOptions struct {

@@ -372,11 +372,6 @@ func handleNovaRequest(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) 
 		},
 	}
 
-	data, err := common.Marshal(response)
-	if err != nil {
-		return types.NewError(err, types.ErrorCodeBadResponseBody), nil
-	}
-	c.Header("Content-Type", "application/json")
-	service.IOCopyBytesGracefully(c, nil, data)
+	c.JSON(http.StatusOK, response)
 	return nil, &response.Usage
 }

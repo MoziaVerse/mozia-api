@@ -176,7 +176,6 @@ func responsesFunctionDeclarationsToClaudeTools(functions []dto.FunctionRequest)
 			Name:        function.Name,
 			Description: function.Description,
 			InputSchema: inputSchema,
-			Strict:      function.Strict,
 		})
 	}
 	return tools

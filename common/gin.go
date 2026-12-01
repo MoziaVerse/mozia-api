@@ -15,8 +15,6 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/pkg/errors"
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/net/http/httpproxy"
@@ -274,34 +272,6 @@ func GetContextKeyType[T any](c *gin.Context, key constant.ContextKey) (T, bool)
 	}
 	var t T
 	return t, false
-}
-
-func GetUserVisibleModel(c *gin.Context, fallback string) string {
-	return GetStringIfEmpty(GetContextKeyString(c, constant.ContextKeyUserVisibleModel), fallback)
-}
-
-func ApplyUserVisibleModel(c *gin.Context, data []byte) ([]byte, error) {
-	model := GetUserVisibleModel(c, "")
-	if model == "" {
-		return data, nil
-	}
-	return ReplaceResponseModel(data, model)
-}
-
-// ReplaceResponseModel changes protocol metadata only, never generated content,
-// tool arguments or arbitrary nested fields named "model".
-func ReplaceResponseModel(data []byte, model string) ([]byte, error) {
-	for _, path := range []string{"model", "modelVersion", "message.model", "response.model", "session.model"} {
-		if !gjson.GetBytes(data, path).Exists() {
-			continue
-		}
-		var err error
-		data, err = sjson.SetBytes(data, path, model)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return data, nil
 }
 
 // ApiError responds with err's text. When err is or wraps a *Message, the

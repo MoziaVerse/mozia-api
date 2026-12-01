@@ -319,9 +319,6 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 					"description": tool.Function.Description,
 					"parameters":  tool.Function.Parameters,
 				})
-				if tool.Function.Strict != nil {
-					tools[len(tools)-1]["strict"] = *tool.Function.Strict
-				}
 			default:
 				// Best-effort: keep original tool shape for unknown types.
 				var m map[string]any

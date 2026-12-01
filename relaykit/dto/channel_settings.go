@@ -39,11 +39,6 @@ type ChannelSettings struct {
 	// RequestPlugins lists the request plugin instances the channel binds,
 	// by instance id, in run order.
 	RequestPlugins []string `json:"request_plugins,omitempty"`
-	// HideReasoningWhenDisabled strips reasoning_content / reasoning from the
-	// response when the client asked to disable thinking (reasoning_effort=none,
-	// thinking.type=disabled, enable_thinking=false) but the upstream ignores the
-	// request and still emits reasoning. Only applies to OpenAI-format responses.
-	HideReasoningWhenDisabled bool `json:"hide_reasoning_when_disabled,omitempty"`
 }
 
 // BindsTaskPlugin reports whether the channel is bound to the task plugin,
@@ -118,24 +113,13 @@ const (
 	AwsApiTypeMantle      AwsApiType = "mantle"
 )
 
-type SupplierModelDeclaration struct {
-	ID              string `json:"id"`
-	Version         string `json:"version"`
-	ContextLength   int64  `json:"context_length"`
-	MaxOutputTokens int64  `json:"max_output_tokens"`
-}
-
 type ChannelOtherSettings struct {
-	SupplierDeclarations []SupplierModelDeclaration `json:"supplier_model_declarations,omitempty"`
-	SupplierPools        map[string]int64           `json:"supplier_pools,omitempty"`
-
-	AzureResponsesVersion                 string        `json:"azure_responses_version,omitempty"`
-	VertexKeyType                         VertexKeyType `json:"vertex_key_type,omitempty"`    // "json" or "api_key"
-	VertexProjectID                       string        `json:"vertex_project_id,omitempty"`  // 仅当 vertex_key_type=api_key 时使用；JSON 模式下从 service account 解析
-	VertexAPIVersion                      string        `json:"vertex_api_version,omitempty"` // Google 模型（Gemini、Imagen）请求路径版本："v1"（默认）或 "v1beta1"
-	OpenRouterEnterprise                  *bool         `json:"openrouter_enterprise,omitempty"`
-	ClaudeBetaQuery                       bool          `json:"claude_beta_query,omitempty"`           // Claude 渠道是否强制追加 ?beta=true
-	MergeInlineSystemMessage              bool          `json:"merge_inline_system_message,omitempty"` // 是否把 messages 中途的 system 消息并入首条（仅对强制 system 必须在首位的上游开启）
+	AzureResponsesVersion                 string                `json:"azure_responses_version,omitempty"`
+	VertexKeyType                         VertexKeyType         `json:"vertex_key_type,omitempty"`    // "json" or "api_key"
+	VertexProjectID                       string                `json:"vertex_project_id,omitempty"`  // 仅当 vertex_key_type=api_key 时使用；JSON 模式下从 service account 解析
+	VertexAPIVersion                      string                `json:"vertex_api_version,omitempty"` // Google 模型（Gemini、Imagen）请求路径版本："v1"（默认）或 "v1beta1"
+	OpenRouterEnterprise                  *bool                 `json:"openrouter_enterprise,omitempty"`
+	ClaudeBetaQuery                       bool                  `json:"claude_beta_query,omitempty"`          // Claude 渠道是否强制追加 ?beta=true
 	AllowServiceTier                      bool                  `json:"allow_service_tier,omitempty"`         // 是否允许 service_tier 透传（默认过滤以避免额外计费）
 	AllowInferenceGeo                     bool                  `json:"allow_inference_geo,omitempty"`        // 是否允许 inference_geo 透传（仅 Claude，默认过滤以满足数据驻留合规
 	AllowSpeed                            bool                  `json:"allow_speed,omitempty"`                // 是否允许 speed 透传（仅 Claude，默认过滤以避免意外切换推理速度模式）
@@ -200,14 +184,6 @@ const (
 	// relayconvert.ConverterGeminiContentToOpenAIResponses.
 	advancedCustomConverterClaudeMessagesToOpenAIResponses = "claude_messages_to_openai_responses"
 	advancedCustomConverterGeminiContentToOpenAIResponses  = "gemini_generate_content_to_openai_responses"
-
-	AdvancedCustomConverterNone                                         = advancedCustomConverterNone
-	AdvancedCustomConverterAnthropicMessagesToOpenAIChatCompletions     = advancedCustomConverterClaudeMessagesToOpenAIChat
-	AdvancedCustomConverterOpenAIChatCompletionsToAnthropicMessages     = advancedCustomConverterOpenAIChatToClaudeMessages
-	AdvancedCustomConverterOpenAIChatCompletionsToOpenAIResponses       = advancedCustomConverterOpenAIChatToOpenAIResponses
-	AdvancedCustomConverterOpenAIResponsesToOpenAIChatCompletions       = advancedCustomConverterOpenAIResponsesToOpenAIChat
-	AdvancedCustomConverterGeminiGenerateContentToOpenAIChatCompletions = advancedCustomConverterGeminiContentToOpenAIChat
-	AdvancedCustomConverterOpenAIChatCompletionsToGeminiGenerateContent = advancedCustomConverterOpenAIChatToGeminiContent
 )
 
 const (

@@ -219,10 +219,12 @@ func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
 	jsonData, err := common.Marshal(resp)
 	if err != nil {
 		common.SysError(common.LogText("error marshalling stream response: %s", err.Error()))
-		return fmt.Errorf("error marshalling stream response: %w", err)
+	} else {
+		c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("event: %s\n", resp.Type)})
+		c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonData)})
 	}
-	c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("event: %s\n", resp.Type)})
-	return StringData(c, string(jsonData))
+	_ = FlushWriter(c)
+	return nil
 }
 
 func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) {
@@ -231,21 +233,14 @@ func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) {
 	}
 
 	c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("event: %s\n", resp.Type)})
-	_ = StringData(c, data)
+	c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("data: %s\n", data)})
+	_ = FlushWriter(c)
 }
 
 func ResponseChunkData(c *gin.Context, resp dto.ResponsesStreamResponse, data string) error {
-	if c == nil || c.Writer == nil {
-		return errors.New("context or writer is nil")
-	}
 	if requestContextDone(c) {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
-	patched, err := common.ApplyUserVisibleModel(c, common.StringToByteSlice(data))
-	if err != nil {
-		return fmt.Errorf("failed to override response model: %w", err)
-	}
-	data = string(patched)
 
 	event := common.CustomEvent{Data: fmt.Sprintf("event: %s\n", resp.Type)}
 	if err := event.Render(c.Writer); err != nil {
@@ -266,11 +261,6 @@ func StringData(c *gin.Context, str string) error {
 	if requestContextDone(c) {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
-	data, err := common.ApplyUserVisibleModel(c, common.StringToByteSlice(str))
-	if err != nil {
-		return fmt.Errorf("failed to override response model: %w", err)
-	}
-	str = string(data)
 
 	c.Render(-1, common.CustomEvent{Data: "data: " + str})
 	return FlushWriter(c)

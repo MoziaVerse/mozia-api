@@ -42,7 +42,6 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 	// In that case the scanner stops without a transport error and the partial
 	// upstream usage remains billable.
 	streamFailed := false
-	messageStopped := false
 
 	sendResponsesEvent := func(eventType string, payload dto.ResponsesStreamResponse) bool {
 		payload.Type = eventType
@@ -114,7 +113,6 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 			maybeMarkClaudeRefusal(c, info, *claudeResponse.Delta.StopReason)
 		}
 		if claudeResponse.Type == "message_stop" {
-			messageStopped = true
 			info.StreamStatus.MarkCompleted()
 		}
 		if claudeResponse.Type == "message_start" && claudeResponse.Message != nil {
@@ -165,9 +163,6 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 	}
 	if streamFailed {
 		return claudeInfo.Usage, nil
-	}
-	if !messageStopped {
-		return nil, types.NewOpenAIError(fmt.Errorf("Claude stream ended before message_stop"), types.ErrorCodeBadResponseBody, http.StatusBadGateway)
 	}
 
 	HandleStreamFinalResponse(c, info, claudeInfo)

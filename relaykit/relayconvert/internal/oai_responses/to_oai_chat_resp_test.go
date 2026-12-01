@@ -1,15 +1,10 @@
 package oairesponses
 
 import (
-	"context"
-	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
-	oai_chat "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/oai_chat"
-	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
-	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -124,43 +119,6 @@ func TestResponsesResponseToChatCompletionsPreservesReasoningSummary(t *testing.
 	require.NoError(t, err)
 	assert.Equal(t, "first summary\n\nsecond summary", chat.Choices[0].Message.GetReasoningContent())
 	assert.Equal(t, "final", chat.Choices[0].Message.StringContent())
-
-	// Current Responses uses summary; retain the legacy content read above.
-	resp.Output[0].Summary = []dto.ResponsesReasoningSummaryPart{{Type: "summary_text", Text: "current summary"}}
-	chat, _, err = ResponsesResponseToChatCompletionsResponse(resp, "chatcmpl_1")
-	require.NoError(t, err)
-	assert.Equal(t, "current summary", chat.Choices[0].Message.GetReasoningContent())
-	roundTrip, _, err := oai_chat.ChatCompletionsResponseToResponsesResponse(chat, "resp_roundtrip")
-	require.NoError(t, err)
-	require.Len(t, roundTrip.Output, 2)
-	require.Len(t, roundTrip.Output[0].Summary, 1)
-	assert.Equal(t, "current summary", roundTrip.Output[0].Summary[0].Text)
-	require.Len(t, roundTrip.Output[1].Content, 1)
-	assert.Equal(t, "final", roundTrip.Output[1].Content[0].Text)
-}
-
-func TestChatResponsesToolStrictRoundTrip(t *testing.T) {
-	for _, strict := range []*bool{nil, lo.ToPtr(false), lo.ToPtr(true)} {
-		request := &dto.GeneralOpenAIRequest{
-			Model: "model", Messages: []dto.Message{{Role: "user", Content: "read"}},
-			Tools: []dto.ToolCallRequest{{Type: "function", Function: dto.FunctionRequest{Name: "read", Parameters: json.RawMessage(`{"type":"object"}`), Strict: strict}}},
-		}
-		responses, err := oai_chat.ChatCompletionsRequestToResponsesRequest(context.Background(), request)
-		require.NoError(t, err)
-		body, err := kitutil.Marshal(responses)
-		require.NoError(t, err)
-		var decoded struct {
-			Tools []map[string]any `json:"tools"`
-		}
-		require.NoError(t, kitutil.Unmarshal(body, &decoded))
-		require.Len(t, decoded.Tools, 1)
-		_, hasStrict := decoded.Tools[0]["strict"]
-		assert.Equal(t, strict != nil, hasStrict)
-		converted, err := ResponsesRequestToChatCompletionsRequest(context.Background(), responses)
-		require.NoError(t, err)
-		require.Len(t, converted.Tools, 1)
-		assert.Equal(t, strict, converted.Tools[0].Function.Strict)
-	}
 }
 
 func TestResponsesResponseToChatCompletionsSeparatesInterleavedOutputItems(t *testing.T) {

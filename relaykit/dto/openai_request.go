@@ -659,30 +659,6 @@ const (
 	//ContentTypeAudioUrl   = "audio_url"
 )
 
-// IsThinkingDisabled reports whether the client explicitly asked to turn
-// thinking off, using any of the common vendor spellings:
-//   - OpenAI:        "reasoning_effort": "none"
-//   - Claude/Doubao: "thinking": {"type": "disabled"}
-//   - Qwen:          "enable_thinking": false
-func (r *GeneralOpenAIRequest) IsThinkingDisabled() bool {
-	if r == nil {
-		return false
-	}
-	if strings.EqualFold(strings.TrimSpace(r.ReasoningEffort), "none") {
-		return true
-	}
-	if len(r.THINKING) > 0 {
-		var thinking Thinking
-		if err := kitutil.Unmarshal(r.THINKING, &thinking); err == nil && strings.EqualFold(thinking.Type, "disabled") {
-			return true
-		}
-	}
-	if len(r.EnableThinking) > 0 && strings.TrimSpace(string(r.EnableThinking)) == "false" {
-		return true
-	}
-	return false
-}
-
 func (m *Message) GetReasoningContent() string {
 	if m.ReasoningContent == nil && m.Reasoning == nil {
 		return ""
@@ -794,9 +770,6 @@ func (m *Message) ParseContent() []MediaContent {
 	// 尝试解析为数组
 	//var arrayContent []map[string]interface{}
 
-	if content, ok := m.Content.([]MediaContent); ok {
-		return content
-	}
 	arrayContent, ok := m.Content.([]any)
 	if !ok {
 		return contentList
@@ -818,7 +791,6 @@ func (m *Message) ParseContent() []MediaContent {
 			continue
 		}
 
-		previousLen := len(contentList)
 		switch contentType {
 		case ContentTypeText:
 			if text, ok := contentItem["text"].(string); ok {
@@ -891,20 +863,14 @@ func (m *Message) ParseContent() []MediaContent {
 				}
 			}
 		case ContentTypeVideoUrl:
-			var url string
-			switch video := contentItem["video_url"].(type) {
-			case string:
-				url = video
-			case map[string]any:
-				url, _ = video["url"].(string)
+			if videoUrl, ok := contentItem["video_url"].(string); ok {
+				contentList = append(contentList, MediaContent{
+					Type: ContentTypeVideoUrl,
+					VideoUrl: &MessageVideoUrl{
+						Url: videoUrl,
+					},
+				})
 			}
-			contentList = append(contentList, MediaContent{
-				Type:     ContentTypeVideoUrl,
-				VideoUrl: &MessageVideoUrl{Url: url},
-			})
-		}
-		if len(contentList) > previousLen && contentItem["cache_control"] != nil {
-			contentList[len(contentList)-1].CacheControl, _ = kitutil.Marshal(contentItem["cache_control"])
 		}
 	}
 

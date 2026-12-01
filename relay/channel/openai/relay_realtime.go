@@ -237,11 +237,6 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 					localUsage.OutputTokenDetails.AudioTokens += audioToken
 				}
 
-				message, err = common.ApplyUserVisibleModel(c, message)
-				if err != nil {
-					errChan <- fmt.Errorf("error overriding response model: %w", err)
-					return
-				}
 				if plugins != nil {
 					var responseUsage *dto.RealtimeUsage
 					if realtimeEvent.Response != nil {

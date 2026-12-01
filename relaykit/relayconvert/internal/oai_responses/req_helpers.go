@@ -145,15 +145,10 @@ func responsesRequestFunctionDeclarations(raw []byte) ([]dto.FunctionRequest, er
 		if name == "" {
 			continue
 		}
-		var strict *bool
-		if rawStrict, ok := tool["strict"].(bool); ok {
-			strict = &rawStrict
-		}
 		functions = append(functions, dto.FunctionRequest{
 			Name:        name,
 			Description: kitutil.Interface2String(tool["description"]),
 			Parameters:  kitutil.ObjectMember(rawTool, "parameters"),
-			Strict:      strict,
 		})
 	}
 	return functions, nil

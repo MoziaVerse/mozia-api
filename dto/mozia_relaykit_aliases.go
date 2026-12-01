@@ -147,7 +147,6 @@ type (
 	SimpleResponse                           = relaydto.SimpleResponse
 	StreamOptions                            = relaydto.StreamOptions
 	StringValue                              = relaydto.StringValue
-	SupplierModelDeclaration                 = relaydto.SupplierModelDeclaration
 	SyncableChannel                          = relaydto.SyncableChannel
 	TestResult                               = relaydto.TestResult
 	TextResponse                             = relaydto.TextResponse
@@ -167,19 +166,12 @@ type (
 )
 
 const (
-	AdvancedCustomAuthTypeHeader                                        = relaydto.AdvancedCustomAuthTypeHeader
-	AdvancedCustomAuthTypeNone                                          = relaydto.AdvancedCustomAuthTypeNone
-	AdvancedCustomAuthTypeQuery                                         = relaydto.AdvancedCustomAuthTypeQuery
-	AdvancedCustomBalancePath                                           = relaydto.AdvancedCustomBalancePath
-	AdvancedCustomConverterAnthropicMessagesToOpenAIChatCompletions     = relaydto.AdvancedCustomConverterAnthropicMessagesToOpenAIChatCompletions
-	AdvancedCustomConverterGeminiGenerateContentToOpenAIChatCompletions = relaydto.AdvancedCustomConverterGeminiGenerateContentToOpenAIChatCompletions
-	AdvancedCustomConverterNone                                         = relaydto.AdvancedCustomConverterNone
-	AdvancedCustomConverterOpenAIChatCompletionsToAnthropicMessages     = relaydto.AdvancedCustomConverterOpenAIChatCompletionsToAnthropicMessages
-	AdvancedCustomConverterOpenAIChatCompletionsToGeminiGenerateContent = relaydto.AdvancedCustomConverterOpenAIChatCompletionsToGeminiGenerateContent
-	AdvancedCustomConverterOpenAIChatCompletionsToOpenAIResponses       = relaydto.AdvancedCustomConverterOpenAIChatCompletionsToOpenAIResponses
-	AdvancedCustomConverterOpenAIResponsesToOpenAIChatCompletions       = relaydto.AdvancedCustomConverterOpenAIResponsesToOpenAIChatCompletions
-	AdvancedCustomConverterSGLangRerank                                 = relaydto.AdvancedCustomConverterSGLangRerank
-	AdvancedCustomModelListPath                                         = relaydto.AdvancedCustomModelListPath
+	AdvancedCustomAuthTypeHeader         = relaydto.AdvancedCustomAuthTypeHeader
+	AdvancedCustomAuthTypeNone           = relaydto.AdvancedCustomAuthTypeNone
+	AdvancedCustomAuthTypeQuery          = relaydto.AdvancedCustomAuthTypeQuery
+	AdvancedCustomBalancePath            = relaydto.AdvancedCustomBalancePath
+	AdvancedCustomConverterSGLangRerank  = relaydto.AdvancedCustomConverterSGLangRerank
+	AdvancedCustomModelListPath          = relaydto.AdvancedCustomModelListPath
 	AwsApiTypeInvokeModel                                               = relaydto.AwsApiTypeInvokeModel
 	AwsApiTypeMantle                                                    = relaydto.AwsApiTypeMantle
 	AwsKeyTypeAKSK                                                      = relaydto.AwsKeyTypeAKSK

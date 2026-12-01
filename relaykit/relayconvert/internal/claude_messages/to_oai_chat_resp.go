@@ -86,9 +86,8 @@ func StreamResponseClaude2OpenAI(claudeResponse *dto.ClaudeResponse) *dto.ChatCo
 					},
 				})
 			case "signature_delta":
-				// A signature is opaque metadata, not generated reasoning text.
-				// Native Messages forwarding preserves the original event.
-				return nil
+				signatureContent := "\n"
+				choice.Delta.ReasoningContent = &signatureContent
 			case "thinking_delta":
 				choice.Delta.ReasoningContent = claudeResponse.Delta.Thinking
 			case "citations_delta":
@@ -226,8 +225,14 @@ func ResponseClaude2OpenAI(claudeResponse *dto.ClaudeResponse) *dto.OpenAITextRe
 	}
 	var responseText strings.Builder
 	responseTextOffset := 0
-	var thinkingBuilder strings.Builder
+	var responseThinking string
+	if len(claudeResponse.Content) > 0 {
+		if claudeResponse.Content[0].Thinking != nil {
+			responseThinking = *claudeResponse.Content[0].Thinking
+		}
+	}
 	tools := make([]dto.ToolCallResponse, 0)
+	thinkingContent := ""
 	annotations := make([]any, 0)
 
 	fullTextResponse.Id = claudeResponse.Id
@@ -245,7 +250,7 @@ func ResponseClaude2OpenAI(claudeResponse *dto.ClaudeResponse) *dto.OpenAITextRe
 			})
 		case "thinking":
 			if message.Thinking != nil {
-				thinkingBuilder.WriteString(*message.Thinking)
+				thinkingContent = *message.Thinking
 			}
 		case "text":
 			text := message.GetText()
@@ -269,11 +274,13 @@ func ResponseClaude2OpenAI(claudeResponse *dto.ClaudeResponse) *dto.OpenAITextRe
 	if encodedAnnotations, err := marshalChatAnnotations(annotations); err == nil && len(encodedAnnotations) > 0 {
 		choice.Message.Annotations = encodedAnnotations
 	}
+	if len(responseThinking) > 0 {
+		choice.ReasoningContent = &responseThinking
+	}
 	if len(tools) > 0 {
 		choice.Message.SetToolCalls(tools)
 	}
-	if thinkingContent := thinkingBuilder.String(); thinkingContent != "" {
-		choice.ReasoningContent = &thinkingContent
+	if thinkingContent != "" {
 		choice.Message.ReasoningContent = &thinkingContent
 	}
 	fullTextResponse.Model = claudeResponse.Model

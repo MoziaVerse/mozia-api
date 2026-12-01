@@ -26,17 +26,6 @@ func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, fo
 		return nil
 	}
 
-	if info.SuppressReasoningContent {
-		stripped, skip, err := stripStreamReasoning(data)
-		if err != nil {
-			return err
-		}
-		if skip {
-			return nil
-		}
-		data = stripped
-	}
-
 	if !forceFormat && !thinkToContent {
 		return helper.StringData(c, data)
 	}
@@ -132,14 +121,13 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var lastStreamData string
 	var secondLastStreamData string // 保留倒数第二个stream data；部分兼容网关把完整usage放在倒数第二个事件
 	var reportedCachedTokens int
-	var cacheUsageReported bool
+	var hasReportedCachedTokens bool
 	seenStreamToolCalls := make(map[string]struct{})
 	var streamFunctionCallNames []string
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
-		service.ObserveSupplierResponse(c, info, []byte(data), true)
 		if cachedTokens, reported := extractReportedCachedTokens(info.ChannelType, common.StringToByteSlice(data)); reported {
-			reportedCachedTokens, cacheUsageReported = cachedTokens, true
+			reportedCachedTokens, hasReportedCachedTokens = cachedTokens, true
 		}
 		if lastStreamData != "" {
 			if err := HandleStreamFormat(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
@@ -161,9 +149,6 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 	})
 
-	if err := service.SupplierStreamError(c, info); err != nil {
-		return nil, err
-	}
 	info.StreamStatus.RequireTerminal()
 
 	// 处理最后的响应
@@ -199,11 +184,8 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		usage.CompletionTokens += toolCount * 7
 	}
 	applyUsagePostProcessing(info, usage, common.StringToByteSlice(usageFrame))
-	if cacheUsageReported {
-		usage.CacheUsageReported = true
-		if usage.PromptTokensDetails.CachedTokens == 0 {
-			usage.PromptTokensDetails.CachedTokens = reportedCachedTokens
-		}
+	if hasReportedCachedTokens && usage.PromptTokensDetails.CachedTokens == 0 {
+		usage.PromptTokensDetails.CachedTokens = reportedCachedTokens
 	}
 	if containStreamUsage && lastStreamData != "" &&
 		info.ChannelType != constant.ChannelTypeTaskPlugin &&
@@ -226,8 +208,6 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		info.CountBillableToolCall(dto.BuildInCallFunctionCall, name)
 	}
 
-	// Finish upstream accounting before the final event lets the client start its next request.
-	service.FinishSupplierAttempt(c, info, nil, false)
 	HandleFinalResponse(c, info, lastStreamData, responseId, createAt, model, systemFingerprint, usage, containStreamUsage)
 
 	return usage, nil
@@ -293,7 +273,6 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
-	service.ObserveSupplierResponse(c, info, responseBody, false)
 	logger.LogDebug(c, "upstream response body: %s", responseBody)
 	// Unmarshal to simpleResponse
 	if info.ChannelType == constant.ChannelTypeOpenRouter && info.ChannelOtherSettings.IsOpenRouterEnterprise() {
@@ -320,9 +299,6 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
 	}
 
-	if err := service.SupplierStreamError(c, info); err != nil {
-		return nil, err
-	}
 	info.ObserveResponseModel(simpleResponse.Model)
 	for _, choice := range simpleResponse.Choices {
 		if choice.FinishReason == constant.FinishReasonContentFilter {
@@ -366,18 +342,6 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 
 	switch info.RelayFormat {
 	case types.RelayFormatOpenAI:
-		if info.SuppressReasoningContent {
-			stripped, stripErr := stripResponseReasoning(responseBody)
-			if stripErr != nil {
-				logger.LogError(c, "failed to strip reasoning from response: "+stripErr.Error())
-			} else {
-				responseBody = stripped
-				for i := range simpleResponse.Choices {
-					simpleResponse.Choices[i].Message.ReasoningContent = nil
-					simpleResponse.Choices[i].Message.Reasoning = nil
-				}
-			}
-		}
 		if usageModified {
 			usageJSON, err := common.Marshal(simpleResponse.Usage)
 			if err != nil {
@@ -425,7 +389,6 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		responseBody = geminiRespStr
 	}
 
-	service.FinishSupplierAttempt(c, info, nil, false)
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
 	return &simpleResponse.Usage, nil

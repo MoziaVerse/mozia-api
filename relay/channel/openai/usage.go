@@ -20,9 +20,6 @@ func applyUsagePostProcessing(info *relaycommon.RelayInfo, usage *dto.Usage, res
 	if info == nil || usage == nil {
 		return
 	}
-	if _, reported := extractReportedCachedTokens(info.ChannelType, responseBody); reported {
-		usage.CacheUsageReported = true
-	}
 
 	switch info.ChannelType {
 	case constant.ChannelTypeDeepSeek:

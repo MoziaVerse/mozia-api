@@ -434,7 +434,7 @@ func (s *ChatToResponsesStreamState) startText() []ChatToResponsesStreamEvent {
 	if !s.textStarted {
 		s.textStarted = true
 		s.textOutputIndex = s.nextIndex(chatToResponsesOutputRef{Kind: "message", Segment: s.textSegment})
-		events := []ChatToResponsesStreamEvent{s.event(responsesEventOutputItemAdded, dto.ResponsesStreamResponse{
+		return []ChatToResponsesStreamEvent{s.event(responsesEventOutputItemAdded, dto.ResponsesStreamResponse{
 			Type:        responsesEventOutputItemAdded,
 			OutputIndex: intPtr(s.textOutputIndex),
 			Item: &dto.ResponsesOutput{
@@ -445,20 +445,6 @@ func (s *ChatToResponsesStreamState) startText() []ChatToResponsesStreamEvent {
 				Content: []dto.ResponsesOutputContent{},
 			},
 		})}
-		if s.EmitSequenceNumber {
-			events = append(events, s.event("response.content_part.added", dto.ResponsesStreamResponse{
-				Type:         "response.content_part.added",
-				OutputIndex:  intPtr(s.textOutputIndex),
-				ContentIndex: intPtr(0),
-				ItemID:       s.messageID(),
-				Part: &dto.ResponsesOutputContent{
-					Type:        "output_text",
-					Text:        "",
-					Annotations: []any{},
-				},
-			}))
-		}
-		return events
 	}
 	return nil
 }
@@ -636,23 +622,6 @@ func (s *ChatToResponsesStreamState) doneDeltaEvents() []ChatToResponsesStreamEv
 			textDone.Text = kitutil.GetPointer(s.text.String())
 		}
 		events = append(events, s.event("response.output_text.done", textDone))
-		if s.EmitSequenceNumber {
-			annotations := s.annotations
-			if annotations == nil {
-				annotations = []any{}
-			}
-			events = append(events, s.event("response.content_part.done", dto.ResponsesStreamResponse{
-				Type:         "response.content_part.done",
-				OutputIndex:  intPtr(s.textOutputIndex),
-				ContentIndex: intPtr(0),
-				ItemID:       s.messageID(),
-				Part: &dto.ResponsesOutputContent{
-					Type:        "output_text",
-					Text:        s.text.String(),
-					Annotations: annotations,
-				},
-			}))
-		}
 		closedMessage := s.messageOutput(status)
 		events = append(events, s.event(responsesEventOutputItemDone, dto.ResponsesStreamResponse{
 			Type:        responsesEventOutputItemDone,
