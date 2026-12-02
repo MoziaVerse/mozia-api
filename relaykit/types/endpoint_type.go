@@ -18,7 +18,6 @@ const (
 	EndpointTypeImageGeneration       EndpointType = "image-generation"
 	EndpointTypeEmbeddings            EndpointType = "embeddings"
 	EndpointTypeOpenAIVideo           EndpointType = "openai-video"
-	EndpointTypeVolcengineVideo       EndpointType = "volcengine-video"
 )
 
 // Finish reasons shared by the OpenAI-compatible response formats.

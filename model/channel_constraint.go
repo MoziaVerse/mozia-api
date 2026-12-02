@@ -3,7 +3,6 @@ package model
 import (
 	"slices"
 
-	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
@@ -95,17 +94,6 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 	case dto.FilterRequestPath:
 		if filter.RequestPath == "" {
 			return true
-		}
-		if filter.RequestPath == constant.VolcengineVideoTaskPath {
-			if common.SupportsVolcengineVideo(ch.Type) {
-				return true
-			}
-			if ch.Type == constant.ChannelTypeTaskPlugin || ch.Type == constant.ChannelTypeNewAPI {
-				return ch.GetSetting().BindsTaskPlugin("doubao") || providerChannelServes(ch, filter.RequestPath, modelName)
-			}
-			if !constant.IsAdvancedCustomChannel(ch.Type) {
-				return false
-			}
 		}
 		if !constant.IsAdvancedCustomChannel(ch.Type) {
 			return true

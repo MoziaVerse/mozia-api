@@ -570,47 +570,23 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 	if err != nil {
 		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassTransport, resp.StatusCode, err.Error())
 	}
-
-	return applyVideoTaskPollResult(ctx, adaptor, ch.Id, task, resp, responseBody)
-}
-
-// ApplyVideoTaskResponse shares polling settlement with native task queries.
-// Only the winner of the terminal-state CAS may settle or refund the task.
-func ApplyVideoTaskResponse(ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task, responseBody []byte) error {
-	if task == nil || task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure {
-		return nil
-	}
-	return applyVideoTaskPollResult(ctx, adaptor, task.ChannelId, task, &http.Response{StatusCode: http.StatusOK}, responseBody)
-}
-
-func applyVideoTaskPollResult(ctx context.Context, adaptor TaskPollingAdaptor, channelID int, task *model.Task, resp *http.Response, responseBody []byte) error {
-	if task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure {
-		return nil
-	}
-	snap := task.Snapshot()
-	taskId := task.GetUpstreamTaskID()
-	var err error
 	logger.LogDebug(ctx, "updateVideoSingleTask response: %s", responseBody)
 
-	statusCode := http.StatusOK
-	if resp != nil && resp.StatusCode > 0 {
-		statusCode = resp.StatusCode
-	}
-	switch classifyPollHTTP(statusCode) {
+	switch classifyPollHTTP(resp.StatusCode) {
 	case pollClassNotFound:
-		logger.LogWarn(ctx, common.LogText("task %s poll %s (failures=%d, http=%d): %s", task.TaskID, pollClassNotFound, task.PrivateData.PollFailures, statusCode, unrecognizedPollDetail("", responseBody)))
+		logger.LogWarn(ctx, common.LogText("task %s poll %s (failures=%d, http=%d): %s", task.TaskID, pollClassNotFound, task.PrivateData.PollFailures, resp.StatusCode, unrecognizedPollDetail("", responseBody)))
 		return failTaskFromPoll(ctx, adaptor, task, snap.Status, "Upstream task not found")
 	case pollClassAuth:
-		logger.LogWarn(ctx, common.LogText("task poll auth failure channel_id=%d task=%s http=%d", channelID, task.TaskID, statusCode))
-		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassAuth, statusCode, "")
+		logger.LogWarn(ctx, common.LogText("task poll auth failure channel_id=%d task=%s http=%d", ch.Id, task.TaskID, resp.StatusCode))
+		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassAuth, resp.StatusCode, "")
 	case pollClassTransient:
-		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassTransient, statusCode, "")
+		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassTransient, resp.StatusCode, "")
 	}
 
 	taskResult := &relaycommon.TaskInfo{}
 	// try parse as New API response format
 	var responseItems taskdto.TaskResponse[model.Task]
-	if task.Platform != constant.TaskPlatformVolcengineVideo && common.Unmarshal(responseBody, &responseItems) == nil && responseItems.IsSuccess() {
+	if err = common.Unmarshal(responseBody, &responseItems); err == nil && responseItems.IsSuccess() {
 		logger.LogDebug(ctx, "updateVideoSingleTask parsed as new api response format: %+v", responseItems)
 		t := responseItems.Data
 		taskResult.TaskID = t.TaskID
@@ -620,27 +596,20 @@ func applyVideoTaskPollResult(ctx context.Context, adaptor TaskPollingAdaptor, c
 		taskResult.Reason = t.FailReason
 		task.Data = t.Data
 	} else if taskResult, err = adaptor.ParseTaskResult(task, resp, responseBody); err != nil {
-		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassHookError, statusCode, err.Error())
-	}
-	if task.Platform == constant.TaskPlatformVolcengineVideo && taskResult.TaskID != taskId {
-		return fmt.Errorf("upstream task id does not match task %s", taskId)
+		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassHookError, resp.StatusCode, err.Error())
 	}
 
 	logger.LogDebug(ctx, "updateVideoSingleTask taskResult: %+v", taskResult)
 
 	parsedStatus := model.TaskStatus(taskResult.Status)
 	if parsedStatus == model.TaskStatusUnknown || parsedStatus == "" || !knownPollStatus(parsedStatus) {
-		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassUnrecognized, statusCode, unrecognizedPollDetail(taskResult.Reason, responseBody))
+		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassUnrecognized, resp.StatusCode, unrecognizedPollDetail(taskResult.Reason, responseBody))
 	}
-	if classifyPollHTTP(statusCode) == pollClassOtherClient && isNonTerminalPollStatus(parsedStatus) {
-		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassUnrecognized, statusCode, unrecognizedPollDetail(taskResult.Reason, responseBody))
+	if classifyPollHTTP(resp.StatusCode) == pollClassOtherClient && isNonTerminalPollStatus(parsedStatus) {
+		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassUnrecognized, resp.StatusCode, unrecognizedPollDetail(taskResult.Reason, responseBody))
 	}
 
-	if task.Platform == constant.TaskPlatformVolcengineVideo {
-		task.Data = append(task.Data[:0:0], responseBody...)
-	} else {
-		task.Data = redactVideoResponseBody(responseBody)
-	}
+	task.Data = redactVideoResponseBody(responseBody)
 	if len(taskResult.PluginState) > 0 {
 		task.PrivateData.PluginState = taskResult.PluginState
 	}

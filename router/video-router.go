@@ -1,7 +1,6 @@
 package router
 
 import (
-	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/controller"
 	"github.com/QuantumNous/new-api/middleware"
 
@@ -9,26 +8,6 @@ import (
 )
 
 func SetVideoRouter(router *gin.Engine) {
-	volcengineRouter := router.Group(constant.VolcengineVideoTaskPath)
-	volcengineRouter.Use(middleware.RouteTag("relay"))
-	volcengineRouter.POST(
-		"",
-		defaultPluginDispatcher.handOffUnauthenticatedVolcengine,
-		middleware.TokenAuth(),
-		defaultPluginDispatcher.handOffVolcengineSubmit,
-		middleware.Distribute(),
-		controller.RelayTask,
-	)
-	volcengineRouter.GET("", middleware.TokenAuth(), controller.RelayVolcengineVideoTaskList)
-	volcengineRouter.GET(
-		"/:task_id",
-		defaultPluginDispatcher.handOffUnauthenticatedVolcengine,
-		middleware.TokenAuth(),
-		defaultPluginDispatcher.handOffVolcengineQuery,
-		controller.RelayVolcengineVideoTaskFetch,
-	)
-	volcengineRouter.DELETE("/:task_id", middleware.TokenAuth(), controller.RelayVolcengineVideoTaskFetch)
-
 	// Video proxy: accepts either session auth (dashboard) or token auth (API clients)
 	videoProxyRouter := router.Group("/v1")
 	videoProxyRouter.Use(middleware.RouteTag("relay"))
