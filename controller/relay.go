@@ -1094,14 +1094,6 @@ func respondTaskSubmissionError(c *gin.Context, taskErr *taskdto.TaskError) {
 
 // respondTaskError 统一输出 Task 错误响应（含 429 限流提示改写）
 func respondTaskError(c *gin.Context, taskErr *taskdto.TaskError) {
-	if c.Request != nil && (c.Request.URL.Path == constant.VolcengineVideoTaskPath || strings.HasPrefix(c.Request.URL.Path, constant.VolcengineVideoTaskPath+"/")) {
-		if taskErr.Data != nil {
-			c.JSON(taskErr.StatusCode, gin.H{"error": taskErr.Data})
-		} else {
-			c.JSON(taskErr.StatusCode, gin.H{"error": gin.H{"code": taskErr.Code, "message": taskErr.Message}})
-		}
-		return
-	}
 	if taskErr.StatusCode == http.StatusTooManyRequests && taskErr.Code != service.TaskLimitErrorCode {
 		taskErr.Message = i18n.T(c, i18n.MsgRelayGroupUpstreamSaturated)
 	}

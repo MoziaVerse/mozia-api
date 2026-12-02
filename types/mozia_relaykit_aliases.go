@@ -47,7 +47,6 @@ const (
 	EndpointTypeOpenAIResponse            = relaytypes.EndpointTypeOpenAIResponse
 	EndpointTypeOpenAIResponseCompact     = relaytypes.EndpointTypeOpenAIResponseCompact
 	EndpointTypeOpenAIVideo               = relaytypes.EndpointTypeOpenAIVideo
-	EndpointTypeVolcengineVideo           = relaytypes.EndpointTypeVolcengineVideo
 	ErrorCodeAccessDenied                 = relaytypes.ErrorCodeAccessDenied
 	ErrorCodeAwsInvokeError               = relaytypes.ErrorCodeAwsInvokeError
 	ErrorCodeBadRequestBody               = relaytypes.ErrorCodeBadRequestBody

@@ -38,7 +38,6 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel/sub2api"
 	"github.com/QuantumNous/new-api/relay/channel/submodel"
 	jspluginadaptor "github.com/QuantumNous/new-api/relay/channel/task/jsplugin"
-	taskdoubao "github.com/QuantumNous/new-api/relay/channel/task/doubao"
 	"github.com/QuantumNous/new-api/relay/channel/tencent"
 	"github.com/QuantumNous/new-api/relay/channel/vertex"
 	"github.com/QuantumNous/new-api/relay/channel/volcengine"
@@ -143,17 +142,17 @@ func GetTaskPlatform(c *gin.Context) constant.TaskPlatform {
 }
 
 var taskPluginKeys = map[constant.TaskPlatform]string{
-	constant.TaskPlatformSuno:                                            "sunoapi",
-	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeAli)):         "alibaba",
-	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeKling)):       "kling",
-	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeJimeng)):      "jimeng",
-	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeVidu)):        "vidu",
-	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeDoubaoVideo)): "doubao",
-	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeVolcEngine)):  "doubao",
-	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeGemini)):      "google",
-	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeMiniMax)):     "hailuo",
-	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeSora)):         "sora",
-	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeOpenAI)):       "sora",
+	constant.TaskPlatformSuno:                                                    "sunoapi",
+	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeAli)):                 "alibaba",
+	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeKling)):               "kling",
+	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeJimeng)):              "jimeng",
+	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeVidu)):                "vidu",
+	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeDoubaoVideo)):         "doubao",
+	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeVolcEngine)):          "doubao",
+	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeGemini)):              "google",
+	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeMiniMax)):             "hailuo",
+	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeSora)):                "sora",
+	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeOpenAI)):              "sora",
 	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeVertexAi)):            "vertex-ai",
 	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeMoziaSeedanceVideos)): "seedance",
 	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeMoziaArtsapi)):        "artsapi",
@@ -170,13 +169,6 @@ func ResolveTaskPluginForPlatform(generation *pluginruntime.RoutingGeneration, p
 		}
 	}
 	return generation.Get(string(platform))
-}
-
-func resolveNativeTaskAdaptor(platform constant.TaskPlatform) channel.TaskAdaptor {
-	if platform == constant.TaskPlatformVolcengineVideo {
-		return &taskdoubao.NativeTaskAdaptor{}
-	}
-	return nil
 }
 
 // TaskPlatformUnavailableError explains why no adaptor serves the platform:
@@ -200,9 +192,6 @@ func TaskPlatformUnavailableError(platform constant.TaskPlatform) (string, strin
 }
 
 func GetTaskAdaptor(platform constant.TaskPlatform) channel.TaskAdaptor {
-	if native := resolveNativeTaskAdaptor(platform); native != nil {
-		return native
-	}
 	plugin, ok := ResolveTaskPluginForPlatform(pluginruntime.DefaultRegistry.Generation(), platform)
 	if !ok {
 		return nil
@@ -214,9 +203,6 @@ func GetTaskAdaptor(platform constant.TaskPlatform) channel.TaskAdaptor {
 // declarative or shared-endpoint router. Legacy task routes are pinned here
 // from one registry generation before the adaptor is returned.
 func getTaskAdaptorForRequest(c *gin.Context, platform constant.TaskPlatform) (constant.TaskPlatform, channel.TaskAdaptor) {
-	if native := resolveNativeTaskAdaptor(platform); native != nil {
-		return platform, native
-	}
 	if c != nil {
 		if value, exists := c.Get(pluginruntime.ContextKeyPinnedPlugin); exists {
 			if pinned, ok := value.(pluginruntime.PinnedPlugin); ok && pinned.Plugin != nil {

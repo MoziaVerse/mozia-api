@@ -3,7 +3,6 @@ package relay
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -30,7 +29,6 @@ import (
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
-	"github.com/tidwall/gjson"
 )
 
 type TaskSubmitResult struct {
@@ -52,26 +50,6 @@ type TaskSubmitResult struct {
 func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskError {
 	// 检测 remix action
 	path := c.Request.URL.Path
-	if path == constant.VolcengineVideoTaskPath {
-		storage, err := common.GetBodyStorage(c)
-		if err != nil {
-			return service.TaskErrorWrapperLocal(err, "invalid_request", http.StatusBadRequest)
-		}
-		body, err := storage.Bytes()
-		if err != nil {
-			return service.TaskErrorWrapperLocal(err, "invalid_request", http.StatusBadRequest)
-		}
-		for _, item := range gjson.GetBytes(body, "content").Array() {
-			if item.Get("type").String() != "draft_task" {
-				continue
-			}
-			id := item.Get("draft_task.id")
-			if id.Type != gjson.String || strings.TrimSpace(id.String()) == "" || info.OriginTaskID != "" {
-				return service.TaskErrorWrapperLocal(errors.New("exactly one draft_task.id is required"), "invalid_request", http.StatusBadRequest)
-			}
-			info.OriginTaskID = id.String()
-		}
-	}
 	if strings.Contains(path, "/v1/videos/") && strings.HasSuffix(path, "/remix") {
 		info.Action = constant.TaskActionRemix
 	}
@@ -94,7 +72,7 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 	if err != nil {
 		return service.TaskErrorWrapper(err, "get_origin_task_failed", http.StatusInternalServerError, common.UpstreamAddresses(c)...)
 	}
-	if !exist || (path == constant.VolcengineVideoTaskPath && originTask.Platform != constant.TaskPlatformVolcengineVideo) {
+	if !exist {
 		return service.TaskErrorWrapperLocal(errors.New("task_origin_not_exist"), "task_not_exist", http.StatusBadRequest)
 	}
 
@@ -122,18 +100,6 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 		return service.TaskErrorWrapperLocal(errors.New("the channel of the origin task is disabled"), "task_channel_disable", http.StatusBadRequest)
 	}
 	info.LockedChannel = ch
-	if path == constant.VolcengineVideoTaskPath {
-		// Draft IDs belong to the original upstream credential, including on retries.
-		if originTask.PrivateData.Key != "" {
-			ch.Key = originTask.PrivateData.Key
-			ch.ChannelInfo.IsMultiKey = false
-		}
-		if apiErr := middleware.SetupContextForSelectedChannel(c, ch, info.OriginModelName); apiErr != nil {
-			return service.TaskErrorFromAPIError(apiErr)
-		}
-		info.InitChannelMeta(c)
-		return nil
-	}
 
 	if originTask.ChannelId != info.ChannelId {
 		key, _, newAPIError := ch.GetNextEnabledKey()
@@ -451,16 +417,7 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	// or 202 Accepted, and parseSubmitResponse receives the exact status code.
 	if resp.StatusCode/100 != 2 {
 		responseBody, _ := io.ReadAll(resp.Body)
-		taskErr := service.TaskErrorWrapper(fmt.Errorf("%s", string(responseBody)), "fail_to_fetch_task", resp.StatusCode, common.UpstreamAddresses(c)...)
-		if platform == constant.TaskPlatformVolcengineVideo {
-			var errorResponse struct {
-				Error json.RawMessage `json:"error"`
-			}
-			if common.Unmarshal(responseBody, &errorResponse) == nil && common.GetJsonType(errorResponse.Error) == "object" {
-				taskErr.Data = errorResponse.Error
-			}
-		}
-		return nil, taskErr
+		return nil, service.TaskErrorWrapper(fmt.Errorf("%s", string(responseBody)), "fail_to_fetch_task", resp.StatusCode, common.UpstreamAddresses(c)...)
 	}
 
 	// 10. Parse only. The controller presents the response after the durable
