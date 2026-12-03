@@ -1149,3 +1149,42 @@ func TestSecurityRoutesDisableCachingBeforeAuthentication(t *testing.T) {
 		})
 	}
 }
+
+func TestDoubaoPluginRoutesWithoutLegacyVolcengineListOrDelete(t *testing.T) {
+	source, err := plugins.Source("doubao")
+	require.NoError(t, err)
+	doubao, err := jsplugin.CompilePlugin(source, jsplugin.Options{Key: "doubao", Version: "1.5.0"})
+	require.NoError(t, err)
+
+	outer := newOuterPluginTestEngine()
+	SetVideoRouter(outer)
+	registry := jsplugin.NewRegistry()
+	require.NoError(t, registry.ReplaceOverrides([]*jsplugin.LoadedPlugin{doubao}))
+	builder := newPluginGenerationBuilder(outer.Routes(), nil, testPluginRouteHandlers(func(c *gin.Context, _ *jsplugin.RoutingGeneration, binding jsplugin.RouteBinding) {
+		c.String(http.StatusOK, "%s:%s", binding.Plugin.Meta.Key, binding.Route.Type)
+	}))
+	require.NoError(t, registry.SetGenerationPreparer(builder.prepare))
+	require.Empty(t, registry.RoutingErrors())
+	outer.NoRoute((&pluginRouteDispatcher{registry: registry}).dispatch)
+
+	for _, tc := range []struct {
+		name   string
+		method string
+		path   string
+		status int
+		body   string
+	}{
+		{name: "submit stays on doubao plugin", method: http.MethodPost, path: "/api/v3/contents/generations/tasks", status: http.StatusOK, body: "doubao:submit"},
+		{name: "single query stays on doubao plugin", method: http.MethodGet, path: "/api/v3/contents/generations/tasks/cgt-1", status: http.StatusOK, body: "doubao:query"},
+		{name: "legacy list is removed", method: http.MethodGet, path: "/api/v3/contents/generations/tasks", status: http.StatusMethodNotAllowed},
+		{name: "legacy delete is removed", method: http.MethodDelete, path: "/api/v3/contents/generations/tasks/cgt-1", status: http.StatusMethodNotAllowed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := performPluginRequest(outer, tc.method, tc.path)
+			assert.Equal(t, tc.status, recorder.Code, recorder.Body.String())
+			if tc.body != "" {
+				assert.Equal(t, tc.body, recorder.Body.String())
+			}
+		})
+	}
+}

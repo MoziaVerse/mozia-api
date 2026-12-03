@@ -66,12 +66,10 @@ var defaultPluginDispatcher = &pluginRouteDispatcher{registry: jsplugin.DefaultR
 // them: GET /v1/videos/:task_id offers a task to its own plugin's query route
 // (handOffNativeTaskQuery) and the Gemini relay offers :predictLongRunning.
 var pluginHandoffRoutes = map[string]struct{}{
-	http.MethodGet + " /v1/videos/:task_id":                               {},
-	http.MethodPost + " /v1/video/generations":                            {},
-	http.MethodGet + " /v1/video/generations/:task_id":                    {},
-	http.MethodPost + " /v1beta/models/*path":                             {},
-	http.MethodPost + " " + constant.VolcengineVideoTaskPath:              {},
-	http.MethodGet + " " + constant.VolcengineVideoTaskPath + "/:task_id": {},
+	http.MethodGet + " /v1/videos/:task_id":            {},
+	http.MethodPost + " /v1/video/generations":         {},
+	http.MethodGet + " /v1/video/generations/:task_id": {},
+	http.MethodPost + " /v1beta/models/*path":          {},
 }
 
 func SetPluginRouter(outer *gin.Engine) gin.HandlerFunc {
@@ -520,59 +518,6 @@ func (d *pluginRouteDispatcher) handOffNativeTaskQuery(c *gin.Context) {
 	if submittedNatively && queryMatches {
 		d.dispatch(c)
 	}
-}
-
-func (d *pluginRouteDispatcher) handOffUnauthenticatedVolcengine(c *gin.Context) {
-	if strings.TrimSpace(c.GetHeader("Authorization")) == "" {
-		d.dispatch(c)
-	}
-}
-
-func (d *pluginRouteDispatcher) handOffVolcengineSubmit(c *gin.Context) {
-	generation := d.registry.Generation()
-	if generation == nil || generation.RuntimeHandler() == nil {
-		return
-	}
-	var payload struct {
-		Model string `json:"model"`
-	}
-	if err := common.UnmarshalBodyReusable(c, &payload); err == nil && strings.TrimSpace(payload.Model) != "" && model.DB != nil {
-		modelName := strings.TrimSpace(payload.Model)
-		var candidates []model.Channel
-		if dbErr := model.DB.Model(&model.Channel{}).
-			Select("id", "type", "setting").
-			Where("status = ? AND type IN ?", common.ChannelStatusEnabled, []int{constant.ChannelTypeMoziaArtsapi, constant.ChannelTypeTaskPlugin}).
-			Find(&candidates).Error; dbErr == nil {
-			artsapiChannelIDs := make([]int, 0, len(candidates))
-			for i := range candidates {
-				if candidates[i].Type == constant.ChannelTypeMoziaArtsapi || candidates[i].GetSetting().BindsTaskPlugin("artsapi") {
-					artsapiChannelIDs = append(artsapiChannelIDs, candidates[i].Id)
-				}
-			}
-			if len(artsapiChannelIDs) > 0 {
-				var count int64
-				if countErr := model.DB.Model(&model.Ability{}).
-					Where("model = ? AND enabled = ? AND channel_id IN ?", modelName, true, artsapiChannelIDs).
-					Count(&count).Error; countErr == nil && count > 0 {
-					return
-				}
-			}
-		}
-	}
-	d.dispatch(c)
-}
-
-func (d *pluginRouteDispatcher) handOffVolcengineQuery(c *gin.Context) {
-	generation := d.registry.Generation()
-	if generation == nil || generation.RuntimeHandler() == nil {
-		return
-	}
-	if model.DB != nil {
-		if task, exists, err := model.GetByTaskId(c.GetInt("id"), c.Param("task_id")); err == nil && exists && task.Platform == constant.TaskPlatformVolcengineVideo {
-			return
-		}
-	}
-	d.dispatch(c)
 }
 
 func (d *pluginRouteDispatcher) handOffVideoGenerationsSubmit(c *gin.Context) {

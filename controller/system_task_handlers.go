@@ -23,6 +23,46 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(midjourneyPollHandler{})
 	service.RegisterSystemTaskHandler(asyncTaskPollHandler{})
 	service.RegisterSystemTaskHandler(systemTaskCleanupHandler{})
+	service.RegisterSystemTaskHandler(moziaWalletCompactionHandler{})
+}
+
+// moziaWalletCompactionHandler periodically rolls up historical settled
+// mozia_wallet_reservations (unpaid_quota = 0) and reservation-scoped
+// mozia_wallet_transactions into mozia_wallet_hourly_rollups and deletes the
+// compacted raw rows so wallet tables stay bounded over time.
+type moziaWalletCompactionHandler struct{}
+
+func (moziaWalletCompactionHandler) Type() string { return model.SystemTaskTypeMoziaWalletCompaction }
+
+func (moziaWalletCompactionHandler) Enabled() bool {
+	return common.GetEnvOrDefaultBool("MOZIA_WALLET_COMPACTION_ENABLED", true)
+}
+
+func (moziaWalletCompactionHandler) Interval() time.Duration {
+	minutes := max(common.GetEnvOrDefault("MOZIA_WALLET_COMPACTION_INTERVAL_MINUTES", 60), 5)
+	return time.Duration(minutes) * time.Minute
+}
+
+func (moziaWalletCompactionHandler) NewPayload() any { return nil }
+
+func (moziaWalletCompactionHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	retentionDays := max(common.GetEnvOrDefault("MOZIA_WALLET_COMPACTION_RETENTION_DAYS", 30), 7)
+	maxRows := max(common.GetEnvOrDefault("MOZIA_WALLET_COMPACTION_MAX_ROWS_PER_RUN", 50000), 500)
+	reportProgress := service.NewSystemTaskProgressReporter(task, runnerID)
+	summary, err := model.CompactMoziaWalletHistory(ctx, model.MoziaWalletCompactionOptions{
+		RetentionDays: retentionDays,
+		BatchSize:     500,
+		MaxRowsPerRun: maxRows,
+		BatchPause:    20 * time.Millisecond,
+		OnProgress: func(s model.MoziaWalletCompactionSummary) {
+			reportProgress(int(s.ReservationsCompacted+s.TransactionsCompacted), maxRows*2)
+		},
+	})
+	status := model.SystemTaskStatusSucceeded
+	if err != nil {
+		status = model.SystemTaskStatusFailed
+	}
+	finishSystemTaskHandler(task, runnerID, status, summary, err)
 }
 
 // systemTaskCleanupHandler deletes, once a day, the finished system tasks

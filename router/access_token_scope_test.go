@@ -70,13 +70,9 @@ var accessTokenExemptRoutes = []string{
 	"GET /api/subscription/epay/return",
 	"POST /api/subscription/epay/return",
 
-	// API key authentication (TokenAuthReadOnly / TokenAuth).
+	// API key authentication (TokenAuthReadOnly).
 	"GET /api/usage/token/",
 	"GET /api/log/token",
-	"POST /api/v3/contents/generations/tasks",
-	"GET /api/v3/contents/generations/tasks",
-	"GET /api/v3/contents/generations/tasks/:task_id",
-	"DELETE /api/v3/contents/generations/tasks/:task_id",
 
 	// Internal reseller and platform service-to-service routes.
 	"POST /api/internal/v1/reseller/context",
