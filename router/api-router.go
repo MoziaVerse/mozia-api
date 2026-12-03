@@ -570,6 +570,7 @@ func SetMoziaManagerRouter(router *gin.Engine) {
 		modelPricingRoute.PUT("/bulk", middleware.RequirePermission(authz.ModelPricingWrite), controller.UpdateModelPricingOptionsBulk)
 		modelPricingRoute.PUT("/official-pricing", middleware.RequirePermission(authz.ModelPricingWrite), controller.UpsertOfficialPricing)
 		modelPricingRoute.DELETE("/official-pricing", middleware.RequirePermission(authz.ModelPricingWrite), controller.DeleteOfficialPricing)
+		modelPricingRoute.POST("/preview-expr", middleware.RequirePermission(authz.ModelPricingRead), controller.PreviewModelBillingExpr)
 		modelPricingRoute.GET("/channel-costs", middleware.RequirePermission(authz.ModelPricingRead), controller.GetChannelCostPricing)
 		modelPricingRoute.PUT("/channel-costs", middleware.RequirePermission(authz.ModelPricingWrite), controller.UpsertChannelCostPricing)
 		modelPricingRoute.DELETE("/channel-costs/:id", middleware.RequirePermission(authz.ModelPricingWrite), controller.DeleteChannelCostPricing)

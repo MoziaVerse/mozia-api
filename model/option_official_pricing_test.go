@@ -27,13 +27,15 @@ func TestDeleteOfficialPricingPreservesOtherModels(t *testing.T) {
 	})
 
 	require.NoError(t, UpsertOfficialPricing("added", billing_setting.OfficialPricing{
-		Currency: "USD", SourceURL: "https://example.com/pricing", VerifiedAt: "2026-08-31",
-		Items: map[string]float64{"task:second": 0.2},
+		Currency:    "USD",
+		BillingExpr: `tier("base", u("seconds") * 0.2)`,
+		SourceURL:   "https://example.com/pricing",
+		VerifiedAt:  "2026-12-03",
 	}))
 	value := `{
-		"remove":{"currency":"USD"},
-		"keep":{"currency":"CNY","future_field":true},
-		"added":{"currency":"USD","source_url":"https://example.com/pricing","verified_at":"2026-08-31","items":{"task:second":0.2}}
+		"remove":{"currency":"USD","billing_expr":"tier(\"base\", p * 1)"},
+		"keep":{"currency":"CNY","billing_expr":"tier(\"base\", p * 2)","future_field":true},
+		"added":{"currency":"USD","billing_expr":"tier(\"base\", u(\"seconds\") * 0.2)","source_url":"https://example.com/pricing","verified_at":"2026-12-03"}
 	}`
 	require.NoError(t, UpdateOption(billing_setting.OfficialPricingOptionKey, value))
 
@@ -44,8 +46,8 @@ func TestDeleteOfficialPricingPreservesOtherModels(t *testing.T) {
 	var option Option
 	require.NoError(t, DB.First(&option, "key = ?", billing_setting.OfficialPricingOptionKey).Error)
 	assert.JSONEq(t, `{
-		"keep":{"currency":"CNY","future_field":true},
-		"added":{"currency":"USD","source_url":"https://example.com/pricing","verified_at":"2026-08-31","items":{"task:second":0.2}}
+		"keep":{"currency":"CNY","billing_expr":"tier(\"base\", p * 2)","future_field":true},
+		"added":{"currency":"USD","billing_expr":"tier(\"base\", u(\"seconds\") * 0.2)","source_url":"https://example.com/pricing","verified_at":"2026-12-03"}
 	}`, option.Value)
 
 	deleted, err = DeleteOfficialPricing("remove")
