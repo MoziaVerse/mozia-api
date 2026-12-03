@@ -152,6 +152,7 @@ func TestBuiltInVendorPluginsDeclareNativeRoutesAndLegacyChannelTypes(t *testing
 		{204, "seedance"},
 		{206, "artsapi"},
 		{207, "moziah3"},
+		{208, "moziah3"},
 	}
 	for _, channelType := range channelTypes {
 		plugins := generation.PluginsByChannelType(channelType.value)

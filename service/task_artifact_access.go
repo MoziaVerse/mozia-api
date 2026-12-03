@@ -7,7 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/system_setting"
@@ -134,4 +137,64 @@ func BuildTaskArtifactContentURL(taskID, artifactKey string) (string, error) {
 	query.Set(TaskArtifactAccessQueryParameter, access)
 	baseURL.RawQuery = query.Encode()
 	return baseURL.String(), nil
+}
+
+const signedVideoGenerationTTL = 24 * time.Hour
+
+// BuildSignedVideoGenerationURL issues a 24h HMAC-signed download URL under
+// /v1/video/generations/{task_id}/content/{filename} compatible with
+// controller.SignedVideoProxy and H3 clients that enforce that URL contract.
+func BuildSignedVideoGenerationURL(userID int, taskID string) (string, int64, error) {
+	taskID = strings.TrimSpace(taskID)
+	if userID <= 0 || taskID == "" || len(taskID) > maxTaskArtifactTaskIDLength || common.CryptoSecret == "" {
+		return "", 0, ErrTaskArtifactAccessInvalid
+	}
+
+	baseAddress := strings.TrimSpace(system_setting.TaskPublicAddress)
+	if baseAddress == "" {
+		baseAddress = strings.TrimSpace(system_setting.ServerAddress)
+	}
+	if err := ValidateTaskArtifactBaseURL(baseAddress); err != nil {
+		return "", 0, err
+	}
+	baseURL, err := url.Parse(baseAddress)
+	if err != nil {
+		return "", 0, err
+	}
+
+	cleanBase := strings.TrimSpace(path.Base(strings.ReplaceAll(taskID, "\\", "/")))
+	if cleanBase == "" || cleanBase == "." || cleanBase == ".." || cleanBase == "/" {
+		cleanBase = "video"
+	}
+	filename := cleanBase
+	if path.Ext(filename) == "" {
+		filename += ".mp4"
+	}
+
+	expiresAt := time.Now().Add(signedVideoGenerationTTL).Unix()
+	payload := strings.Join([]string{
+		"video-download:v1",
+		strconv.Itoa(userID),
+		taskID,
+		filename,
+		strconv.FormatInt(expiresAt, 10),
+	}, "\n")
+	signature := common.GenerateHMAC(payload)
+
+	basePath := strings.TrimRight(baseURL.Path, "/")
+	escapedBasePath := strings.TrimRight(baseURL.EscapedPath(), "/")
+	suffixPath := fmt.Sprintf("/v1/video/generations/%s/content/%s", taskID, filename)
+	escapedSuffixPath := fmt.Sprintf(
+		"/v1/video/generations/%s/content/%s",
+		url.PathEscape(taskID),
+		url.PathEscape(filename),
+	)
+	baseURL.Path = basePath + suffixPath
+	baseURL.RawPath = escapedBasePath + escapedSuffixPath
+	query := url.Values{}
+	query.Set("uid", strconv.Itoa(userID))
+	query.Set("expires", strconv.FormatInt(expiresAt, 10))
+	query.Set("signature", signature)
+	baseURL.RawQuery = query.Encode()
+	return baseURL.String(), expiresAt, nil
 }

@@ -46,7 +46,7 @@ func legacyMoziaChannelPluginMapping(ch *Channel) (pluginKey string, defaultBase
 		return "seedance", "", true
 	case constant.ChannelTypeMoziaArtsapi:
 		return "artsapi", "https://ai.artsapi.com", true
-	case constant.ChannelTypeMoziaH3:
+	case constant.ChannelTypeMoziaH3, constant.ChannelTypeMoziaH3VDN:
 		return "moziah3", "", true
 	case constant.ChannelTypeOpenAI:
 		models := ch.GetModels()
@@ -124,6 +124,7 @@ func MigrateLegacyMoziaTaskPluginChannels(channelIDs []int, dryRun bool) (*Mozia
 			constant.ChannelTypeMoziaSeedanceVideos,
 			constant.ChannelTypeMoziaArtsapi,
 			constant.ChannelTypeMoziaH3,
+			constant.ChannelTypeMoziaH3VDN,
 		}
 		if err := query.Where("type IN ?", candidateTypes).Find(&channels).Error; err != nil {
 			return nil, err

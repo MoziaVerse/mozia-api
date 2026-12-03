@@ -409,8 +409,17 @@ func (a *TaskAdaptor) BuildRequestBody(c *gin.Context, info *relaycommon.RelayIn
 		var form *multipart.Form
 		var body bytes.Buffer
 		writer := multipart.NewWriter(&body)
+		isMoziaH3 := a.plugin.Meta.Key == "moziah3"
 		for _, part := range descriptor.Parts {
 			if part.FileRef == "" {
+				if isMoziaH3 {
+					if src, ok := moziaH3VDNFrameSource(part.Value); ok {
+						if err := writeMoziaH3VDNSourcePart(writer, part.Name, src); err != nil {
+							return nil, err
+						}
+						continue
+					}
+				}
 				header := make(textproto.MIMEHeader)
 				disposition := mime.FormatMediaType("form-data", map[string]string{"name": part.Name})
 				if disposition == "" {
@@ -439,9 +448,48 @@ func (a *TaskAdaptor) BuildRequestBody(c *gin.Context, info *relaycommon.RelayIn
 			if !validRef || index >= len(files) {
 				return nil, fmt.Errorf("unknown file reference %q", part.FileRef)
 			}
+			if isMoziaH3 && files[index].Size > moziaH3VDNMaxImageBytes {
+				return nil, fmt.Errorf("%s exceeds 10 MiB", part.Name)
+			}
 			file, openErr := files[index].Open()
 			if openErr != nil {
 				return nil, openErr
+			}
+			if isMoziaH3 {
+				data, readErr := io.ReadAll(io.LimitReader(file, moziaH3VDNMaxImageBytes+1))
+				_ = file.Close()
+				if readErr != nil {
+					return nil, readErr
+				}
+				if len(data) > moziaH3VDNMaxImageBytes {
+					return nil, fmt.Errorf("%s exceeds 10 MiB", part.Name)
+				}
+				mimeType := http.DetectContentType(data)
+				if !strings.HasPrefix(mimeType, "image/") {
+					return nil, fmt.Errorf("%s must be an image (PNG or JPEG recommended)", part.Name)
+				}
+				filename := part.Filename
+				if filename == "" {
+					filename = files[index].Filename
+				}
+				if filename == "" {
+					filename = part.Name + "." + strings.TrimPrefix(mimeType, "image/")
+				}
+				header := make(textproto.MIMEHeader)
+				disposition := mime.FormatMediaType("form-data", map[string]string{"name": part.Name, "filename": filename})
+				if disposition == "" {
+					return nil, fmt.Errorf("invalid multipart name or filename")
+				}
+				header.Set("Content-Disposition", disposition)
+				header.Set("Content-Type", mimeType)
+				destination, copyErr := writer.CreatePart(header)
+				if copyErr == nil {
+					_, copyErr = destination.Write(data)
+				}
+				if copyErr != nil {
+					return nil, copyErr
+				}
+				continue
 			}
 			filename := part.Filename
 			if filename == "" {
@@ -466,6 +514,9 @@ func (a *TaskAdaptor) BuildRequestBody(c *gin.Context, info *relaycommon.RelayIn
 		}
 		if err = writer.Close(); err != nil {
 			return nil, err
+		}
+		if isMoziaH3 && body.Len() > moziaH3VDNMaxRequestBytes {
+			return nil, fmt.Errorf("MoziaH3-VDN multipart request exceeds 21 MiB")
 		}
 		descriptor.multipartContentType = writer.FormDataContentType()
 		return bytes.NewReader(body.Bytes()), nil

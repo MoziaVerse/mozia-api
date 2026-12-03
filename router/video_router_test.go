@@ -1,11 +1,17 @@
 package router
 
 import (
+	"bytes"
+	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -17,6 +23,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/plugins"
+	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
@@ -356,6 +363,7 @@ func TestGetOpenAIVideoRouteHandsNativeXAITaskToPluginQuery(t *testing.T) {
 }
 
 func TestVideoGenerationsPluginRoutesAndLegacyFlatContract(t *testing.T) {
+	require.NoError(t, i18n.Init())
 	setupRelayRouterTestDB(t)
 	require.NoError(t, model.DB.AutoMigrate(
 		&model.Channel{}, &model.Ability{}, &model.Task{}, &model.Log{}, &model.Model{},
@@ -512,8 +520,11 @@ func TestVideoGenerationsPluginRoutesAndLegacyFlatContract(t *testing.T) {
 	require.True(t, ok)
 	signedURL, err := url.Parse(contentH3["url"].(string))
 	require.NoError(t, err)
-	assert.Equal(t, "/v1/tasks/task_legacy_h3/artifacts/video/content", signedURL.Path)
-	assert.NotEmpty(t, signedURL.Query().Get("access"))
+	assert.Equal(t, "/v1/video/generations/task_legacy_h3/content/task_legacy_h3.mp4", signedURL.Path)
+	assert.Equal(t, "95", signedURL.Query().Get("uid"))
+	assert.NotEmpty(t, signedURL.Query().Get("expires"))
+	assert.NotEmpty(t, signedURL.Query().Get("signature"))
+	assert.NotEmpty(t, flatH3["expires_at"])
 
 	// 3. Query GET /v1/video/generations/:task_id for ArtsAPI -> raw provider URL preserved
 	recArts := httptest.NewRecorder()
@@ -543,4 +554,252 @@ func TestVideoGenerationsPluginRoutesAndLegacyFlatContract(t *testing.T) {
 	engine.ServeHTTP(recOther, reqOther)
 	assert.Equal(t, http.StatusBadRequest, recOther.Code, recOther.Body.String())
 	assert.Contains(t, recOther.Body.String(), "task_not_exist")
+}
+
+func TestTaskPluginType61EndToEndFixes(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(
+		&model.Channel{}, &model.Ability{}, &model.Task{}, &model.Log{}, &model.Model{},
+		&model.Reseller{}, &model.ResellerCustomer{}, &model.UserSSO{}, &model.MoziaModelQuotaPolicy{},
+		&model.MoziaWalletReservation{}, &model.MoziaWalletTransaction{}, &model.UserSubscription{},
+	))
+	oldLogDB, oldCache, oldRedis, oldBatch := model.LOG_DB, common.MemoryCacheEnabled, common.RedisEnabled, common.BatchUpdateEnabled
+	oldPrices := ratio_setting.ModelPrice2JSONString()
+	oldServerAddress := system_setting.ServerAddress
+	oldRetryTimes := common.RetryTimes
+	model.LOG_DB, common.MemoryCacheEnabled, common.RedisEnabled, common.BatchUpdateEnabled = model.DB, false, false, false
+	system_setting.ServerAddress = "https://gateway.example"
+	common.RetryTimes = 2
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"doubao/seedance-2.0-fast":0,"minimax/minimax-h3-fl2va":0,"minimax/minimax-h3-fl2va-vdn":0}`))
+	t.Cleanup(func() {
+		model.LOG_DB, common.MemoryCacheEnabled, common.RedisEnabled, common.BatchUpdateEnabled = oldLogDB, oldCache, oldRedis, oldBatch
+		system_setting.ServerAddress = oldServerAddress
+		common.RetryTimes = oldRetryTimes
+		_ = ratio_setting.UpdateModelPriceByJSONString(oldPrices)
+		model.InvalidateTaskAliasView()
+	})
+	service.InitHttpClient()
+
+	// Minimal valid 1x1 PNG
+	pngBytes := []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+		0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41,
+		0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+		0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d,
+		0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+		0x44, 0xae, 0x42, 0x60, 0x82,
+	}
+
+	var artsImageField atomic.Value
+	var artsHitCount atomic.Int32
+	artsUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		artsHitCount.Add(1)
+		assert.Equal(t, "/v1/video/generations", r.URL.Path)
+		rawBody, readErr := io.ReadAll(r.Body)
+		require.NoError(t, readErr)
+		var decoded map[string]any
+		require.NoError(t, common.Unmarshal(rawBody, &decoded))
+		if img, ok := decoded["image"].(string); ok {
+			artsImageField.Store(img)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"arts-job-99","status":"queued"}`))
+	}))
+	defer artsUpstream.Close()
+
+	var vdnReceivedFrame atomic.Value
+	var h3FailFl2va atomic.Bool
+	h3Upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/videos/h3-done-up/content" {
+			assert.Equal(t, "Bearer sk-h3", r.Header.Get("Authorization"))
+			w.Header().Set("Content-Type", "video/mp4")
+			_, _ = w.Write([]byte("mp4-stream-bytes"))
+			return
+		}
+		assert.Equal(t, "/v1/videos", r.URL.Path)
+		mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err == nil && strings.HasPrefix(mediaType, "multipart/") {
+			mr := multipart.NewReader(r.Body, params["boundary"])
+			for {
+				part, partErr := mr.NextPart()
+				if partErr == io.EOF {
+					break
+				}
+				require.NoError(t, partErr)
+				data, _ := io.ReadAll(part)
+				if part.FormName() == "first_frame" {
+					vdnReceivedFrame.Store(data)
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"vdn-job-1","status":"queued"}`))
+			return
+		}
+		if h3FailFl2va.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":{"message":"worker overloaded"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"h3-job-2","status":"queued"}`))
+	}))
+	defer h3Upstream.Close()
+
+	seedanceUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"seed-job-1","status":"queued"}`))
+	}))
+	defer seedanceUpstream.Close()
+
+	require.NoError(t, model.DB.Create(&model.User{Id: 105, Username: "plugin-e2e", AffCode: "aff105", Status: common.UserStatusEnabled, Group: "default", Quota: 100000}).Error)
+	require.NoError(t, model.DB.Create(&model.Token{UserId: 105, Key: "plugine2e", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true, Group: "default"}).Error)
+
+	artsBase, artsMap := artsUpstream.URL, `{"doubao/seedance-2.0-fast":"artsdance-2-0-fast"}`
+	artsPriority := int64(10)
+	artsCh := model.Channel{
+		Id: 601, Type: constant.ChannelTypeTaskPlugin, Key: "sk-arts",
+		BaseURL: &artsBase, ModelMapping: &artsMap,
+		Models: "doubao/seedance-2.0-fast,minimax/minimax-h3-fl2va",
+		Group:  "default", Status: common.ChannelStatusEnabled, Priority: &artsPriority,
+	}
+	artsCh.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "artsapi"})
+	require.NoError(t, model.DB.Create(&artsCh).Error)
+	require.NoError(t, artsCh.AddAbilities(model.DB))
+
+	seedBase := seedanceUpstream.URL
+	seedPriority := int64(5)
+	seedCh := model.Channel{
+		Id: 602, Type: constant.ChannelTypeTaskPlugin, Key: "sk-seed",
+		BaseURL: &seedBase, Models: "doubao/seedance-2.0-fast",
+		Group: "default", Status: common.ChannelStatusEnabled, Priority: &seedPriority,
+	}
+	seedCh.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "seedance"})
+	require.NoError(t, model.DB.Create(&seedCh).Error)
+	require.NoError(t, seedCh.AddAbilities(model.DB))
+
+	h3Base := h3Upstream.URL
+	h3Priority := int64(20)
+	h3Ch := model.Channel{
+		Id: 603, Type: constant.ChannelTypeTaskPlugin, Key: "sk-h3",
+		BaseURL: &h3Base, Models: "minimax/minimax-h3-fl2va,minimax/minimax-h3-fl2va-vdn",
+		Group: "default", Status: common.ChannelStatusEnabled, Priority: &h3Priority,
+	}
+	h3Ch.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "moziah3"})
+	require.NoError(t, model.DB.Create(&h3Ch).Error)
+	require.NoError(t, h3Ch.AddAbilities(model.DB))
+
+	doneH3Task := &model.Task{
+		TaskID: "task_h3_signed_dl", UserId: 105, ChannelId: 603,
+		Platform:   constant.TaskPlatform("moziah3"),
+		Status:     model.TaskStatusSuccess,
+		CreatedAt:  1000,
+		UpdatedAt:  1010,
+		Properties: model.Properties{OriginModelName: "minimax/minimax-h3-fl2va", UpstreamModelName: "MiniMax/MiniMax-H3"},
+		PrivateData: model.TaskPrivateData{
+			UpstreamTaskID: "h3-done-up",
+			Execution: &model.TaskExecutionSnapshot{
+				TaskPlugin: &model.TaskPluginSnapshot{Key: "moziah3", Version: "1.0.0", APIVersion: 1},
+			},
+		},
+	}
+	doneH3Task.SetData(map[string]any{"id": "h3-done-up", "status": "completed"})
+	require.NoError(t, model.DB.Create(doneH3Task).Error)
+
+	engine := gin.New()
+	SetVideoRouter(engine)
+	SetTaskPluginProtocolRouter(engine)
+	registry := jsplugin.NewRegistry()
+	for _, key := range []string{"artsapi", "moziah3", "seedance"} {
+		source, err := plugins.Source(key)
+		require.NoError(t, err)
+		_, err = registry.RegisterFactory(source, jsplugin.Options{Key: key})
+		require.NoError(t, err)
+	}
+	require.NoError(t, registry.SetGenerationPreparer(newPluginGenerationBuilder(engine.Routes(), nil, productionPluginRouteHandlers).prepare))
+	previousRegistry := defaultPluginDispatcher.registry
+	defaultPluginDispatcher.registry = registry
+	t.Cleanup(func() { defaultPluginDispatcher.registry = previousRegistry })
+	engine.NoRoute((&pluginRouteDispatcher{registry: registry}).dispatch, controller.RelayNotFound)
+	model.InvalidateTaskAliasView()
+
+	// 1. P0-1: Query moziah3 status & download via signed /v1/video/generations/:id/content/:filename
+	statusRec := httptest.NewRecorder()
+	statusReq := httptest.NewRequest(http.MethodGet, "/v1/video/generations/task_h3_signed_dl", nil)
+	statusReq.Header.Set("Authorization", "Bearer sk-plugine2e")
+	engine.ServeHTTP(statusRec, statusReq)
+	require.Equal(t, http.StatusOK, statusRec.Code, statusRec.Body.String())
+
+	var statusBody map[string]any
+	require.NoError(t, common.Unmarshal(statusRec.Body.Bytes(), &statusBody))
+	dlURL, err := url.Parse(statusBody["content"].(map[string]any)["url"].(string))
+	require.NoError(t, err)
+	assert.Equal(t, "/v1/video/generations/task_h3_signed_dl/content/task_h3_signed_dl.mp4", dlURL.Path)
+
+	dlRec := httptest.NewRecorder()
+	dlReq := httptest.NewRequest(http.MethodGet, dlURL.RequestURI(), nil)
+	engine.ServeHTTP(dlRec, dlReq)
+	require.Equal(t, http.StatusOK, dlRec.Code, dlRec.Body.String())
+	assert.Equal(t, "mp4-stream-bytes", dlRec.Body.String())
+
+	// 2. P0-3 & P1-1: Shared undeclared alias (doubao/seedance-2.0-fast on artsapi + seedance) + multipart input_reference
+	var mpBuf bytes.Buffer
+	mpWriter := multipart.NewWriter(&mpBuf)
+	require.NoError(t, mpWriter.WriteField("model", "doubao/seedance-2.0-fast"))
+	require.NoError(t, mpWriter.WriteField("prompt", "ocean sunset"))
+	require.NoError(t, mpWriter.WriteField("duration", "5"))
+	partHeader := make(textproto.MIMEHeader)
+	partHeader.Set("Content-Disposition", `form-data; name="input_reference"; filename="ref.png"`)
+	partHeader.Set("Content-Type", "image/png")
+	filePart, err := mpWriter.CreatePart(partHeader)
+	require.NoError(t, err)
+	_, err = filePart.Write(pngBytes)
+	require.NoError(t, err)
+	require.NoError(t, mpWriter.Close())
+
+	artsRec := httptest.NewRecorder()
+	artsReq := httptest.NewRequest(http.MethodPost, "/v1/videos", bytes.NewReader(mpBuf.Bytes()))
+	artsReq.Header.Set("Authorization", "Bearer sk-plugine2e")
+	artsReq.Header.Set("Content-Type", mpWriter.FormDataContentType())
+	engine.ServeHTTP(artsRec, artsReq)
+	require.Equal(t, http.StatusOK, artsRec.Code, artsRec.Body.String())
+	gotImg, _ := artsImageField.Load().(string)
+	assert.True(t, strings.HasPrefix(gotImg, "data:image/png;base64,"), "expected inlined data URL, got %q", gotImg)
+
+	// 3. P1-2: VDN multipart submission on /v1/video/generations without duration
+	var vdnBuf bytes.Buffer
+	vdnWriter := multipart.NewWriter(&vdnBuf)
+	require.NoError(t, vdnWriter.WriteField("model", "minimax/minimax-h3-fl2va-vdn"))
+	require.NoError(t, vdnWriter.WriteField("prompt", "dolly in"))
+	vdnPartHeader := make(textproto.MIMEHeader)
+	vdnPartHeader.Set("Content-Disposition", `form-data; name="first_frame"; filename="first.png"`)
+	vdnPartHeader.Set("Content-Type", "image/png")
+	vdnPart, err := vdnWriter.CreatePart(vdnPartHeader)
+	require.NoError(t, err)
+	_, err = vdnPart.Write(pngBytes)
+	require.NoError(t, err)
+	require.NoError(t, vdnWriter.Close())
+
+	vdnRec := httptest.NewRecorder()
+	vdnReq := httptest.NewRequest(http.MethodPost, "/v1/video/generations", bytes.NewReader(vdnBuf.Bytes()))
+	vdnReq.Header.Set("Authorization", "Bearer sk-plugine2e")
+	vdnReq.Header.Set("Content-Type", vdnWriter.FormDataContentType())
+	engine.ServeHTTP(vdnRec, vdnReq)
+	require.Equal(t, http.StatusOK, vdnRec.Code, vdnRec.Body.String())
+	gotVDNBytes, _ := vdnReceivedFrame.Load().([]byte)
+	assert.Equal(t, pngBytes, gotVDNBytes)
+
+	// 4. P0-3: Cross-plugin failover from moziah3 (502) to artsapi backup on minimax/minimax-h3-fl2va
+	h3FailFl2va.Store(true)
+	beforeArtsHits := artsHitCount.Load()
+	failoverRec := httptest.NewRecorder()
+	failoverReq := httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(`{"model":"minimax/minimax-h3-fl2va","prompt":"fallback test","duration":5}`))
+	failoverReq.Header.Set("Authorization", "Bearer sk-plugine2e")
+	failoverReq.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(failoverRec, failoverReq)
+	require.Equal(t, http.StatusOK, failoverRec.Code, failoverRec.Body.String())
+	assert.Equal(t, beforeArtsHits+1, artsHitCount.Load(), "artsapi backup channel must serve minimax/minimax-h3-fl2va after moziah3 502")
 }

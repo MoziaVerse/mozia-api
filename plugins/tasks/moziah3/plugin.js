@@ -9,6 +9,8 @@ const DECLARED_MODELS = [
 ];
 const MIN_DURATION = 4;
 const MAX_DURATION = 15;
+const VDN_DURATION = 345 / 24;
+const VDN_MAX_PROMPT_CHARS = 16384;
 const MAX_CONDITION_ITEMS = 128;
 
 const IMAGE_UNIT_LABEL = { en: "image", zh: "张", "zh-TW": "張" };
@@ -46,7 +48,7 @@ export const meta = {
   },
   version: "1.0.0",
   author: { name: "Mozia" },
-  channelTypes: [207],
+  channelTypes: [207, 208],
   models: DECLARED_MODELS,
   fetchMode: "per_task",
   upstreams: ["vendor", "new_api"],
@@ -168,29 +170,187 @@ function parseNumberField(value, name) {
   return parsed;
 }
 
-function inferTaskMode(explicitTask, modelNames, hasConditions, hasReferenceOnly) {
+function isVDNModel(modelNames) {
+  for (const name of modelNames) {
+    const lower = trimmed(name).toLowerCase();
+    if (lower && (lower === "minimax/minimax-h3-fl2va-vdn" || lower.endsWith("-vdn"))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function inferTaskMode(explicitTask, clientModelNames, upstreamModel, hasConditions, hasReferenceOnly) {
   const rawTask = trimmed(explicitTask).toLowerCase();
   if (rawTask) return rawTask;
-  for (const name of modelNames) {
+  for (const name of clientModelNames) {
     const lower = trimmed(name).toLowerCase();
     if (lower.includes("t2va")) return "t2va";
     if (lower.includes("fl2va")) return "fl2va";
     if (lower.includes("ref2va")) return "ref2va";
   }
-  if (
-    modelNames.some(function (n) {
-      const lower = trimmed(n).toLowerCase();
-      return lower === "minimax/minimax-h3" || lower === "minimax-h3";
-    })
-  ) {
-    if (hasReferenceOnly) return "ref2va";
-    return hasConditions ? "fl2va" : "t2va";
+  const lowerUpstream = trimmed(upstreamModel).toLowerCase();
+  if (lowerUpstream.includes("ref2va")) return "ref2va";
+  if (lowerUpstream.includes("fl2va")) return "fl2va";
+  if (hasReferenceOnly) return "ref2va";
+  return hasConditions ? "fl2va" : "t2va";
+}
+
+function normalizeVDNRequest(ctx) {
+  const rawReq = plainObject(ctx.requestBody) || {};
+  const merged = {};
+  if (rawReq.metadata !== undefined) {
+    const metadata = plainObject(rawReq.metadata);
+    if (!metadata) throw new Error("metadata must be an object");
+    for (const key of Object.keys(metadata)) {
+      if (metadata[key] !== undefined) merged[key] = metadata[key];
+    }
   }
-  return "";
+  for (const key of Object.keys(rawReq)) {
+    if (key === "metadata" || rawReq[key] === undefined) continue;
+    merged[key] = rawReq[key];
+  }
+
+  for (const key of Object.keys(merged)) {
+    if (
+      [
+        "model",
+        "prompt",
+        "seed",
+        "content",
+        "first_frame",
+        "last_frame",
+        "input_reference",
+        "image",
+        "images",
+        "__vdnFiles",
+      ].includes(key)
+    ) {
+      continue;
+    }
+    let expected = "";
+    if (key === "duration" || key === "seconds") expected = String(VDN_DURATION);
+    else if (key === "size") expected = "1344x768";
+    else if (key === "resolution") expected = "768p";
+    else if (key === "ratio" || key === "aspect_ratio") expected = "16:9";
+    else throw new Error('MoziaH3-VDN does not support parameter "' + key + '"');
+
+    let actual = trimmed(merged[key]);
+    if (key === "size") {
+      actual = actual.toLowerCase().replace("*", "x");
+      if (actual === "768x448") actual = expected;
+    } else if (key === "resolution") {
+      actual = actual.toLowerCase().replace(/p$/, "") + "p";
+    }
+    let matches = actual === expected;
+    if (key === "duration" || key === "seconds") {
+      const actualNum = typeof merged[key] === "number" ? merged[key] : Number(actual);
+      matches = Number.isFinite(actualNum) && actualNum === VDN_DURATION;
+    }
+    if (!matches) {
+      throw new Error("MoziaH3-VDN fixes " + key + " at " + expected + "; omit this parameter or use the fixed value");
+    }
+  }
+
+  const summary = parseContentSummary(merged.prompt, merged.content);
+  if (summary.referenceImages.length + summary.referenceVideos.length + summary.referenceAudios.length > 0) {
+    throw new Error("MoziaH3-VDN accepts first_frame and last_frame, not reference materials");
+  }
+  const promptLen = Array.from(summary.prompt).length;
+  if (promptLen === 0 || promptLen > VDN_MAX_PROMPT_CHARS) {
+    throw new Error("prompt must contain 1–16384 characters");
+  }
+
+  let seedValue = null;
+  if (merged.seed !== undefined && merged.seed !== null && trimmed(merged.seed) !== "") {
+    const rawSeed = typeof merged.seed === "number" ? String(merged.seed) : trimmed(merged.seed);
+    if (!/^-?\d+$/.test(rawSeed)) throw new Error("seed must be an integer");
+    const parsedSeed = Number(rawSeed);
+    if (!Number.isSafeInteger(parsedSeed)) throw new Error("seed must be an integer");
+    seedValue = parsedSeed;
+  }
+
+  const sources = {
+    first_frame: summary.firstFrame || "",
+    last_frame: summary.lastFrame || "",
+  };
+  for (const key of ["first_frame", "last_frame", "input_reference", "image"]) {
+    if (merged[key] === undefined || merged[key] === null) continue;
+    const frame = key === "input_reference" || key === "image" ? "first_frame" : key;
+    if (typeof merged[key] !== "string" || !trimmed(merged[key])) {
+      throw new Error(key + " must be an image URL or data URL");
+    }
+    if (sources[frame]) throw new Error("duplicate " + frame);
+    sources[frame] = trimmed(merged[key]);
+  }
+  if (merged.images !== undefined) {
+    if (!Array.isArray(merged.images)) throw new Error("images must be an array");
+    if (merged.images.length > 2) throw new Error("MoziaH3-VDN accepts at most two images (first and last frame)");
+    for (let i = 0; i < merged.images.length; i++) {
+      const frame = i === 0 ? "first_frame" : "last_frame";
+      const val = merged.images[i];
+      if (typeof val !== "string" || !trimmed(val) || sources[frame]) {
+        throw new Error("duplicate or empty " + frame);
+      }
+      sources[frame] = trimmed(val);
+    }
+  }
+
+  const uploadedFiles = plainObject(merged.__vdnFiles) || {};
+  for (const frame of ["first_frame", "last_frame"]) {
+    if (uploadedFiles[frame] && sources[frame]) {
+      throw new Error("duplicate " + frame);
+    }
+  }
+
+  const upstreamModel = trimmed(ctx.upstreamModel || ctx.model || merged.model) || "minimax/minimax-h3-fl2va-vdn";
+  const parts = [
+    { name: "model", value: upstreamModel },
+    { name: "prompt", value: summary.prompt },
+  ];
+  if (seedValue !== null) {
+    parts.push({ name: "seed", value: String(seedValue) });
+  }
+  let frameCount = 0;
+  for (const frame of ["first_frame", "last_frame"]) {
+    const uploaded = plainObject(uploadedFiles[frame]);
+    if (uploaded && typeof uploaded.ref === "string") {
+      parts.push({ name: frame, fileRef: uploaded.ref, filename: trimmed(uploaded.filename) || frame + ".png" });
+      frameCount++;
+    } else if (sources[frame]) {
+      parts.push({ name: frame, value: { __vdnFrameSource: sources[frame] } });
+      frameCount++;
+    }
+  }
+
+  const newApiBody = { model: upstreamModel, prompt: summary.prompt };
+  if (seedValue !== null) newApiBody.seed = seedValue;
+  for (const frame of ["first_frame", "last_frame"]) {
+    const uploaded = plainObject(uploadedFiles[frame]);
+    if (uploaded && typeof uploaded.ref === "string") {
+      newApiBody[frame] = { __fileRef: uploaded.ref, encoding: "dataUrl" };
+    } else if (sources[frame]) {
+      newApiBody[frame] = sources[frame];
+    }
+  }
+
+  return {
+    vdn: true,
+    upstreamModel: upstreamModel,
+    parts: parts,
+    body: newApiBody,
+    duration: VDN_DURATION,
+    inputImages: frameCount,
+    taskMode: "fl2va",
+    action: frameCount > 0 ? "image_to_video" : "text_to_video",
+  };
 }
 
 function normalizeH3Request(ctx) {
   const rawReq = plainObject(ctx.requestBody) || {};
+  if (isVDNModel([ctx.model, ctx.upstreamModel, rawReq.model])) {
+    return normalizeVDNRequest(ctx);
+  }
   const merged = {};
   if (rawReq.metadata !== undefined) {
     const metadata = plainObject(rawReq.metadata);
@@ -206,6 +366,14 @@ function normalizeH3Request(ctx) {
 
   const summary = parseContentSummary(merged.prompt, merged.content);
   if (!summary.prompt) throw new Error("prompt is required");
+  if (!summary.firstFrame && merged.first_frame !== undefined && merged.first_frame !== null) {
+    const ff = extractMediaValue(merged.first_frame);
+    if (ff) summary.firstFrame = ff;
+  }
+  if (!summary.lastFrame && merged.last_frame !== undefined && merged.last_frame !== null) {
+    const lf = extractMediaValue(merged.last_frame);
+    if (lf) summary.lastFrame = lf;
+  }
 
   const rawTarget = plainObject(merged.target);
   if (merged.target !== undefined && !rawTarget) throw new Error("target must be an object");
@@ -241,7 +409,7 @@ function normalizeH3Request(ctx) {
   const preliminaryHasConditions =
     hasExplicitConditions || Boolean(summary.firstFrame) || Boolean(summary.lastFrame) || hasReferenceMedia || rawImages.length > 0;
 
-  let taskMode = inferTaskMode(merged.task, [ctx.model, ctx.upstreamModel, merged.model], preliminaryHasConditions, hasReferenceMedia);
+  let taskMode = inferTaskMode(merged.task, [ctx.model, merged.model], ctx.upstreamModel, preliminaryHasConditions, hasReferenceMedia);
   if (taskMode !== "t2va" && taskMode !== "fl2va" && taskMode !== "ref2va") {
     throw new Error("MoziaH3 task must be t2va, fl2va or ref2va");
   }
@@ -255,6 +423,13 @@ function normalizeH3Request(ctx) {
       if (trimmed(cond.role)) copy.role = trimmed(cond.role);
       if (cond.frame_index !== undefined && cond.frame_index !== null) {
         copy.frame_index = Math.trunc(Number(cond.frame_index));
+      }
+      if (cond.start_time_seconds !== undefined && cond.start_time_seconds !== null) {
+        const startSec = Number(cond.start_time_seconds);
+        if (!Number.isFinite(startSec) || startSec < 0) {
+          throw new Error("condition start_time_seconds must be a non-negative number");
+        }
+        copy.start_time_seconds = startSec;
       }
       conditions.push(copy);
     }
@@ -490,11 +665,67 @@ function responsesVideoText(ctx) {
   return '<video controls src="' + escaped + '"></video>';
 }
 
+function decodeMultipartRequest(body, modelHint, upstreamModelHint) {
+  const req = {};
+  const fields = body.fields || {};
+  for (const name of Object.keys(fields)) {
+    if (fields[name].length > 1) throw new Error(name + " must be provided once");
+    req[name] = fields[name][0];
+  }
+  if (req.metadata !== undefined) {
+    let parsed;
+    try {
+      parsed = JSON.parse(req.metadata);
+    } catch (e) {
+      throw new Error("metadata must be a JSON object string", { cause: e });
+    }
+    if (!plainObject(parsed)) throw new Error("metadata must be a JSON object string");
+    req.metadata = parsed;
+  }
+  const files = body.files || [];
+  const vdn = isVDNModel([modelHint, upstreamModelHint, req.model]);
+  if (vdn) {
+    const vdnFiles = {};
+    for (const file of files) {
+      let targetField = file.field;
+      if (targetField === "input_reference") targetField = "first_frame";
+      if (targetField !== "first_frame" && targetField !== "last_frame") {
+        throw new Error("unexpected file field: " + file.field);
+      }
+      if (vdnFiles[targetField]) throw new Error(targetField + " must be provided once");
+      vdnFiles[targetField] = { ref: file.ref, filename: file.filename };
+    }
+    if (Object.keys(vdnFiles).length > 0) {
+      req.__vdnFiles = vdnFiles;
+    }
+    return req;
+  }
+  for (const file of files) {
+    if (file.field !== "input_reference") throw new Error("unexpected file field: " + file.field);
+  }
+  if (files.length > 1) throw new Error("input_reference must be provided once");
+  if (files.length === 1) {
+    req.input_reference = { __fileRef: files[0].ref, encoding: "dataUrl" };
+  }
+  return req;
+}
+
 export const native = {
   createVideo: function (ctx) {
-    if (!ctx.body || ctx.body.kind !== "json") throw new Error("JSON body required");
-    const body = plainObject(ctx.body.value);
-    if (!body) throw new Error("request body must be an object");
+    if (!ctx.body || (ctx.body.kind !== "json" && ctx.body.kind !== "multipart")) {
+      throw new Error("JSON or multipart body required");
+    }
+    let body;
+    if (ctx.body.kind === "json") {
+      body = plainObject(ctx.body.value);
+      if (!body) throw new Error("request body must be an object");
+    } else {
+      const multipartModel = ctx.body.fields && Array.isArray(ctx.body.fields.model) ? ctx.body.fields.model[0] : "";
+      if (!isVDNModel([multipartModel])) {
+        throw new Error("JSON body required");
+      }
+      body = decodeMultipartRequest(ctx.body, multipartModel, multipartModel);
+    }
     const model = trimmed(body.model);
     if (!model) throw new Error("model is required");
     const normalized = normalizeH3Request({ model: model, upstreamModel: model, requestBody: body });
@@ -507,7 +738,11 @@ export const native = {
   },
   videoCreated: function (ctx, task) {
     const reqBody = ctx && ctx.body && plainObject(ctx.body.value);
-    const model = trimmed((ctx && ctx.model) || (reqBody && reqBody.model));
+    const formModel =
+      ctx && ctx.body && ctx.body.kind === "multipart" && ctx.body.fields && Array.isArray(ctx.body.fields.model)
+        ? ctx.body.fields.model[0]
+        : "";
+    const model = trimmed((ctx && ctx.model) || (reqBody && reqBody.model) || formModel);
     const output = {
       id: task.task_id,
       task_id: task.task_id,
@@ -534,8 +769,15 @@ export const native = {
     if (Number(task.updated_at || 0) > 0) output.updated_at = Number(task.updated_at);
     if (publicStatus === "succeeded") {
       const artifact = ctx && ctx.artifacts && ctx.artifacts.video;
-      const artifactUrl = trimmed(artifact && artifact.url);
-      if (artifactUrl) output.content = { url: artifactUrl };
+      const signedUrl = trimmed(artifact && artifact.signedUrl);
+      const artifactUrl = signedUrl || trimmed(artifact && artifact.url);
+      if (artifactUrl) {
+        output.content = { url: artifactUrl };
+        const expiresAt = Number(artifact && artifact.expiresAt);
+        if (signedUrl && Number.isFinite(expiresAt) && expiresAt > 0) {
+          output.expires_at = Math.trunc(expiresAt);
+        }
+      }
     } else if (publicStatus === "failed") {
       output.error = { code: "task_failed", message: trimmed(task.fail_reason) };
     }
@@ -549,6 +791,20 @@ export const native = {
 
 export function buildSubmitRequest(ctx) {
   const normalized = normalizeH3Request(ctx);
+  if (normalized.vdn && !(ctx.upstream && ctx.upstream.kind === "new_api")) {
+    return {
+      url: apiBase(ctx) + "/videos",
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        Authorization: "Bearer " + ctx.apiKey,
+      },
+      bodyType: "multipart",
+      parts: normalized.parts,
+      action: normalized.action,
+      rewriteModel: normalized.upstreamModel,
+    };
+  }
   const path = ctx.upstream && ctx.upstream.kind === "new_api" ? "/video/generations" : "/videos";
   return {
     url: apiBase(ctx) + path,
@@ -633,17 +889,17 @@ export function listArtifacts(task) {
 
 export function buildContentRequest(ctx) {
   if (ctx.artifactKey !== "video") throw new Error("artifact_not_found");
-  const data = plainObject(ctx.data);
-  const downstreamContent = data ? plainObject(data.content) : null;
-  if (downstreamContent && trimmed(downstreamContent.url)) {
-    return { url: trimmed(downstreamContent.url), method: ctx.clientRequest.method, credentialless: true };
-  }
   if (ctx.upstream && ctx.upstream.kind === "new_api") {
     return {
       url: String(ctx.baseUrl || "").replace(/\/+$/, "") + "/v1/videos/" + encodeURIComponent(ctx.upstreamTaskId) + "/content",
       method: ctx.clientRequest.method,
       headers: { Authorization: "Bearer " + ctx.apiKey },
     };
+  }
+  const data = plainObject(ctx.data);
+  const downstreamContent = data ? plainObject(data.content) : null;
+  if (downstreamContent && trimmed(downstreamContent.url)) {
+    return { url: trimmed(downstreamContent.url), method: ctx.clientRequest.method, credentialless: true };
   }
   return {
     url: apiBase(ctx) + "/videos/" + encodeURIComponent(ctx.upstreamTaskId) + "/content",
@@ -676,7 +932,7 @@ export const protocols = {
       if (images.length > 0) requestBody.images = images;
       if (req.duration !== undefined) requestBody.duration = req.duration;
       else if (req.seconds !== undefined) requestBody.duration = req.seconds;
-      else requestBody.duration = 5;
+      else if (!isVDNModel([model, ctx.upstreamModel])) requestBody.duration = 5;
       for (const key of ["size", "ratio", "aspect_ratio", "resolution", "metadata"]) {
         if (req[key] !== undefined) requestBody[key] = req[key];
       }
@@ -735,30 +991,7 @@ export const protocols = {
         req = plainObject(ctx.body.value);
         if (!req) throw new Error("JSON object required");
       } else {
-        req = {};
-        const fields = ctx.body.fields || {};
-        for (const name of Object.keys(fields)) {
-          if (fields[name].length > 1) throw new Error(name + " must be provided once");
-          req[name] = fields[name][0];
-        }
-        if (req.metadata !== undefined) {
-          let parsed;
-          try {
-            parsed = JSON.parse(req.metadata);
-          } catch (e) {
-            throw new Error("metadata must be a JSON object string", { cause: e });
-          }
-          if (!plainObject(parsed)) throw new Error("metadata must be a JSON object string");
-          req.metadata = parsed;
-        }
-        const files = ctx.body.files || [];
-        for (const file of files) {
-          if (file.field !== "input_reference") throw new Error("unexpected file field: " + file.field);
-        }
-        if (files.length > 1) throw new Error("input_reference must be provided once");
-        if (files.length === 1) {
-          req.input_reference = { __fileRef: files[0].ref, encoding: "dataUrl" };
-        }
+        req = decodeMultipartRequest(ctx.body, ctx.model, ctx.upstreamModel);
       }
       const requestBody = Object.assign({}, req, { model: ctx.model });
       const normalized = normalizeH3Request({

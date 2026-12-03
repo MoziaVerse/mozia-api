@@ -185,13 +185,30 @@ func RunH3WorkerProbeOnce(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if !ch.GetSetting().BindsTaskPlugin("moziah3") {
+		if !ch.GetSetting().BindsTaskPlugin("moziah3") || isVDNOnlyH3Channel(ch) {
 			continue
 		}
 		seen[ch.Id] = true
 		probeH3Channel(ctx, ch)
 	}
 	pruneWorkerSnapshots(seen)
+}
+
+func isVDNOnlyH3Channel(ch *model.Channel) bool {
+	if ch == nil {
+		return false
+	}
+	models := ch.GetModels()
+	if len(models) == 0 {
+		return false
+	}
+	for _, m := range models {
+		lower := strings.ToLower(strings.TrimSpace(m))
+		if lower != "" && !strings.Contains(lower, "vdn") {
+			return false
+		}
+	}
+	return true
 }
 
 // pruneWorkerSnapshots 丢掉本轮没有枚举到的 channel（已停用 / 已删除）的快照与告警状态，

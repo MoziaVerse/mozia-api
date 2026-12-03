@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -570,20 +571,43 @@ func RouteTaskPluginEndpoint() gin.HandlerFunc {
 }
 
 func lookupTaskPluginEndpoint(generation *pluginruntime.RoutingGeneration, method, path, modelName string) (pluginruntime.PinnedEndpoint, bool) {
-	lookupModel, pinModel, mappedModel := modelName, modelName, ""
-	if declared, ok := generation.CanonicalModel(modelName); ok {
-		lookupModel, pinModel = declared, declared
-	} else if target, ok := model.ResolveTaskModelAlias(generation, modelName); ok {
-		if target.Declared == "" {
-			return pluginruntime.PinnedEndpoint{}, false
-		}
-		lookupModel, pinModel, mappedModel = target.Declared, target.Alias, target.Declared
+	pinModel := modelName
+	var candidates []pluginruntime.ProtocolBinding
+	declared, isDeclared := generation.CanonicalModel(modelName)
+	if isDeclared {
+		pinModel = declared
+		candidates = slices.Clone(generation.LookupEndpointCandidates(method, path, declared))
 	}
-	candidates := generation.LookupEndpointCandidates(method, path, lookupModel)
+	targets := model.ResolveTaskModelAliasTargets(generation, modelName)
+	if !isDeclared && len(targets) > 0 {
+		pinModel = targets[0].Alias
+	}
+	for _, target := range targets {
+		if target.Declared == "" {
+			continue
+		}
+		for _, extra := range generation.LookupEndpointCandidates(method, path, target.Declared) {
+			if isDeclared && extra.Plugin.Meta.Key != target.PluginKey {
+				continue
+			}
+			if !slices.ContainsFunc(candidates, func(existing pluginruntime.ProtocolBinding) bool {
+				return existing.Plugin == extra.Plugin
+			}) {
+				candidates = append(candidates, extra)
+			}
+		}
+	}
 	if len(candidates) == 0 {
 		return pluginruntime.PinnedEndpoint{}, false
 	}
+	slices.SortFunc(candidates, func(a, b pluginruntime.ProtocolBinding) int {
+		return cmp.Compare(a.Plugin.Meta.Key, b.Plugin.Meta.Key)
+	})
 	binding := candidates[0]
+	mappedModel := ""
+	if !slices.Contains(binding.Plugin.Meta.Models, pinModel) {
+		mappedModel = binding.Model
+	}
 	return pluginruntime.PinnedEndpoint{
 		Generation: generation, Plugin: binding.Plugin, Protocol: binding.Protocol,
 		Operation: binding.Operation, Model: pinModel, MappedModel: mappedModel, Candidates: candidates,
@@ -863,6 +887,14 @@ func PrepareTaskPluginEndpoint() gin.HandlerFunc {
 			candidateContext := protocolContext
 			candidateContext.Protocol = candidate.Protocol
 			candidateContext.Operation = candidate.Operation.Name
+			served, candDeclared, candOwned := model.ResolveTaskPluginModel(pinned.Generation, pinned.Model, candidate.Plugin.Meta.Models)
+			if candOwned {
+				if candDeclared != pinned.Model {
+					candidateContext.UpstreamModel = candDeclared
+				} else {
+					candidateContext.UpstreamModel = ""
+				}
+			}
 			// Parsing belongs to durable submission; disconnecting only stops
 			// the later Responses observation.
 			resolvedValue, requestBodyText, callErr := candidate.Plugin.Engine.CallPathWithMemberJSON(
@@ -888,7 +920,7 @@ func PrepareTaskPluginEndpoint() gin.HandlerFunc {
 			} else if model, _ := result["model"].(string); strings.TrimSpace(model) == "" {
 				reason = "invalid_model"
 				detail = "decoded request is missing a model"
-			} else if model != pinned.Model || (pinned.MappedModel == "" && !slices.Contains(candidate.Plugin.Meta.Models, model)) {
+			} else if model != pinned.Model || !candOwned || served != pinned.Model {
 				reason = "resolved_model_not_owned"
 				detail = fmt.Sprintf("model %q is not served by this plugin", model)
 			}
@@ -1522,6 +1554,15 @@ func renderTaskPluginQuery(
 		if projectErr != nil {
 			logger.LogWarn(c, common.LogText("task_plugin subsystem=query event=artifacts_unavailable generation=%d plugin=%q err=%q", generation, pinned.Plugin.Meta.Key, projectErr.Error()))
 		} else {
+			if pinned.Plugin.Meta.Key == "moziah3" {
+				task := tasksByID[taskIDs[0]]
+				if videoArtifact, ok := projected["video"].(map[string]any); ok && task != nil && task.Status == model.TaskStatusSuccess {
+					if signedURL, expiresAt, signErr := service.BuildSignedVideoGenerationURL(task.UserId, task.TaskID); signErr == nil {
+						videoArtifact["signedUrl"] = signedURL
+						videoArtifact["expiresAt"] = expiresAt
+					}
+				}
+			}
 			artifacts = projected
 		}
 	}
@@ -1838,14 +1879,14 @@ func PrepareTaskPluginSubmit() gin.HandlerFunc {
 		}
 		exactOwned := slices.Contains(plugin.Meta.Models, modelName)
 		exactAlias := false
-		if target, resolved := model.ResolveTaskModelAlias(generation, modelName); resolved && target.Alias == modelName && target.PluginKey == plugin.Meta.Key {
+		if target, resolved := model.ResolveTaskModelAliasForPlugin(generation, modelName, plugin.Meta.Key); resolved && target.Alias == modelName {
 			exactAlias = true
 		}
 		if !exactOwned && !exactAlias {
 			folded := ""
 			if declared, ok := generation.CanonicalModel(modelName); ok && slices.Contains(plugin.Meta.Models, declared) && declared != modelName {
 				folded = declared
-			} else if target, resolved := model.ResolveTaskModelAlias(generation, modelName); resolved && target.PluginKey == plugin.Meta.Key && target.Alias != "" && target.Alias != modelName {
+			} else if target, resolved := model.ResolveTaskModelAliasForPlugin(generation, modelName, plugin.Meta.Key); resolved && target.Alias != "" && target.Alias != modelName {
 				folded = target.Alias
 			}
 			if folded != "" {

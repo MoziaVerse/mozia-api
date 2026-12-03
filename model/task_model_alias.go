@@ -1,6 +1,7 @@
 package model
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 	"sync"
@@ -22,9 +23,10 @@ type TaskAliasTarget struct {
 }
 
 type taskAliasView struct {
-	generation uint64
-	expiresAt  time.Time
-	byFold     map[string]TaskAliasTarget
+	generation    uint64
+	expiresAt     time.Time
+	byFold        map[string]TaskAliasTarget
+	targetsByFold map[string][]TaskAliasTarget
 }
 
 const taskAliasViewTTL = 60 * time.Second
@@ -49,6 +51,32 @@ func ResolveTaskModelAlias(g *jsplugin.RoutingGeneration, name string) (TaskAlia
 	return target, ok
 }
 
+// ResolveTaskModelAliasTargets returns all per-plugin alias targets derived from
+// enabled channels for name, ordered by ascending PluginKey. This includes
+// secondary plugin channels that expose or map a model name declared by a
+// different plugin.
+func ResolveTaskModelAliasTargets(g *jsplugin.RoutingGeneration, name string) []TaskAliasTarget {
+	if g == nil || name == "" {
+		return nil
+	}
+	view := loadFreshTaskAliasView(g)
+	if view == nil {
+		return nil
+	}
+	return view.targetsByFold[jsplugin.ASCIIFold(name)]
+}
+
+// ResolveTaskModelAliasForPlugin returns the alias target for name bound to a
+// specific plugin key, if any enabled channel provides it.
+func ResolveTaskModelAliasForPlugin(g *jsplugin.RoutingGeneration, name, pluginKey string) (TaskAliasTarget, bool) {
+	for _, target := range ResolveTaskModelAliasTargets(g, name) {
+		if target.PluginKey == pluginKey {
+			return target, true
+		}
+	}
+	return TaskAliasTarget{}, false
+}
+
 // ResolveTaskPluginModel matches a client model name against a plugin's
 // declared models as the host protocols do: a case variant is served under
 // the declared spelling, a channel alias under the alias. declared is the
@@ -57,17 +85,20 @@ func ResolveTaskPluginModel(g *jsplugin.RoutingGeneration, name string, models [
 	if slices.Contains(models, name) {
 		return name, name, true
 	}
-	if canonical, found := g.CanonicalModel(name); found {
-		if !slices.Contains(models, canonical) {
-			return "", "", false
-		}
+	canonical, hasCanonical := g.CanonicalModel(name)
+	if hasCanonical && slices.Contains(models, canonical) {
 		return canonical, canonical, true
 	}
-	target, found := ResolveTaskModelAlias(g, name)
-	if !found || target.Declared == "" || !slices.Contains(models, target.Declared) {
-		return "", "", false
+	for _, target := range ResolveTaskModelAliasTargets(g, name) {
+		if target.Declared == "" || !slices.Contains(models, target.Declared) {
+			continue
+		}
+		if hasCanonical {
+			return canonical, target.Declared, true
+		}
+		return target.Alias, target.Declared, true
 	}
-	return target.Alias, target.Declared, true
+	return "", "", false
 }
 
 func loadFreshTaskAliasView(g *jsplugin.RoutingGeneration) *taskAliasView {
@@ -111,11 +142,12 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 		genNum = generation.Number
 	}
 	view := &taskAliasView{
-		generation: genNum,
-		expiresAt:  time.Now().Add(taskAliasViewTTL),
-		byFold:     make(map[string]TaskAliasTarget),
+		generation:    genNum,
+		expiresAt:     time.Now().Add(taskAliasViewTTL),
+		byFold:        make(map[string]TaskAliasTarget),
+		targetsByFold: make(map[string][]TaskAliasTarget),
 	}
-	if DB == nil {
+	if DB == nil || generation == nil {
 		return view
 	}
 
@@ -146,7 +178,7 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 			}
 			modelMap = parsedMap
 		}
-		// Dedicated task channels (Seedance 204, Artsapi 206, MoziaH3 207, or
+		// Dedicated task channels (Seedance 204, Artsapi 206, MoziaH3 207/208, or
 		// task-plugin channels bound to Mozia plugins) allow operators to expose
 		// arbitrary model IDs in channel.Models without hardcoding every endpoint
 		// name in plugin.js, and must not misattribute vendor mapped names (such as
@@ -157,7 +189,7 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 			dedicatedKey = "seedance"
 		case constant.ChannelTypeMoziaArtsapi:
 			dedicatedKey = "artsapi"
-		case constant.ChannelTypeMoziaH3:
+		case constant.ChannelTypeMoziaH3, constant.ChannelTypeMoziaH3VDN:
 			dedicatedKey = "moziah3"
 		case constant.ChannelTypeTaskPlugin:
 			setting := channel.GetSetting()
@@ -174,6 +206,10 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 		}
 
 		if dedicatedKey == "" {
+			boundTaskPluginKey := ""
+			if channel.Type == constant.ChannelTypeTaskPlugin {
+				boundTaskPluginKey = strings.TrimSpace(channel.GetSetting().TaskPluginKey)
+			}
 			for alias, mapped := range modelMap {
 				if mapped == "" {
 					continue
@@ -181,9 +217,7 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 				if _, exposed := inModels[alias]; !exposed {
 					continue
 				}
-				if _, declared := generation.CanonicalModel(alias); declared {
-					continue
-				}
+				canonicalAlias, aliasDeclared := generation.CanonicalModel(alias)
 				tail, cyclic := followChannelModelMapping(modelMap, alias)
 				if cyclic {
 					common.SysError(common.LogText("task alias mapping cycle dropped: channel=%d key=%q", channel.Id, alias))
@@ -193,27 +227,38 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 				if !ok {
 					continue
 				}
-				plugin, ok := generation.GetByModel(declared)
-				if !ok {
+				owners := generation.PluginsByModel(declared)
+				if len(owners) == 0 {
 					continue
 				}
-				fold := jsplugin.ASCIIFold(alias)
-				draft := drafts[fold]
-				if draft == nil {
-					draft = &taskAliasDraft{byPlugin: make(map[string]map[string]struct{})}
-					drafts[fold] = draft
+				for _, plugin := range owners {
+					if boundTaskPluginKey != "" && plugin.Meta.Key != boundTaskPluginKey {
+						continue
+					}
+					if aliasDeclared && slices.Contains(plugin.Meta.Models, canonicalAlias) {
+						continue
+					}
+					fold := jsplugin.ASCIIFold(alias)
+					draft := drafts[fold]
+					if draft == nil {
+						draft = &taskAliasDraft{byPlugin: make(map[string]map[string]struct{})}
+						drafts[fold] = draft
+					}
+					draft.spellings = append(draft.spellings, alias)
+					declareds := draft.byPlugin[plugin.Meta.Key]
+					if declareds == nil {
+						declareds = make(map[string]struct{})
+						draft.byPlugin[plugin.Meta.Key] = declareds
+					}
+					declareds[declared] = struct{}{}
+					if boundTaskPluginKey == "" {
+						// Preserve legacy unpinned channel behavior: attribute to
+						// the first plugin declaring the tail model, while shared
+						// models expand through slices.Contains(models, declared).
+						break
+					}
 				}
-				draft.spellings = append(draft.spellings, alias)
-				declareds := draft.byPlugin[plugin.Meta.Key]
-				if declareds == nil {
-					declareds = make(map[string]struct{})
-					draft.byPlugin[plugin.Meta.Key] = declareds
-				}
-				declareds[declared] = struct{}{}
 			}
-			continue
-		}
-		if generation == nil {
 			continue
 		}
 		plugin, ok := generation.Get(dedicatedKey)
@@ -225,15 +270,10 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 			if exposed == "" {
 				continue
 			}
-			if _, alreadyDeclared := generation.CanonicalModel(exposed); alreadyDeclared {
+			if canonicalExposed, alreadyDeclared := generation.CanonicalModel(exposed); alreadyDeclared && slices.Contains(plugin.Meta.Models, canonicalExposed) {
 				continue
 			}
 			fold := jsplugin.ASCIIFold(exposed)
-			if existing := drafts[fold]; existing != nil {
-				if _, alreadyForPlugin := existing.byPlugin[plugin.Meta.Key]; alreadyForPlugin {
-					continue
-				}
-			}
 			declared := plugin.Meta.Models[0]
 			tail := exposed
 			if len(modelMap) > 0 {
@@ -247,6 +287,8 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 			if dedicatedKey == "moziah3" {
 				lowerHint := strings.ToLower(exposed + " " + tail)
 				switch {
+				case strings.Contains(lowerHint, "vdn") && slices.Contains(plugin.Meta.Models, "minimax/minimax-h3-fl2va-vdn"):
+					declared = "minimax/minimax-h3-fl2va-vdn"
 				case strings.Contains(lowerHint, "ref2va") && slices.Contains(plugin.Meta.Models, "minimax/minimax-h3-ref2va"):
 					declared = "minimax/minimax-h3-ref2va"
 				case strings.Contains(lowerHint, "fl2va") && slices.Contains(plugin.Meta.Models, "minimax/minimax-h3-fl2va"):
@@ -268,34 +310,40 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 		}
 	}
 
-	for _, draft := range drafts {
+	for fold, draft := range drafts {
 		alias := draft.spellings[0]
 		for _, spelling := range draft.spellings[1:] {
 			if spelling < alias {
 				alias = spelling
 			}
 		}
-		if len(draft.byPlugin) != 1 {
-			pluginKeys := make([]string, 0, len(draft.byPlugin))
-			for key := range draft.byPlugin {
-				pluginKeys = append(pluginKeys, key)
-			}
-			common.SysLog(common.LogText("task model alias %q dropped: maps to multiple plugins %v", alias, pluginKeys))
-			continue
-		}
-		var pluginKey, declared string
+		targets := make([]TaskAliasTarget, 0, len(draft.byPlugin))
 		for key, declareds := range draft.byPlugin {
-			pluginKey = key
+			declared := ""
 			if len(declareds) == 1 {
 				for name := range declareds {
 					declared = name
 				}
 			}
+			targets = append(targets, TaskAliasTarget{
+				Alias:     alias,
+				Declared:  declared,
+				PluginKey: key,
+			})
 		}
-		view.byFold[jsplugin.ASCIIFold(alias)] = TaskAliasTarget{
-			Alias:     alias,
-			Declared:  declared,
-			PluginKey: pluginKey,
+		slices.SortFunc(targets, func(a, b TaskAliasTarget) int {
+			return cmp.Compare(a.PluginKey, b.PluginKey)
+		})
+		view.targetsByFold[fold] = targets
+		if _, alreadyDeclared := generation.CanonicalModel(alias); !alreadyDeclared && len(targets) > 0 {
+			chosen := targets[0]
+			for _, candidate := range targets {
+				if candidate.Declared != "" {
+					chosen = candidate
+					break
+				}
+			}
+			view.byFold[fold] = chosen
 		}
 	}
 	return view
