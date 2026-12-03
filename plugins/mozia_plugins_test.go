@@ -337,8 +337,8 @@ func TestBuiltInArtsAPIInputImagesAndProductionExpressions(t *testing.T) {
 		{
 			plugin: moziah3,
 			expr:   `tier("base", ceil(u("seconds")) * 0.1)`,
-			facts:  map[string]any{"seconds": float64(14.375), "input_images": float64(0), "task": "fl2va"},
-			want:   1.5,
+			facts:  map[string]any{"seconds": float64(8), "input_images": float64(0), "task": "fl2va"},
+			want:   0.8,
 		},
 		{
 			plugin: seedance,
@@ -434,56 +434,8 @@ func TestBuiltInArtsAPIInputImagesAndProductionExpressions(t *testing.T) {
 		require.ErrorContains(t, err, "duration is required")
 	})
 
-	t.Run("moziah3 supports VDN multipart, custom alias mode inference, start_time_seconds, and new_api content fetch", func(t *testing.T) {
-		// 1. VDN multipart on native /v1/video/generations without duration
-		nativeIntentVal, err := moziah3.Engine.CallPath(t.Context(), "native", []string{"createVideo"}, map[string]any{
-			"body": map[string]any{
-				"kind": "multipart",
-				"fields": map[string]any{
-					"model":  []string{"minimax/minimax-h3-fl2va-vdn"},
-					"prompt": []string{"smooth camera dolly"},
-					"seed":   []string{"0"},
-				},
-				"files": []any{
-					map[string]any{"ref": "request_file:first_frame", "field": "first_frame", "filename": "start.png"},
-					map[string]any{"ref": "request_file:last_frame", "field": "last_frame", "filename": "end.png"},
-				},
-			},
-		})
-		require.NoError(t, err)
-		encodedIntent, err := common.Marshal(nativeIntentVal)
-		require.NoError(t, err)
-		var vdnIntent map[string]any
-		require.NoError(t, common.Unmarshal(encodedIntent, &vdnIntent))
-		assert.Equal(t, "image_to_video", vdnIntent["action"])
-
-		vdnSubmit := callPluginJSON(t, moziah3, "buildSubmitRequest", map[string]any{
-			"baseUrl":       "http://10.0.0.9:8000",
-			"apiKey":        "h3-key",
-			"model":         "minimax/minimax-h3-fl2va-vdn",
-			"upstreamModel": "vdn-worker-model",
-			"upstream":      map[string]any{"kind": "vendor"},
-			"requestBody":   vdnIntent["requestBody"],
-		})
-		assert.Equal(t, "multipart", vdnSubmit["bodyType"])
-		parts, ok := vdnSubmit["parts"].([]any)
-		require.True(t, ok)
-		assert.Contains(t, parts, map[string]any{"name": "model", "value": "vdn-worker-model"})
-		assert.Contains(t, parts, map[string]any{"name": "prompt", "value": "smooth camera dolly"})
-		assert.Contains(t, parts, map[string]any{"name": "seed", "value": "0"})
-		assert.Contains(t, parts, map[string]any{"name": "first_frame", "fileRef": "request_file:first_frame", "filename": "start.png"})
-		assert.Contains(t, parts, map[string]any{"name": "last_frame", "fileRef": "request_file:last_frame", "filename": "end.png"})
-
-		vdnUsage := callPluginJSON(t, moziah3, "extractUsage", map[string]any{
-			"model":         "minimax/minimax-h3-fl2va-vdn",
-			"upstreamModel": "minimax/minimax-h3-fl2va-vdn",
-			"requestBody":   vdnIntent["requestBody"],
-		})
-		assert.Equal(t, 14.375, vdnUsage["seconds"])
-		assert.Equal(t, float64(2), vdnUsage["input_images"])
-		assert.Equal(t, "fl2va", vdnUsage["task"])
-
-		// 2. MiniMax-H3 / custom alias mode inference with default t2va upstream pin + start_time_seconds passthrough
+	t.Run("moziah3 supports custom alias mode inference, start_time_seconds, and new_api content fetch", func(t *testing.T) {
+		// 1. MiniMax-H3 / custom alias mode inference with default t2va upstream pin + start_time_seconds passthrough
 		customSubmit := callPluginJSON(t, moziah3, "buildSubmitRequest", map[string]any{
 			"baseUrl":       "http://10.0.0.9:8000",
 			"apiKey":        "h3-key",
@@ -514,7 +466,7 @@ func TestBuiltInArtsAPIInputImagesAndProductionExpressions(t *testing.T) {
 		assert.Equal(t, 1.5, firstCond["start_time_seconds"])
 
 		// Explicit t2va model still rejects conditions
-		_, err = moziah3.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+		_, err := moziah3.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
 			"baseUrl":       "http://10.0.0.9:8000",
 			"apiKey":        "h3-key",
 			"model":         "minimax/minimax-h3-t2va",
@@ -528,7 +480,7 @@ func TestBuiltInArtsAPIInputImagesAndProductionExpressions(t *testing.T) {
 		})
 		require.ErrorContains(t, err, "MoziaH3 t2va task does not accept conditions")
 
-		// 3. Cascaded new_api content request prefers trusted baseUrl over credentialless downstream content.url
+		// 2. Cascaded new_api content request prefers trusted baseUrl over credentialless downstream content.url
 		cascadedContent := callPluginJSON(t, moziah3, "buildContentRequest", map[string]any{
 			"artifactKey":    "video",
 			"baseUrl":        "https://upstream-gateway.example/",

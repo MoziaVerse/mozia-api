@@ -3,7 +3,6 @@ package router
 import (
 	"bytes"
 	"io"
-	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -571,7 +570,7 @@ func TestTaskPluginType61EndToEndFixes(t *testing.T) {
 	model.LOG_DB, common.MemoryCacheEnabled, common.RedisEnabled, common.BatchUpdateEnabled = model.DB, false, false, false
 	system_setting.ServerAddress = "https://gateway.example"
 	common.RetryTimes = 2
-	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"doubao/seedance-2.0-fast":0,"minimax/minimax-h3-fl2va":0,"minimax/minimax-h3-fl2va-vdn":0}`))
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"doubao/seedance-2.0-fast":0,"minimax/minimax-h3-fl2va":0}`))
 	t.Cleanup(func() {
 		model.LOG_DB, common.MemoryCacheEnabled, common.RedisEnabled, common.BatchUpdateEnabled = oldLogDB, oldCache, oldRedis, oldBatch
 		system_setting.ServerAddress = oldServerAddress
@@ -611,7 +610,6 @@ func TestTaskPluginType61EndToEndFixes(t *testing.T) {
 	}))
 	defer artsUpstream.Close()
 
-	var vdnReceivedFrame atomic.Value
 	var h3FailFl2va atomic.Bool
 	h3Upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/v1/videos/h3-done-up/content" {
@@ -621,24 +619,6 @@ func TestTaskPluginType61EndToEndFixes(t *testing.T) {
 			return
 		}
 		assert.Equal(t, "/v1/videos", r.URL.Path)
-		mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-		if err == nil && strings.HasPrefix(mediaType, "multipart/") {
-			mr := multipart.NewReader(r.Body, params["boundary"])
-			for {
-				part, partErr := mr.NextPart()
-				if partErr == io.EOF {
-					break
-				}
-				require.NoError(t, partErr)
-				data, _ := io.ReadAll(part)
-				if part.FormName() == "first_frame" {
-					vdnReceivedFrame.Store(data)
-				}
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"id":"vdn-job-1","status":"queued"}`))
-			return
-		}
 		if h3FailFl2va.Load() {
 			w.WriteHeader(http.StatusBadGateway)
 			_, _ = w.Write([]byte(`{"error":{"message":"worker overloaded"}}`))
@@ -685,7 +665,7 @@ func TestTaskPluginType61EndToEndFixes(t *testing.T) {
 	h3Priority := int64(20)
 	h3Ch := model.Channel{
 		Id: 603, Type: constant.ChannelTypeTaskPlugin, Key: "sk-h3",
-		BaseURL: &h3Base, Models: "minimax/minimax-h3-fl2va,minimax/minimax-h3-fl2va-vdn",
+		BaseURL: &h3Base, Models: "minimax/minimax-h3-fl2va",
 		Group: "default", Status: common.ChannelStatusEnabled, Priority: &h3Priority,
 	}
 	h3Ch.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "moziah3"})
@@ -769,30 +749,7 @@ func TestTaskPluginType61EndToEndFixes(t *testing.T) {
 	gotImg, _ := artsImageField.Load().(string)
 	assert.True(t, strings.HasPrefix(gotImg, "data:image/png;base64,"), "expected inlined data URL, got %q", gotImg)
 
-	// 3. P1-2: VDN multipart submission on /v1/video/generations without duration
-	var vdnBuf bytes.Buffer
-	vdnWriter := multipart.NewWriter(&vdnBuf)
-	require.NoError(t, vdnWriter.WriteField("model", "minimax/minimax-h3-fl2va-vdn"))
-	require.NoError(t, vdnWriter.WriteField("prompt", "dolly in"))
-	vdnPartHeader := make(textproto.MIMEHeader)
-	vdnPartHeader.Set("Content-Disposition", `form-data; name="first_frame"; filename="first.png"`)
-	vdnPartHeader.Set("Content-Type", "image/png")
-	vdnPart, err := vdnWriter.CreatePart(vdnPartHeader)
-	require.NoError(t, err)
-	_, err = vdnPart.Write(pngBytes)
-	require.NoError(t, err)
-	require.NoError(t, vdnWriter.Close())
-
-	vdnRec := httptest.NewRecorder()
-	vdnReq := httptest.NewRequest(http.MethodPost, "/v1/video/generations", bytes.NewReader(vdnBuf.Bytes()))
-	vdnReq.Header.Set("Authorization", "Bearer sk-plugine2e")
-	vdnReq.Header.Set("Content-Type", vdnWriter.FormDataContentType())
-	engine.ServeHTTP(vdnRec, vdnReq)
-	require.Equal(t, http.StatusOK, vdnRec.Code, vdnRec.Body.String())
-	gotVDNBytes, _ := vdnReceivedFrame.Load().([]byte)
-	assert.Equal(t, pngBytes, gotVDNBytes)
-
-	// 4. P0-3: Cross-plugin failover from moziah3 (502) to artsapi backup on minimax/minimax-h3-fl2va
+	// 3. P0-3: Cross-plugin failover from moziah3 (502) to artsapi backup on minimax/minimax-h3-fl2va
 	h3FailFl2va.Store(true)
 	beforeArtsHits := artsHitCount.Load()
 	failoverRec := httptest.NewRecorder()

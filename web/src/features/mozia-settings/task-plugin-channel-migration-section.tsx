@@ -57,8 +57,6 @@ function formatLegacyChannelType(channelType: number) {
       return '206 (Artsapi)'
     case 207:
       return '207 (MoziaH3)'
-    case 208:
-      return '208 (MoziaH3-VDN)'
     default:
       return String(channelType)
   }

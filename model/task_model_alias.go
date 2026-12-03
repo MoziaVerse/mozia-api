@@ -178,7 +178,7 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 			}
 			modelMap = parsedMap
 		}
-		// Dedicated task channels (Seedance 204, Artsapi 206, MoziaH3 207/208, or
+		// Dedicated task channels (Seedance 204, Artsapi 206, MoziaH3 207, or
 		// task-plugin channels bound to Mozia plugins) allow operators to expose
 		// arbitrary model IDs in channel.Models without hardcoding every endpoint
 		// name in plugin.js, and must not misattribute vendor mapped names (such as
@@ -189,7 +189,7 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 			dedicatedKey = "seedance"
 		case constant.ChannelTypeMoziaArtsapi:
 			dedicatedKey = "artsapi"
-		case constant.ChannelTypeMoziaH3, constant.ChannelTypeMoziaH3VDN:
+		case constant.ChannelTypeMoziaH3:
 			dedicatedKey = "moziah3"
 		case constant.ChannelTypeTaskPlugin:
 			setting := channel.GetSetting()
@@ -287,8 +287,6 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 			if dedicatedKey == "moziah3" {
 				lowerHint := strings.ToLower(exposed + " " + tail)
 				switch {
-				case strings.Contains(lowerHint, "vdn") && slices.Contains(plugin.Meta.Models, "minimax/minimax-h3-fl2va-vdn"):
-					declared = "minimax/minimax-h3-fl2va-vdn"
 				case strings.Contains(lowerHint, "ref2va") && slices.Contains(plugin.Meta.Models, "minimax/minimax-h3-ref2va"):
 					declared = "minimax/minimax-h3-ref2va"
 				case strings.Contains(lowerHint, "fl2va") && slices.Contains(plugin.Meta.Models, "minimax/minimax-h3-fl2va"):

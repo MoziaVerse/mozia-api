@@ -41,7 +41,6 @@ func TestMoziaVideoChannelsResolveToBuiltInTaskPlugins(t *testing.T) {
 			"minimax/minimax-h3-ref2va",
 			"minimax/minimax-h3-fl2va-lora",
 			"minimax/minimax-h3-ref2va-lora",
-			"minimax/minimax-h3-fl2va-vdn",
 		}, adaptor.GetModelList())
 	}
 }

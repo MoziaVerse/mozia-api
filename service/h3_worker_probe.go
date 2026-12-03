@@ -2,7 +2,7 @@ package service
 
 // H3 worker 状态采集。
 //
-// 自托管 H3（channel type 207 / 208）的 worker 自带 FIFO，网关"收到就转发"后
+// 自托管 H3（channel type 207）的 worker 自带 FIFO，网关"收到就转发"后
 // 看不见队列：tasks.start_time 只在轮询恰好撞见 running 时才写（生产 76% 为空），
 // worker 假活时任务永远 QUEUED，要等 TaskTimeoutMinutes 才退款。
 //
@@ -104,7 +104,6 @@ type WorkerSnapshotFetcher func(ctx context.Context, ch *model.Channel, now time
 var workerProbeRegistry = map[int]WorkerSnapshotFetcher{
 	// SGLang Diffusion worker：audit 时间线，旧构建回退列表
 	constant.ChannelTypeMoziaH3: fetchWorkerSnapshot,
-	// VDN（208）是另一套 multipart 服务，没有 audit / 列表接口（生产实测 404），未注册即不采集
 }
 
 // H3WorkerChannelTypes 返回已注册采集的 channel 类型（升序，便于日志稳定）。
@@ -185,30 +184,13 @@ func RunH3WorkerProbeOnce(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if !ch.GetSetting().BindsTaskPlugin("moziah3") || isVDNOnlyH3Channel(ch) {
+		if !ch.GetSetting().BindsTaskPlugin("moziah3") {
 			continue
 		}
 		seen[ch.Id] = true
 		probeH3Channel(ctx, ch)
 	}
 	pruneWorkerSnapshots(seen)
-}
-
-func isVDNOnlyH3Channel(ch *model.Channel) bool {
-	if ch == nil {
-		return false
-	}
-	models := ch.GetModels()
-	if len(models) == 0 {
-		return false
-	}
-	for _, m := range models {
-		lower := strings.ToLower(strings.TrimSpace(m))
-		if lower != "" && !strings.Contains(lower, "vdn") {
-			return false
-		}
-	}
-	return true
 }
 
 // pruneWorkerSnapshots 丢掉本轮没有枚举到的 channel（已停用 / 已删除）的快照与告警状态，

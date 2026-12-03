@@ -11,21 +11,18 @@ const (
 	ChannelTypeMoziaSeedanceVideos = 204 // Seedance 兼容异步视频渠道（/v1/videos）
 	ChannelTypeMoziaArtsapi        = 206 // ArtsAPI 兼容异步视频渠道
 	ChannelTypeMoziaH3             = 207 // MiniMax H3 SGLang Diffusion 异步视频
-	ChannelTypeMoziaH3VDN          = 208 // MiniMax H3 VDN multipart 异步视频
 )
 
 var moziaChannelTypeNames = map[int]string{
 	ChannelTypeMoziaSeedanceVideos: "SeedanceCompatible-Videos",
 	ChannelTypeMoziaArtsapi:        "Artsapi",
 	ChannelTypeMoziaH3:             "MoziaH3",
-	ChannelTypeMoziaH3VDN:          "MoziaH3-VDN",
 }
 
 var moziaChannelBaseURLs = map[int]string{
 	ChannelTypeMoziaSeedanceVideos: "",
 	ChannelTypeMoziaArtsapi:        "https://ai.artsapi.com",
 	ChannelTypeMoziaH3:             "",
-	ChannelTypeMoziaH3VDN:          "",
 }
 
 func init() {
@@ -50,8 +47,7 @@ func IsMoziaVideoTaskChannel(channelType int) bool {
 	switch channelType {
 	case ChannelTypeMoziaSeedanceVideos,
 		ChannelTypeMoziaArtsapi,
-		ChannelTypeMoziaH3,
-		ChannelTypeMoziaH3VDN:
+		ChannelTypeMoziaH3:
 		return true
 	default:
 		return false
