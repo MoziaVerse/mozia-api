@@ -45,6 +45,7 @@ func TestMain(m *testing.M) {
 		&MoziaWalletBalance{},
 		&MoziaWalletTransaction{},
 		&MoziaWalletReservation{},
+		&MoziaWalletHourlyRollup{},
 		&MoziaModelQuotaPolicy{},
 		&UserSession{},
 		&AuthFlow{},
@@ -81,6 +82,7 @@ func truncateTables(t *testing.T) {
 		DB.Exec("DELETE FROM mozia_wallet_balances")
 		DB.Exec("DELETE FROM mozia_wallet_transactions")
 		DB.Exec("DELETE FROM mozia_wallet_reservations")
+		DB.Exec("DELETE FROM mozia_wallet_hourly_rollups")
 		DB.Exec("DELETE FROM mozia_model_quota_policies")
 		DB.Exec("DELETE FROM auth_flows")
 		DB.Exec("DELETE FROM external_identity_claims")

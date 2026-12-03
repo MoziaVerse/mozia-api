@@ -72,6 +72,7 @@ func expectedMainMigrationModels() []any {
 		&MoziaWalletBalance{},
 		&MoziaWalletTransaction{},
 		&MoziaWalletReservation{},
+		&MoziaWalletHourlyRollup{},
 		&MoziaModelQuotaPolicy{},
 		&MoziaUserTaskLimitOverride{},
 		&UserSSO{},
@@ -122,6 +123,7 @@ func TestMigrateDBIdempotencyAndTableCoverage(t *testing.T) {
 	for _, m := range expectedModels {
 		assert.Truef(t, firstDB.Migrator().HasTable(m), "missing table for %T after first migration", m)
 	}
+	assert.True(t, firstDB.Migrator().HasIndex(&MoziaWalletReservation{}, moziaWalletReservationUnpaidIndex))
 	assert.False(t, firstDB.Migrator().HasTable("open_router_model_meta"))
 	require.NoError(t, sqlDB1.Close())
 
@@ -190,6 +192,7 @@ func TestExternalDatabaseMigrationAndUpgrade(t *testing.T) {
 		for _, m := range expectedMainMigrationModels() {
 			assert.Truef(t, DB.Migrator().HasTable(m), "missing table for %T in main DB", m)
 		}
+		assert.True(t, DB.Migrator().HasIndex(&MoziaWalletReservation{}, moziaWalletReservationUnpaidIndex))
 		assert.False(t, DB.Migrator().HasTable("open_router_model_meta"))
 		assert.True(t, LOG_DB.Migrator().HasTable(&AuditLog{}))
 		assert.True(t, LOG_DB.Migrator().HasTable(&Log{}))
@@ -212,6 +215,78 @@ func TestExternalDatabaseMigrationAndUpgrade(t *testing.T) {
 		alterStatements := append([]string(nil), recorder.statements...)
 		recorder.mu.Unlock()
 		assert.Empty(t, alterStatements, "second-boot migration emitted unexpected ALTER TABLE statements")
+
+		// Verify wallet read/write hot path (LEFT JOIN view, unpaid_quota > 0 filter,
+		// and FOR UPDATE batch balance locking) on the real database dialect.
+		require.NoError(t, DB.Create(&User{
+			Username: "wallet_3db_user",
+			Password: "hashed",
+			AffCode:  "W3DB01",
+			Status:   common.UserStatusEnabled,
+		}).Error)
+		var walletUser User
+		require.NoError(t, DB.Where("username = ?", "wallet_3db_user").First(&walletUser).Error)
+		require.NoError(t, GrantMoziaWalletQuota(MoziaWalletGrantInput{
+			UserId:        walletUser.Id,
+			Source:        MoziaWalletSourcePaid,
+			Amount:        500,
+			EventType:     MoziaWalletEventTopUp,
+			ReferenceType: "test",
+			ReferenceId:   "3db-paid-500",
+		}))
+		view, err := GetMoziaWalletView(walletUser.Id)
+		require.NoError(t, err)
+		assert.Equal(t, 500, view.Sources[MoziaWalletSourcePaid])
+		assert.Equal(t, 500, view.Total)
+		require.NoError(t, ReserveMoziaWalletQuota("req-3db-hot-1", walletUser.Id, "gpt-4o-mini", 300))
+		require.NoError(t, SettleMoziaWalletReservation("req-3db-hot-1", walletUser.Id, "gpt-4o-mini", 600))
+		viewAfterArrears, err := GetMoziaWalletView(walletUser.Id)
+		require.NoError(t, err)
+		assert.Equal(t, 100, viewAfterArrears.Arrears)
+		assert.Equal(t, -100, viewAfterArrears.Total)
+		require.NoError(t, RefundMoziaWalletReservation("req-3db-hot-1", walletUser.Id))
+		viewAfterRefund, err := GetMoziaWalletView(walletUser.Id)
+		require.NoError(t, err)
+		assert.Equal(t, 0, viewAfterRefund.Arrears)
+		assert.Equal(t, 500, viewAfterRefund.Total)
+
+		// Verify P3 wallet hourly rollup + atomic compaction (insert AND OnConflict update)
+		// across real PostgreSQL/MySQL dialects.
+		oldHour := int64(1700002800) // exact hour boundary
+		require.NoError(t, ReserveMoziaWalletQuota("req-3db-compact-1", walletUser.Id, "gpt-4o-mini", 120))
+		require.NoError(t, SettleMoziaWalletReservation("req-3db-compact-1", walletUser.Id, "gpt-4o-mini", 100))
+		require.NoError(t, ReserveMoziaWalletQuota("req-3db-compact-2", walletUser.Id, "gpt-4o-mini", 60))
+		require.NoError(t, SettleMoziaWalletReservation("req-3db-compact-2", walletUser.Id, "gpt-4o-mini", 60))
+		require.NoError(t, DB.Model(&MoziaWalletReservation{}).
+			Where("request_id IN ?", []string{"req-3db-compact-1", "req-3db-compact-2"}).
+			Update("created_time", oldHour+10).Error)
+		require.NoError(t, DB.Model(&MoziaWalletTransaction{}).
+			Where("request_id IN ?", []string{"req-3db-compact-1", "req-3db-compact-2"}).
+			Update("created_time", oldHour+10).Error)
+
+		consBefore, err := GetMoziaWalletConsumption(walletUser.Id, oldHour, oldHour+3599)
+		require.NoError(t, err)
+		assert.Equal(t, 160, consBefore.Total)
+		repBefore, err := GetMoziaConsumptionReport(oldHour, oldHour+3600)
+		require.NoError(t, err)
+
+		// BatchSize=1 forces the second row in the same hour to execute the OnConflict UPDATE branch.
+		summary, err := CompactMoziaWalletHistory(context.Background(), MoziaWalletCompactionOptions{
+			CutoffTime:    oldHour + 3600,
+			BatchSize:     1,
+			MaxRowsPerRun: 100,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int64(2), summary.ReservationsCompacted)
+		assert.Equal(t, int64(3), summary.TransactionsCompacted) // 2 consumes + 1 settle refund
+
+		consAfter, err := GetMoziaWalletConsumption(walletUser.Id, oldHour, oldHour+3599)
+		require.NoError(t, err)
+		assert.Equal(t, consBefore.Total, consAfter.Total)
+		assert.Equal(t, consBefore.Sources, consAfter.Sources)
+		repAfter, err := GetMoziaConsumptionReport(oldHour, oldHour+3600)
+		require.NoError(t, err)
+		assert.ElementsMatch(t, repBefore, repAfter)
 	})
 
 	if upgradeDSN != "" {
@@ -368,6 +443,7 @@ func TestExternalDatabaseMigrationAndUpgrade(t *testing.T) {
 			assert.Equal(t, 4000, upgradedRes.GiftQuota)
 			assert.Equal(t, 0, upgradedRes.LegacyQuota)
 			assert.Equal(t, 0, upgradedRes.UnpaidQuota)
+			assert.True(t, DB.Migrator().HasIndex(&MoziaWalletReservation{}, moziaWalletReservationUnpaidIndex))
 
 			var giftBal MoziaWalletBalance
 			require.NoError(t, DB.Where("user_id = ? AND source = ?", 1, MoziaWalletSourceGift).First(&giftBal).Error)

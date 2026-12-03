@@ -29,6 +29,16 @@ func GetMoziaConsumptionReport(start, end int64) ([]MoziaConsumptionReportRow, e
 		Group("user_id, model_name, source").Scan(&rawRows).Error; err != nil {
 		return nil, err
 	}
+	if hasMoziaWalletRollupTable() {
+		var rollupRows []MoziaConsumptionReportRow
+		if err := DB.Model(&MoziaWalletHourlyRollup{}).
+			Select("user_id, model_name, source, SUM(quota) AS quota").
+			Where("kind = ? AND bucket_time >= ? AND bucket_time < ?", moziaWalletRollupKindConsumptionReport, start, end).
+			Group("user_id, model_name, source").Scan(&rollupRows).Error; err != nil {
+			return nil, err
+		}
+		rawRows = append(rawRows, rollupRows...)
+	}
 	type reportKey struct {
 		userId    int
 		modelName string
