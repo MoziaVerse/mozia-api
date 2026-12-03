@@ -113,16 +113,24 @@ function apiBase(ctx) {
   return root.endsWith("/v1") ? root : root + "/v1";
 }
 
-function extractMediaUrl(entry) {
+function extractMediaValue(entry) {
   if (typeof entry === "string") return trimmed(entry);
   const obj = plainObject(entry);
   if (!obj) return "";
-  if (typeof obj.url === "string") return trimmed(obj.url);
+  if (typeof obj.__fileRef === "string") return obj;
+  if (obj.url !== undefined) {
+    if (typeof obj.url === "string") return trimmed(obj.url);
+    if (plainObject(obj.url) && typeof obj.url.__fileRef === "string") return obj.url;
+  }
   for (const field of ["image_url", "video_url", "audio_url"]) {
     const nested = obj[field];
     if (typeof nested === "string") return trimmed(nested);
     const nestedObj = plainObject(nested);
-    if (nestedObj && typeof nestedObj.url === "string") return trimmed(nestedObj.url);
+    if (nestedObj) {
+      if (typeof nestedObj.__fileRef === "string") return nestedObj;
+      if (typeof nestedObj.url === "string") return trimmed(nestedObj.url);
+      if (plainObject(nestedObj.url) && typeof nestedObj.url.__fileRef === "string") return nestedObj.url;
+    }
   }
   return "";
 }
@@ -149,7 +157,7 @@ function parseContentSummary(promptField, content) {
         continue;
       }
       const role = trimmed(item.role).toLowerCase();
-      const mediaUrl = extractMediaUrl(item);
+      const mediaUrl = extractMediaValue(item);
       if (!mediaUrl) throw new Error("content media item requires a non-empty url");
       if (type === "image_url" || type === "input_image" || type === "image") {
         if (role === "first_frame") firstFrameUrl = mediaUrl;
@@ -235,9 +243,9 @@ function countInputImages(merged, summary) {
         count++;
       }
     }
-  } else if (merged.image !== undefined && merged.image !== null && trimmed(merged.image) !== "") {
+  } else if (extractMediaValue(merged.image)) {
     count = 1;
-  } else if (merged.input_reference !== undefined && merged.input_reference !== null && trimmed(merged.input_reference) !== "") {
+  } else if (extractMediaValue(merged.input_reference)) {
     count = 1;
   }
   if (count > MAX_INPUT_IMAGES) {
@@ -306,10 +314,11 @@ function buildNormalizedPayload(ctx) {
 
   let modelName = trimmed(ctx.upstreamModel || ctx.model || merged.model);
   if (!modelName) throw new Error("model is required");
+  const inputReference = extractMediaValue(merged.input_reference);
   if (ctx.upstreamModel === ctx.model && isExternalMiniMaxH3Model(modelName)) {
     const hasRefs =
       summary.referenceImages.length > 0 ||
-      (!Array.isArray(merged.content) && (Boolean(trimmed(merged.input_reference)) || (Array.isArray(merged.images) && merged.images.length > 0)));
+      (!Array.isArray(merged.content) && (Boolean(inputReference) || (Array.isArray(merged.images) && merged.images.length > 0)));
     modelName = hasRefs ? "minimax/minimax-h3-ref2va" : "minimax/minimax-h3-fl2va";
   }
 
@@ -326,8 +335,8 @@ function buildNormalizedPayload(ctx) {
       delete payload[key];
     }
     let images = [];
-    if (trimmed(merged.input_reference)) images = [trimmed(merged.input_reference)];
-    else if (Array.isArray(merged.images) && merged.images.length > 0) images = merged.images.slice();
+    if (inputReference) images = [inputReference];
+    else if (Array.isArray(merged.images) && merged.images.length > 0) images = merged.images.map(extractMediaValue).filter(Boolean);
     if (images.length > 0) payload.images = images;
     if (size) payload.size = size;
     payload.prompt = summary.prompt;
@@ -351,8 +360,8 @@ function buildNormalizedPayload(ctx) {
     delete payload.input_reference;
     const hasMedia = payload.image !== undefined || payload.images !== undefined || payload.ref_assets !== undefined;
     if (!hasMedia) {
-      if (trimmed(merged.input_reference)) payload.image = trimmed(merged.input_reference);
-      else if (Array.isArray(merged.images) && merged.images.length > 0) payload.images = merged.images;
+      if (inputReference) payload.image = inputReference;
+      else if (Array.isArray(merged.images) && merged.images.length > 0) payload.images = merged.images.map(extractMediaValue).filter(Boolean);
     }
     if (payload.ratio === undefined && payload.aspect_ratio === undefined && trimmed(merged.size)) {
       payload.ratio = trimmed(merged.size);
@@ -531,8 +540,8 @@ function responsesInput(req) {
           texts.push(partObj.text);
         }
         if (["input_image", "image_url"].includes(partObj.type)) {
-          const url = extractMediaUrl(partObj);
-          if (url) images.push(url);
+          const url = extractMediaValue(partObj);
+          if (typeof url === "string" && url) images.push(url);
         }
       }
     }
@@ -635,10 +644,14 @@ export function parseSubmitResponse(_ctx, resp) {
 }
 
 export function extractUsage(ctx) {
+  const normalized = buildNormalizedPayload(ctx);
   if (ctx.usagePurpose === "billing_ratios") {
+    const targetModel = normalized.payload && normalized.payload.model ? normalized.payload.model : ctx.upstreamModel || ctx.model;
+    if (isMiniMaxH3Model(targetModel) || isExternalMiniMaxH3Model(targetModel)) {
+      return { duration: normalized.duration };
+    }
     return {};
   }
-  const normalized = buildNormalizedPayload(ctx);
   const estimatedTokens = estimateVideoTokens(normalized.duration, normalized.resolution);
   return {
     seconds: normalized.duration,

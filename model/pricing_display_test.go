@@ -23,11 +23,15 @@ func TestBuildPricingDisplayShowsFixedAndTokenOfficialPrices(t *testing.T) {
 		"official_pricing": `{
 			"fixed-model": {
 				"currency": "USD",
+				"billing_expr": "tier(\"request\", fixed(0.6))",
 				"source_url": "https://example.com/pricing",
-				"verified_at": "2026-08-31",
-				"items": {
-					"task:request": 0.6
-				}
+				"verified_at": "2026-12-03"
+			},
+			"token-model": {
+				"currency": "USD",
+				"billing_expr": "tier(\"base\", p * 8 + c * 24 + cr * 2)",
+				"source_url": "https://example.com/pricing",
+				"verified_at": "2026-12-03"
 			}
 		}`,
 	}))
@@ -39,6 +43,8 @@ func TestBuildPricingDisplayShowsFixedAndTokenOfficialPrices(t *testing.T) {
 	}, 0.5)
 
 	require.Equal(t, PricingDisplayVersion, display.Version)
+	require.NotNil(t, display.Official)
+	assert.Equal(t, `tier("request", fixed(0.6))`, display.Official.BillingExpr)
 	require.Len(t, display.Items, 1)
 	assert.Equal(t, "task:request", display.Items[0].Key)
 	assert.InDelta(t, 0.231, *display.Items[0].OurAmountUSD, 0.000001)
@@ -55,10 +61,84 @@ func TestBuildPricingDisplayShowsFixedAndTokenOfficialPrices(t *testing.T) {
 	require.Len(t, tokenDisplay.Items, 3)
 	assert.Equal(t, "token:input", tokenDisplay.Items[0].Key)
 	assert.InDelta(t, 4, *tokenDisplay.Items[0].OurAmountUSD, 0.000001)
+	assert.InDelta(t, 8, *tokenDisplay.Items[0].OfficialAmountUSD, 0.000001)
 	assert.Equal(t, "token:output", tokenDisplay.Items[1].Key)
 	assert.InDelta(t, 12, *tokenDisplay.Items[1].OurAmountUSD, 0.000001)
+	assert.InDelta(t, 24, *tokenDisplay.Items[1].OfficialAmountUSD, 0.000001)
 	assert.Equal(t, "token:cache_read", tokenDisplay.Items[2].Key)
 	assert.InDelta(t, 1, *tokenDisplay.Items[2].OurAmountUSD, 0.000001)
+	assert.InDelta(t, 2, *tokenDisplay.Items[2].OfficialAmountUSD, 0.000001)
+}
+
+func TestBuildPricingDisplayContextTiersAndTaskUsage(t *testing.T) {
+	originalOfficial, err := common.Marshal(billing_setting.GetOfficialPricingCopy())
+	require.NoError(t, err)
+	originalRate := operation_setting.USDExchangeRate
+	operation_setting.USDExchangeRate = 7.2
+	t.Cleanup(func() {
+		operation_setting.USDExchangeRate = originalRate
+		require.NoError(t, config.UpdateConfigFromMap(config.GlobalConfig.Get("billing_setting"), map[string]string{
+			"official_pricing": string(originalOfficial),
+		}))
+	})
+	require.NoError(t, config.UpdateConfigFromMap(config.GlobalConfig.Get("billing_setting"), map[string]string{
+		"official_pricing": `{
+			"claude-sonnet": {
+				"currency": "USD",
+				"billing_expr": "len <= 200000 ? tier(\"standard\", p * 3 + c * 15 + cr * 0.3) : tier(\"long_context\", p * 6 + c * 22.5 + cr * 0.6)",
+				"source_url": "https://anthropic.com/pricing",
+				"verified_at": "2026-12-03"
+			},
+			"video-pro": {
+				"currency": "CNY",
+				"billing_expr": "u(\"resolution\") == \"1080p\" ? tier(\"1080p\", u(\"seconds\") * 7.2) : tier(\"720p\", u(\"seconds\") * 3.6)",
+				"source_url": "https://provider.example/video",
+				"verified_at": "2026-12-03"
+			}
+		}`,
+	}))
+
+	// Context-length tiered pricing (platform is 50% of official, even with different tier names)
+	claude := Pricing{
+		ModelName:   "claude-sonnet",
+		BillingMode: billing_setting.BillingModeTieredExpr,
+		BillingExpr: `len <= 200000 ? tier("short", p * 1.5 + c * 7.5 + cr * 0.15) : tier("long", p * 3 + c * 11.25 + cr * 0.3)`,
+	}
+	display := BuildPricingDisplay(claude, 1)
+	require.Len(t, display.Items, 6)
+	assert.Equal(t, "token:input:len<=200000", display.Items[0].Key)
+	assert.InDelta(t, 1.5, *display.Items[0].OurAmountUSD, 1e-6)
+	assert.InDelta(t, 3.0, *display.Items[0].OfficialAmountUSD, 1e-6)
+	assert.Equal(t, "token:output:len>200000", display.Items[4].Key)
+	assert.InDelta(t, 11.25, *display.Items[4].OurAmountUSD, 1e-6)
+	assert.InDelta(t, 22.5, *display.Items[4].OfficialAmountUSD, 1e-6)
+
+	ref, baseRate := pricingOfficialDiscount(claude)
+	require.NotNil(t, ref)
+	assert.True(t, ref.Editable)
+	assert.Equal(t, "5", ref.BaseMin)
+	assert.InDelta(t, 5, baseRate, 1e-6)
+
+	// Task usage expression with CNY official pricing (¥7.2 = $1.0, ¥3.6 = $0.5; platform is 80%)
+	video := Pricing{
+		ModelName:   "video-pro",
+		BillingMode: billing_setting.BillingModeTieredExpr,
+		BillingExpr: `u("resolution") == "1080p" ? tier("1080p", u("seconds") * 0.8) : tier("720p", u("seconds") * 0.4)`,
+	}
+	videoDisplay := BuildPricingDisplay(video, 1)
+	require.Len(t, videoDisplay.Items, 2)
+	assert.Equal(t, "task:usage:seconds:resolution=1080p", videoDisplay.Items[0].Key)
+	assert.Equal(t, "second", videoDisplay.Items[0].Unit)
+	assert.InDelta(t, 0.8, *videoDisplay.Items[0].OurAmountUSD, 1e-6)
+	assert.InDelta(t, 1.0, *videoDisplay.Items[0].OfficialAmountUSD, 1e-6)
+	assert.Equal(t, "task:usage:seconds:default", videoDisplay.Items[1].Key)
+	assert.InDelta(t, 0.4, *videoDisplay.Items[1].OurAmountUSD, 1e-6)
+	assert.InDelta(t, 0.5, *videoDisplay.Items[1].OfficialAmountUSD, 1e-6)
+
+	videoRef, _ := pricingOfficialDiscount(video)
+	require.NotNil(t, videoRef)
+	assert.True(t, videoRef.Editable)
+	assert.Equal(t, "8", videoRef.BaseMin)
 }
 
 func TestOfficialPriceToUSDUsesConfiguredExchangeRate(t *testing.T) {
@@ -83,9 +163,9 @@ func TestPricingOfficialDiscountRequiresOneUniformCompleteRate(t *testing.T) {
 		"official_pricing": `{
 			"discount-model": {
 				"currency":"USD",
+				"billing_expr":"tier(\"base\", p * 2 + c * 4)",
 				"source_url":"https://example.com/pricing",
-				"verified_at":"2026-08-31",
-				"items":{"token:input":2,"token:output":4}
+				"verified_at":"2026-12-03"
 			}
 		}`,
 	}))
@@ -104,12 +184,43 @@ func TestPricingOfficialDiscountRequiresOneUniformCompleteRate(t *testing.T) {
 		"official_pricing": `{
 			"discount-model": {
 				"currency":"USD",
+				"billing_expr":"tier(\"base\", p * 2 + c * 5)",
 				"source_url":"https://example.com/pricing",
-				"verified_at":"2026-08-31",
-				"items":{"token:input":2,"token:output":5}
+				"verified_at":"2026-12-03"
 			}
 		}`,
 	}))
 	reference, _ = pricingOfficialDiscount(pricing)
 	assert.False(t, reference.Editable)
+}
+
+func TestPreviewBillingExpressionValidatesAndCompares(t *testing.T) {
+	originalRate := operation_setting.USDExchangeRate
+	operation_setting.USDExchangeRate = 7.2
+	t.Cleanup(func() { operation_setting.USDExchangeRate = originalRate })
+
+	preview := PreviewBillingExpression(BillingExprPreviewRequest{
+		ModelName:       "custom-cost",
+		BillingExpr:     `tier("base", p * 7.2 + c * 36)`,
+		Currency:        "CNY",
+		CompareTarget:   "expr",
+		CompareExpr:     `tier("base", p * 2 + c * 10)`,
+		CompareCurrency: "USD",
+	})
+	require.True(t, preview.Valid)
+	assert.False(t, preview.IsDynamicFallback)
+	require.Len(t, preview.Items, 2)
+	assert.InDelta(t, 1.0, *preview.Items[0].OurAmountUSD, 1e-6)
+	assert.InDelta(t, 5.0, *preview.Items[1].OurAmountUSD, 1e-6)
+	require.NotNil(t, preview.Comparison)
+	assert.True(t, preview.Comparison.Matched)
+	assert.True(t, preview.Comparison.Uniform)
+	assert.Equal(t, "5", preview.Comparison.MinDiscount)
+
+	invalid := PreviewBillingExpression(BillingExprPreviewRequest{
+		BillingExpr: "p *",
+		Currency:    "USD",
+	})
+	assert.False(t, invalid.Valid)
+	assert.NotEmpty(t, invalid.Error)
 }

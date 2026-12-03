@@ -273,21 +273,19 @@ func UpsertOfficialPricing(c *gin.Context) {
 		common.ApiErrorMsg(c, "模型名称无效")
 		return
 	}
-	value, err := common.Marshal(map[string]billing_setting.OfficialPricing{request.ModelName: request.Pricing})
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	if err := billing_setting.ValidateOfficialPricingJSONString(string(value)); err != nil {
+	normalized := billing_setting.NormalizeOfficialPricing(request.Pricing)
+	if err := billing_setting.ValidateOfficialPricingEntry(request.ModelName, normalized); err != nil {
 		common.ApiErrorMsg(c, "官方价格配置失败: "+err.Error())
 		return
 	}
-	if err := model.UpsertOfficialPricing(request.ModelName, request.Pricing); err != nil {
+	if err := model.UpsertOfficialPricing(request.ModelName, normalized); err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	recordManageAudit(c, "model_pricing.official_pricing.update", map[string]interface{}{
+	model.InvalidatePricingCache()
+	recordManageAudit(c, "model_pricing.official_pricing.update", map[string]any{
 		"model_name": request.ModelName,
+		"currency":   normalized.Currency,
 	})
 	common.ApiSuccess(c, gin.H{"model_name": request.ModelName})
 }
@@ -311,11 +309,22 @@ func DeleteOfficialPricing(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	recordManageAudit(c, "model_pricing.official_pricing.delete", map[string]interface{}{
+	model.InvalidatePricingCache()
+	recordManageAudit(c, "model_pricing.official_pricing.delete", map[string]any{
 		"model_name": request.ModelName,
 		"deleted":    deleted,
 	})
 	common.ApiSuccess(c, gin.H{"model_name": request.ModelName, "deleted": deleted})
+}
+
+func PreviewModelBillingExpr(c *gin.Context) {
+	var request model.BillingExprPreviewRequest
+	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
+		common.ApiErrorMsg(c, "无效的参数")
+		return
+	}
+	result := model.PreviewBillingExpression(request)
+	common.ApiSuccess(c, result)
 }
 
 type OptionUpdateRequest struct {

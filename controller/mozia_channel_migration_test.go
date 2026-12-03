@@ -235,6 +235,47 @@ func TestMoziaTaskPluginChannelGradualMigration(t *testing.T) {
 	assert.Equal(t, "moziah3", h3Alias.PluginKey)
 	assert.Equal(t, "minimax/minimax-h3-fl2va", h3Alias.Declared)
 
+	// Shared undeclared alias + cross-plugin declared model fallback:
+	backupSeedance := &model.Channel{
+		Name:    "backup-seedance-shared",
+		Type:    constant.ChannelTypeTaskPlugin,
+		Status:  common.ChannelStatusEnabled,
+		Key:     "sk-seedance-backup",
+		BaseURL: &seedanceURL,
+		Models:  "doubao/seedance-2.0-fast",
+		Group:   "default",
+	}
+	backupSeedance.SetSetting(dto.ChannelSettings{TaskPluginKey: "seedance"})
+	require.NoError(t, backupSeedance.Insert())
+
+	backupArtsH3 := &model.Channel{
+		Name:    "backup-artsapi-h3",
+		Type:    constant.ChannelTypeTaskPlugin,
+		Status:  common.ChannelStatusEnabled,
+		Key:     "sk-arts-backup",
+		BaseURL: &seedanceURL,
+		Models:  "minimax/minimax-h3-fl2va",
+		Group:   "default",
+	}
+	backupArtsH3.SetSetting(dto.ChannelSettings{TaskPluginKey: "artsapi"})
+	require.NoError(t, backupArtsH3.Insert())
+	model.InvalidateTaskAliasView()
+
+	gen := jsplugin.DefaultRegistry.Generation()
+	sharedTargets := model.ResolveTaskModelAliasTargets(gen, "doubao/seedance-2.0-fast")
+	require.Len(t, sharedTargets, 2, "undeclared alias shared across artsapi and seedance must keep both targets")
+	assert.Equal(t, "artsapi", sharedTargets[0].PluginKey)
+	assert.Equal(t, "seedance", sharedTargets[1].PluginKey)
+
+	artsPlugin, _ := gen.Get("artsapi")
+	moziah3Plugin, _ := gen.Get("moziah3")
+	servedArts, _, ownedArts := model.ResolveTaskPluginModel(gen, "minimax/minimax-h3-fl2va", artsPlugin.Meta.Models)
+	servedH3, _, ownedH3 := model.ResolveTaskPluginModel(gen, "minimax/minimax-h3-fl2va", moziah3Plugin.Meta.Models)
+	assert.True(t, ownedArts)
+	assert.True(t, ownedH3)
+	assert.Equal(t, "minimax/minimax-h3-fl2va", servedArts)
+	assert.Equal(t, "minimax/minimax-h3-fl2va", servedH3)
+
 	repeatResult, err := model.MigrateLegacyMoziaTaskPluginChannels([]int{seedanceChannel.Id, artsapiChannel.Id, h3Channel.Id, qwenImageChannel.Id, ttsChannel.Id}, false)
 	require.NoError(t, err)
 	assert.Equal(t, 0, repeatResult.CandidateCount)

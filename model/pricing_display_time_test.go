@@ -59,7 +59,6 @@ func TestBuildPricingDisplayRetainsDynamicForUnsupportedExpressions(t *testing.T
 		`minute("Asia/Shanghai") < 30 ? tier("peak", p * 3) : tier("off_peak", p * 1)`,
 		`hour("UTC") < 12 && weekday("Asia/Shanghai") == 1 ? tier("peak", p * 3) : tier("off_peak", p * 1)`,
 		`hour("invalid/timezone") < 12 ? tier("peak", p * 3) : tier("off_peak", p * 1)`,
-		`len < 512000 ? tier("short", p * 3) : tier("long", p * 6)`,
 	} {
 		t.Run(expression, func(t *testing.T) {
 			display := BuildPricingDisplay(Pricing{

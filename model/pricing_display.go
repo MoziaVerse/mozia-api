@@ -4,6 +4,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 )
@@ -18,6 +19,7 @@ type PricingDisplay struct {
 
 type PricingDisplayOfficial struct {
 	Currency     string `json:"currency"`
+	BillingExpr  string `json:"billing_expr,omitempty"`
 	SourceURL    string `json:"source_url"`
 	VerifiedAt   string `json:"verified_at"`
 	NoteMarkdown string `json:"note_markdown,omitempty"`
@@ -40,27 +42,32 @@ type PricingOfficialDiscount struct {
 	BaseMax  string `json:"base_max"`
 }
 
-func BuildPricingDisplay(pricing Pricing, customerRatio float64) *PricingDisplay {
+func buildPlatformDisplayItems(pricing Pricing, customerRatio float64) []PricingDisplayItem {
 	if customerRatio < 0 {
 		customerRatio = 0
 	}
-	var items []PricingDisplayItem
 	if pricing.BillingMode == billing_setting.BillingModeTieredExpr && strings.TrimSpace(pricing.BillingExpr) != "" {
-		items = buildTimePricingItems(pricing.BillingExpr, customerRatio)
-		if len(items) == 0 {
-			items = []PricingDisplayItem{{
-				Key: "dynamic", Item: "动态计费", Unit: "dynamic",
-				Condition: "按请求内容、参数与实际用量", Note: "以实际账单为准",
-			}}
+		items := extractExprPricingItems(pricing.BillingExpr, customerRatio, pricing.BillingUsageSchema)
+		if len(items) > 0 {
+			return items
 		}
-	} else if pricing.QuotaType == 1 {
-		items = buildFixedPricingItems(pricing, customerRatio)
-	} else {
-		items = buildTokenPricingItems(pricing, customerRatio)
+		return []PricingDisplayItem{{
+			Key: "dynamic", Item: "动态计费", Unit: "dynamic",
+			Condition: "按请求内容、参数与实际用量", Note: "以实际账单为准",
+		}}
 	}
+	if pricing.QuotaType == 1 {
+		return buildFixedPricingItems(pricing, customerRatio)
+	}
+	return buildTokenPricingItems(pricing, customerRatio)
+}
 
-	display := &PricingDisplay{Version: PricingDisplayVersion, Items: items}
-	attachOfficialPricing(display, pricing.ModelName)
+func BuildPricingDisplay(pricing Pricing, customerRatio float64) *PricingDisplay {
+	display := &PricingDisplay{
+		Version: PricingDisplayVersion,
+		Items:   buildPlatformDisplayItems(pricing, customerRatio),
+	}
+	attachOfficialPricing(display, pricing)
 	return display
 }
 
@@ -85,15 +92,23 @@ func pricingOfficialDiscount(pricing Pricing) (*PricingOfficialDiscount, float64
 			maxRate = rate
 		}
 	}
-	if math.IsInf(minRate, 1) {
+	if !math.IsInf(minRate, 1) {
+		return &PricingOfficialDiscount{
+			Editable: complete && maxRate-minRate < 0.000001,
+			BaseMin:  formatOfficialDiscount(minRate),
+			BaseMax:  formatOfficialDiscount(maxRate),
+		}, minRate
+	}
+
+	official, ok := billing_setting.GetOfficialPricing(pricing.ModelName)
+	if !ok {
 		return nil, 0
 	}
-	reference := &PricingOfficialDiscount{
-		Editable: complete && maxRate-minRate < 0.000001,
-		BaseMin:  formatOfficialDiscount(minRate),
-		BaseMax:  formatOfficialDiscount(maxRate),
+	officialScale, ok := currencyToUSDScale(official.Currency)
+	if !ok {
+		return nil, 0
 	}
-	return reference, minRate
+	return compareExpressionsByProbes(platformEffectiveExpr(pricing), 1, official.BillingExpr, officialScale)
 }
 
 func GetPricingOfficialDiscount(modelName string) *PricingOfficialDiscount {
@@ -168,26 +183,53 @@ func buildFixedPricingItems(pricing Pricing, customerRatio float64) []PricingDis
 	}
 }
 
-func attachOfficialPricing(display *PricingDisplay, modelName string) {
-	official, ok := billing_setting.GetOfficialPricing(modelName)
+func attachOfficialPricing(display *PricingDisplay, pricing Pricing) {
+	official, ok := billing_setting.GetOfficialPricing(pricing.ModelName)
 	if !ok {
 		return
 	}
+	normalized := billing_setting.NormalizeOfficialPricing(official)
 	display.Official = &PricingDisplayOfficial{
-		Currency: strings.ToUpper(strings.TrimSpace(official.Currency)), SourceURL: official.SourceURL,
-		VerifiedAt: official.VerifiedAt, NoteMarkdown: official.NoteMarkdown,
+		Currency:     normalized.Currency,
+		BillingExpr:  normalized.BillingExpr,
+		SourceURL:    normalized.SourceURL,
+		VerifiedAt:   normalized.VerifiedAt,
+		NoteMarkdown: normalized.NoteMarkdown,
 	}
-	for index := range display.Items {
-		item := &display.Items[index]
-		amount, ok := official.Items[item.Key]
-		if !ok || item.OurAmountUSD == nil {
+	officialScale, ok := currencyToUSDScale(normalized.Currency)
+	if !ok || normalized.BillingExpr == "" {
+		return
+	}
+	attachOfficialItemsFromExpr(display.Items, normalized.BillingExpr, officialScale, pricing.BillingUsageSchema)
+}
+
+func attachOfficialItemsFromExpr(
+	items []PricingDisplayItem,
+	officialExpr string,
+	officialUSDScale float64,
+	usageSchema map[string]jsplugin.UsageFieldSchema,
+) {
+	officialItems := extractExprPricingItems(officialExpr, officialUSDScale, usageSchema)
+	if len(officialItems) == 0 {
+		return
+	}
+	byKey := make(map[string]float64, len(officialItems))
+	for _, item := range officialItems {
+		if item.OurAmountUSD != nil {
+			byKey[item.Key] = *item.OurAmountUSD
+		}
+	}
+	for index := range items {
+		item := &items[index]
+		if item.OurAmountUSD == nil {
 			continue
 		}
-		officialUSD, ok := officialPriceToUSD(amount, official.Currency)
-		if !ok {
+		officialUSD, exists := byKey[item.Key]
+		if !exists {
 			continue
 		}
-		item.OfficialAmountUSD = &officialUSD
+		value := officialUSD
+		item.OfficialAmountUSD = &value
 	}
 }
 

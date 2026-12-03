@@ -42,9 +42,9 @@ func TestGetModelPricingOptionsExposesOnlyPricingKeys(t *testing.T) {
 		billing_setting.OfficialPricingOptionKey: `{
 			"video-test": {
 				"currency": "USD",
+				"billing_expr": "tier(\"base\", u(\"seconds\") * 0.12)",
 				"source_url": "https://example.com/pricing",
-				"verified_at": "2026-08-31",
-				"items": {"task:second": 0.12}
+				"verified_at": "2026-12-03"
 			}
 		}`,
 		"billing_setting.billing_mode": `{ "tiered-test": "tiered_expr" }`,

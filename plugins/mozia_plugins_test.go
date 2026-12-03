@@ -337,8 +337,8 @@ func TestBuiltInArtsAPIInputImagesAndProductionExpressions(t *testing.T) {
 		{
 			plugin: moziah3,
 			expr:   `tier("base", ceil(u("seconds")) * 0.1)`,
-			facts:  map[string]any{"seconds": float64(14.375), "input_images": float64(0), "task": "fl2va"},
-			want:   1.5,
+			facts:  map[string]any{"seconds": float64(8), "input_images": float64(0), "task": "fl2va"},
+			want:   0.8,
 		},
 		{
 			plugin: seedance,
@@ -361,4 +361,138 @@ func TestBuiltInArtsAPIInputImagesAndProductionExpressions(t *testing.T) {
 		require.NoError(t, err)
 		assert.InDelta(t, tc.want, cost, 1e-9, tc.expr)
 	}
+
+	t.Run("artsapi and seedance preserve multipart file placeholders and bound billing_ratios", func(t *testing.T) {
+		for _, plug := range []*jsplugin.LoadedPlugin{artsapi, seedance} {
+			decoded := callProtocolJSON(t, plug, "openai_video", "decodeRequest", map[string]any{
+				"model":         "doubao/seedance-2.0",
+				"upstreamModel": "doubao/seedance-2.0",
+				"body": map[string]any{
+					"kind": "multipart",
+					"fields": map[string]any{
+						"model":    []string{"doubao/seedance-2.0"},
+						"prompt":   []string{"animate reference frame"},
+						"duration": []string{"5"},
+					},
+					"files": []any{
+						map[string]any{
+							"ref":      "request_file:input_reference",
+							"field":    "input_reference",
+							"filename": "frame.png",
+							"mimeType": "image/png",
+							"size":     128,
+						},
+					},
+				},
+			})
+			submit := callPluginJSON(t, plug, "buildSubmitRequest", map[string]any{
+				"baseUrl":        "https://provider.example",
+				"apiKey":         "k",
+				"authHeader":     "Bearer k",
+				"model":          "doubao/seedance-2.0",
+				"upstreamModel":  "doubao/seedance-2.0",
+				"requestHeaders": map[string]any{},
+				"requestBody":    decoded["requestBody"],
+			})
+			body, ok := submit["body"].(map[string]any)
+			require.True(t, ok, plug.Meta.Key)
+			placeholder, ok := body["image"].(map[string]any)
+			require.True(t, ok, "%s must keep __fileRef object instead of [object Object]: %#v", plug.Meta.Key, body["image"])
+			assert.Equal(t, "request_file:input_reference", placeholder["__fileRef"])
+			assert.Equal(t, "dataUrl", placeholder["encoding"])
+
+			usage := callPluginJSON(t, plug, "extractUsage", map[string]any{
+				"model":         "doubao/seedance-2.0",
+				"upstreamModel": "doubao/seedance-2.0",
+				"requestBody":   decoded["requestBody"],
+			})
+			assert.Equal(t, float64(1), usage["input_images"])
+		}
+
+		h3Ratios := callPluginJSON(t, artsapi, "extractUsage", map[string]any{
+			"usagePurpose":  "billing_ratios",
+			"model":         "minimax/minimax-h3-2k",
+			"upstreamModel": "MiniMax-H3",
+			"requestBody":   map[string]any{"model": "minimax/minimax-h3-2k", "prompt": "pan", "duration": 6},
+		})
+		assert.Equal(t, map[string]any{"duration": float64(6)}, h3Ratios)
+
+		seedanceRatios := callPluginJSON(t, artsapi, "extractUsage", map[string]any{
+			"usagePurpose":  "billing_ratios",
+			"model":         "artsdance-2-0",
+			"upstreamModel": "artsdance-2-0",
+			"requestBody":   map[string]any{"model": "artsdance-2-0", "prompt": "pan", "duration": 6},
+		})
+		assert.Empty(t, seedanceRatios)
+
+		_, err := artsapi.Engine.Call(t.Context(), "extractUsage", map[string]any{
+			"usagePurpose":  "billing_ratios",
+			"model":         "artsdance-2-0",
+			"upstreamModel": "artsdance-2-0",
+			"requestBody":   map[string]any{"model": "artsdance-2-0", "prompt": "pan", "duration": -1},
+		})
+		require.ErrorContains(t, err, "duration is required")
+	})
+
+	t.Run("moziah3 supports custom alias mode inference, start_time_seconds, and new_api content fetch", func(t *testing.T) {
+		// 1. MiniMax-H3 / custom alias mode inference with default t2va upstream pin + start_time_seconds passthrough
+		customSubmit := callPluginJSON(t, moziah3, "buildSubmitRequest", map[string]any{
+			"baseUrl":       "http://10.0.0.9:8000",
+			"apiKey":        "h3-key",
+			"model":         "MiniMax-H3",
+			"upstreamModel": "minimax/minimax-h3-t2va",
+			"upstream":      map[string]any{"kind": "vendor"},
+			"requestBody": map[string]any{
+				"model":    "MiniMax-H3",
+				"prompt":   "continue scene",
+				"duration": 5,
+				"conditions": []any{
+					map[string]any{
+						"type":               "video",
+						"uri":                "https://cdn.example/clip.mp4",
+						"role":               "reference",
+						"start_time_seconds": 1.5,
+					},
+				},
+			},
+		})
+		customBody, ok := customSubmit["body"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, "fl2va", customBody["task"])
+		conds, ok := customBody["conditions"].([]any)
+		require.True(t, ok)
+		require.Len(t, conds, 1)
+		firstCond, _ := conds[0].(map[string]any)
+		assert.Equal(t, 1.5, firstCond["start_time_seconds"])
+
+		// Explicit t2va model still rejects conditions
+		_, err := moziah3.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+			"baseUrl":       "http://10.0.0.9:8000",
+			"apiKey":        "h3-key",
+			"model":         "minimax/minimax-h3-t2va",
+			"upstreamModel": "minimax/minimax-h3-t2va",
+			"requestBody": map[string]any{
+				"model":    "minimax/minimax-h3-t2va",
+				"prompt":   "no conditions allowed",
+				"duration": 5,
+				"images":   []any{"https://cdn.example/frame.png"},
+			},
+		})
+		require.ErrorContains(t, err, "MoziaH3 t2va task does not accept conditions")
+
+		// 2. Cascaded new_api content request prefers trusted baseUrl over credentialless downstream content.url
+		cascadedContent := callPluginJSON(t, moziah3, "buildContentRequest", map[string]any{
+			"artifactKey":    "video",
+			"baseUrl":        "https://upstream-gateway.example/",
+			"apiKey":         "sk-upstream",
+			"upstreamTaskId": "task_up_123",
+			"upstream":       map[string]any{"kind": "new_api"},
+			"data": map[string]any{
+				"content": map[string]any{"url": "http://localhost:3000/v1/tasks/task_up_123/artifacts/video/content?access=abc"},
+			},
+			"clientRequest": map[string]any{"method": "GET", "headers": map[string]any{}},
+		})
+		assert.Equal(t, "https://upstream-gateway.example/v1/videos/task_up_123/content", cascadedContent["url"])
+		assert.Nil(t, cascadedContent["credentialless"])
+	})
 }

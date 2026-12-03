@@ -6,94 +6,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/expr-lang/expr"
 	"github.com/expr-lang/expr/ast"
 	"github.com/expr-lang/expr/vm"
 )
 
-func buildTimePricingItems(expression string, customerRatio float64) []PricingDisplayItem {
-	program, err := billingexpr.CompileFromCache(expression)
-	if err != nil {
-		return nil
-	}
-	node := program.Node()
-	// Reseller prices wrap the complete expression in a constant multiplier.
-	for {
-		product, ok := node.(*ast.BinaryNode)
-		if !ok || product.Operator != "*" {
-			break
-		}
-		ratio, ok := pricingNumber(product.Right)
-		if !ok {
-			return nil
-		}
-		customerRatio *= ratio
-		node = product.Left
-	}
-	conditional, ok := node.(*ast.ConditionalNode)
-	if !ok {
-		return nil
-	}
-	schedule := pricingTimeSchedule(conditional.Cond)
-	if schedule == "" {
-		return nil
-	}
-
-	items := make([]PricingDisplayItem, 0, 6)
-	for index, branch := range []ast.Node{conditional.Exp1, conditional.Exp2} {
-		tier, ok := branch.(*ast.CallNode)
-		if !ok || len(tier.Arguments) != 2 || tier.Callee.String() != "tier" {
-			return nil
-		}
-		name, ok := tier.Arguments[0].(*ast.StringNode)
-		if !ok {
-			return nil
-		}
-		rates := make(map[string]float64)
-		if !collectPricingTokenRates(tier.Arguments[1], rates) {
-			return nil
-		}
-		label := name.Value
-		switch label {
-		case "peak":
-			label = "高峰"
-		case "off_peak":
-			label = "空闲"
-		}
-		condition := schedule
-		if index == 1 {
-			condition = "除「" + schedule + "」以外的时段"
-		}
-		for _, dimension := range []struct{ variable, key, label string }{
-			{"p", "input", "输入 Token"}, {"c", "output", "输出 Token"},
-			{"cr", "cache_read", "缓存读取"}, {"cc", "cache_write", "缓存写入"},
-			{"cc1h", "cache_write_1h", "缓存写入（1 小时）"},
-			{"img", "image_input", "图片输入"}, {"img_o", "image_output", "图片输出"},
-			{"ai", "audio_input", "音频输入"}, {"ao", "audio_output", "音频输出"},
-		} {
-			rate, exists := rates[dimension.variable]
-			if !exists {
-				continue
-			}
-			amount := rate * customerRatio
-			if math.IsNaN(amount) || math.IsInf(amount, 0) || amount < 0 {
-				return nil
-			}
-			items = append(items, pricingAmountItem(
-				fmt.Sprintf("token:%s:time_tier=%d", dimension.key, index), label+" · "+dimension.label,
-				"million_tokens", condition, "按结算时所在时段计费", amount,
-			))
-			delete(rates, dimension.variable)
-		}
-		if len(rates) > 0 {
-			return nil
-		}
-	}
-	return items
-}
-
-// Only sums of token * constant terms have an unambiguous per-token price.
+// Only sums of token * constant (or constant * token) terms have an unambiguous per-token price.
 func collectPricingTokenRates(node ast.Node, rates map[string]float64) bool {
 	binary, ok := node.(*ast.BinaryNode)
 	if !ok {
@@ -105,13 +23,19 @@ func collectPricingTokenRates(node ast.Node, rates map[string]float64) bool {
 	if binary.Operator != "*" {
 		return false
 	}
-	variable, ok := binary.Left.(*ast.IdentifierNode)
-	price, valid := pricingNumber(binary.Right)
-	if !ok || !valid {
-		return false
+	if variable, ok := binary.Left.(*ast.IdentifierNode); ok {
+		if price, valid := pricingNumber(binary.Right); valid {
+			rates[variable.Value] += price
+			return true
+		}
 	}
-	rates[variable.Value] += price
-	return true
+	if variable, ok := binary.Right.(*ast.IdentifierNode); ok {
+		if price, valid := pricingNumber(binary.Left); valid {
+			rates[variable.Value] += price
+			return true
+		}
+	}
+	return false
 }
 
 func pricingNumber(node ast.Node) (float64, bool) {
@@ -127,7 +51,7 @@ func pricingNumber(node ast.Node) (float64, bool) {
 
 func pricingTimeSchedule(condition ast.Node) string {
 	zone := ""
-	// ponytail: hour/weekday predicates have exactly 168 states; other time or
+	// hour/weekday predicates have exactly 168 states; other time or
 	// request functions retain dynamic display until their schedules are supported.
 	unsupported := ast.Find(condition, func(node ast.Node) bool {
 		switch n := node.(type) {
@@ -168,7 +92,7 @@ func pricingTimeSchedule(condition ast.Node) string {
 		return ""
 	}
 	day, hour := 0, 0
-	env := map[string]interface{}{
+	env := map[string]any{
 		"weekday": func(string) int { return day },
 		"hour":    func(string) int { return hour },
 	}

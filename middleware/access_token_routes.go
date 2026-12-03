@@ -369,6 +369,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"PUT /api/mozia/model-pricing/bulk":                 accessTokenScopeRule(service.AccessTokenScopeOf(authz.ModelPricingWrite)),
 	"PUT /api/mozia/model-pricing/official-pricing":     accessTokenScopeRule(service.AccessTokenScopeOf(authz.ModelPricingWrite)),
 	"DELETE /api/mozia/model-pricing/official-pricing":  accessTokenScopeRule(service.AccessTokenScopeOf(authz.ModelPricingWrite)),
+	"POST /api/mozia/model-pricing/preview-expr":        accessTokenScopeRule(service.AccessTokenScopeOf(authz.ModelPricingRead)),
 	"GET /api/mozia/model-pricing/channel-costs":        accessTokenScopeRule(service.AccessTokenScopeOf(authz.ModelPricingRead)),
 	"PUT /api/mozia/model-pricing/channel-costs":        accessTokenScopeRule(service.AccessTokenScopeOf(authz.ModelPricingWrite)),
 	"DELETE /api/mozia/model-pricing/channel-costs/:id": accessTokenScopeRule(service.AccessTokenScopeOf(authz.ModelPricingWrite)),

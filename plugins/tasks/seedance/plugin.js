@@ -1,4 +1,5 @@
 const MAX_DURATION_SECONDS = 3600;
+const MAX_INPUT_IMAGES = 128;
 const RESOLUTIONS = ["480p", "720p", "768p", "1080p", "4k"];
 
 export const meta = {
@@ -12,7 +13,13 @@ export const meta = {
   version: "1.0.0",
   author: { name: "Mozia" },
   channelTypes: [204],
-  models: ["seedance-compatible-videos", "mozia/video-upscale-1920", "mozia/video-upscale-2560"],
+  models: [
+    "seedance-compatible-videos",
+    "mozia/video-upscale-1920",
+    "mozia/video-upscale-2560",
+    "doubao/seedance-2.0",
+    "doubao/seedance-2.0-fast-1080p",
+  ],
   fetchMode: "per_task",
   upstreams: ["vendor", "new_api"],
   usageSchema: {
@@ -20,6 +27,12 @@ export const meta = {
       type: "number",
       unit: "second",
       description: { en: "Video generation unit price", zh: "视频生成单价" },
+    },
+    input_images: {
+      type: "number",
+      unit: "count",
+      unitLabel: { en: "image", zh: "张", "zh-TW": "張" },
+      description: { en: "Input image unit price", zh: "输入图片单价" },
     },
     completion_tokens: {
       type: "number",
@@ -54,15 +67,15 @@ export const meta = {
   usageExamples: [
     {
       label: "720p · 5s",
-      facts: { seconds: 5, completion_tokens: 108000, total_tokens: 108000, resolution: "720p", video_input: "none" },
+      facts: { seconds: 5, input_images: 0, completion_tokens: 108000, total_tokens: 108000, resolution: "720p", video_input: "none" },
     },
     {
       label: "720p · 5s · with reference video",
-      facts: { seconds: 5, completion_tokens: 108000, total_tokens: 108000, resolution: "720p", video_input: "video" },
+      facts: { seconds: 5, input_images: 0, completion_tokens: 108000, total_tokens: 108000, resolution: "720p", video_input: "video" },
     },
     {
       label: "1080p · 10s",
-      facts: { seconds: 10, completion_tokens: 486000, total_tokens: 486000, resolution: "1080p", video_input: "none" },
+      facts: { seconds: 10, input_images: 0, completion_tokens: 486000, total_tokens: 486000, resolution: "1080p", video_input: "none" },
     },
   ],
   protocols: [{ name: "openai_responses", supports: ["stream", "sync", "background"] }, "openai_video"],
@@ -91,16 +104,24 @@ function authHeaderValue(ctx) {
   return "";
 }
 
-function extractMediaUrl(entry) {
+function extractMediaValue(entry) {
   if (typeof entry === "string") return trimmed(entry);
   const obj = plainObject(entry);
   if (!obj) return "";
-  if (typeof obj.url === "string") return trimmed(obj.url);
+  if (typeof obj.__fileRef === "string") return obj;
+  if (obj.url !== undefined) {
+    if (typeof obj.url === "string") return trimmed(obj.url);
+    if (plainObject(obj.url) && typeof obj.url.__fileRef === "string") return obj.url;
+  }
   for (const field of ["image_url", "video_url", "audio_url"]) {
     const nested = obj[field];
     if (typeof nested === "string") return trimmed(nested);
     const nestedObj = plainObject(nested);
-    if (nestedObj && typeof nestedObj.url === "string") return trimmed(nestedObj.url);
+    if (nestedObj) {
+      if (typeof nestedObj.__fileRef === "string") return nestedObj;
+      if (typeof nestedObj.url === "string") return trimmed(nestedObj.url);
+      if (plainObject(nestedObj.url) && typeof nestedObj.url.__fileRef === "string") return nestedObj.url;
+    }
   }
   return "";
 }
@@ -127,7 +148,7 @@ function parseContentSummary(promptField, content) {
         continue;
       }
       const role = trimmed(item.role).toLowerCase();
-      const mediaUrl = extractMediaUrl(item);
+      const mediaUrl = extractMediaValue(item);
       if (!mediaUrl) throw new Error("content media item requires a non-empty url");
       if (type === "image_url" || type === "input_image" || type === "image") {
         if (role === "first_frame") firstFrameUrl = mediaUrl;
@@ -189,6 +210,27 @@ function normalizeBillingResolution(merged, modelName) {
     return "768p";
   }
   return "720p";
+}
+
+function countInputImages(merged, summary) {
+  let count = 0;
+  if (Array.isArray(merged.content) && merged.content.length > 0) {
+    if (summary.firstFrameUrl) count++;
+    if (summary.lastFrameUrl) count++;
+    count += summary.referenceImages.length;
+  } else if (Array.isArray(merged.images) && merged.images.length > 0) {
+    for (const entry of merged.images) {
+      if (extractMediaValue(entry)) count++;
+    }
+  } else if (extractMediaValue(merged.image)) {
+    count = 1;
+  } else if (extractMediaValue(merged.input_reference)) {
+    count = 1;
+  }
+  if (count > MAX_INPUT_IMAGES) {
+    throw new Error("at most " + MAX_INPUT_IMAGES + " input images are supported");
+  }
+  return count;
 }
 
 function estimateVideoTokens(seconds, resolution) {
@@ -389,12 +431,14 @@ function buildNormalizedPayload(ctx) {
   payload.duration = duration;
   payload["async"] = true;
 
+  const inputImages = countInputImages(merged, summary);
   const hasImageInput =
-    summary.hasMedia || payload.image !== undefined || (Array.isArray(payload.images) && payload.images.length > 0) || payload.ref_assets !== undefined;
+    inputImages > 0 || summary.hasMedia || payload.image !== undefined || (Array.isArray(payload.images) && payload.images.length > 0) || payload.ref_assets !== undefined;
 
   return {
     payload: payload,
     duration: duration,
+    inputImages: inputImages,
     resolution: normalizeBillingResolution(merged, modelName),
     videoInput: hasReferenceVideoInput(merged, summary) ? "video" : "none",
     action: hasImageInput ? "image_to_video" : "text_to_video",
@@ -491,8 +535,8 @@ function responsesInput(req) {
           texts.push(partObj.text);
         }
         if (["input_image", "image_url"].includes(partObj.type)) {
-          const url = extractMediaUrl(partObj);
-          if (url) images.push(url);
+          const url = extractMediaValue(partObj);
+          if (typeof url === "string" && url) images.push(url);
         }
       }
     }
@@ -549,6 +593,7 @@ export function extractUsage(ctx) {
   const estimatedTokens = estimateVideoTokens(normalized.duration, normalized.resolution);
   return {
     seconds: normalized.duration,
+    input_images: normalized.inputImages,
     completion_tokens: estimatedTokens,
     total_tokens: estimatedTokens,
     resolution: normalized.resolution,

@@ -29,6 +29,9 @@ func paramOverrideTaskError(err error) *dto.TaskError {
 // response rendering agree. The original request and its file references
 // remain available for retries.
 func applyProtocolParamOverride(request pluginruntime.ProtocolRequestContext, info *relaycommon.RelayInfo) (pluginruntime.ProtocolRequestContext, error) {
+	if info != nil && info.UpstreamModelName != "" {
+		request.UpstreamModel = info.UpstreamModelName
+	}
 	routeRequest, err := applyRouteParamOverride(request.RouteRequestContext, request.Model, true, info)
 	if err != nil {
 		return request, err
