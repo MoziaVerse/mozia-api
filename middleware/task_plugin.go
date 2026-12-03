@@ -1554,15 +1554,6 @@ func renderTaskPluginQuery(
 		if projectErr != nil {
 			logger.LogWarn(c, common.LogText("task_plugin subsystem=query event=artifacts_unavailable generation=%d plugin=%q err=%q", generation, pinned.Plugin.Meta.Key, projectErr.Error()))
 		} else {
-			if pinned.Plugin.Meta.Key == "moziah3" {
-				task := tasksByID[taskIDs[0]]
-				if videoArtifact, ok := projected["video"].(map[string]any); ok && task != nil && task.Status == model.TaskStatusSuccess {
-					if signedURL, expiresAt, signErr := service.BuildSignedVideoGenerationURL(task.UserId, task.TaskID); signErr == nil {
-						videoArtifact["signedUrl"] = signedURL
-						videoArtifact["expiresAt"] = expiresAt
-					}
-				}
-			}
 			artifacts = projected
 		}
 	}

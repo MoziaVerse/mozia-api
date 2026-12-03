@@ -495,7 +495,7 @@ func TestVideoGenerationsPluginRoutesAndLegacyFlatContract(t *testing.T) {
 		assert.Equal(t, submitCase.model, created["model"])
 	}
 
-	// 2. Query GET /v1/video/generations/:task_id for H3 -> flat PublicVideoTaskResponse with signed gateway artifact URL
+	// 2. Query GET /v1/video/generations/:task_id for H3 -> flat PublicVideoTaskResponse with plugin-native artifact URL
 	recH3 := httptest.NewRecorder()
 	reqH3 := httptest.NewRequest(http.MethodGet, "/v1/video/generations/task_legacy_h3", nil)
 	reqH3.Header.Set("Authorization", "Bearer sk-videogenowner")
@@ -515,15 +515,13 @@ func TestVideoGenerationsPluginRoutesAndLegacyFlatContract(t *testing.T) {
 	assert.Equal(t, 5.5, flatH3["duration"])
 	assert.NotContains(t, flatH3, "user_id")
 	assert.NotContains(t, flatH3, "channel_id")
+	assert.NotContains(t, flatH3, "expires_at")
 	contentH3, ok := flatH3["content"].(map[string]any)
 	require.True(t, ok)
-	signedURL, err := url.Parse(contentH3["url"].(string))
+	artifactURL, err := url.Parse(contentH3["url"].(string))
 	require.NoError(t, err)
-	assert.Equal(t, "/v1/video/generations/task_legacy_h3/content/task_legacy_h3.mp4", signedURL.Path)
-	assert.Equal(t, "95", signedURL.Query().Get("uid"))
-	assert.NotEmpty(t, signedURL.Query().Get("expires"))
-	assert.NotEmpty(t, signedURL.Query().Get("signature"))
-	assert.NotEmpty(t, flatH3["expires_at"])
+	assert.Equal(t, "/v1/tasks/task_legacy_h3/artifacts/video/content", artifactURL.Path)
+	assert.NotEmpty(t, artifactURL.Query().Get(service.TaskArtifactAccessQueryParameter))
 
 	// 3. Query GET /v1/video/generations/:task_id for ArtsAPI -> raw provider URL preserved
 	recArts := httptest.NewRecorder()
@@ -691,6 +689,7 @@ func TestTaskPluginType61EndToEndFixes(t *testing.T) {
 
 	engine := gin.New()
 	SetVideoRouter(engine)
+	SetTaskRouter(engine)
 	SetTaskPluginProtocolRouter(engine)
 	registry := jsplugin.NewRegistry()
 	for _, key := range []string{"artsapi", "moziah3", "seedance"} {
@@ -706,7 +705,7 @@ func TestTaskPluginType61EndToEndFixes(t *testing.T) {
 	engine.NoRoute((&pluginRouteDispatcher{registry: registry}).dispatch, controller.RelayNotFound)
 	model.InvalidateTaskAliasView()
 
-	// 1. P0-1: Query moziah3 status & download via signed /v1/video/generations/:id/content/:filename
+	// 1. P0-1: Query moziah3 status & download via plugin-native /v1/tasks/:id/artifacts/video/content?access=...
 	statusRec := httptest.NewRecorder()
 	statusReq := httptest.NewRequest(http.MethodGet, "/v1/video/generations/task_h3_signed_dl", nil)
 	statusReq.Header.Set("Authorization", "Bearer sk-plugine2e")
@@ -715,15 +714,22 @@ func TestTaskPluginType61EndToEndFixes(t *testing.T) {
 
 	var statusBody map[string]any
 	require.NoError(t, common.Unmarshal(statusRec.Body.Bytes(), &statusBody))
+	assert.NotContains(t, statusBody, "expires_at")
 	dlURL, err := url.Parse(statusBody["content"].(map[string]any)["url"].(string))
 	require.NoError(t, err)
-	assert.Equal(t, "/v1/video/generations/task_h3_signed_dl/content/task_h3_signed_dl.mp4", dlURL.Path)
+	assert.Equal(t, "/v1/tasks/task_h3_signed_dl/artifacts/video/content", dlURL.Path)
+	assert.NotEmpty(t, dlURL.Query().Get(service.TaskArtifactAccessQueryParameter))
 
 	dlRec := httptest.NewRecorder()
 	dlReq := httptest.NewRequest(http.MethodGet, dlURL.RequestURI(), nil)
 	engine.ServeHTTP(dlRec, dlReq)
 	require.Equal(t, http.StatusOK, dlRec.Code, dlRec.Body.String())
 	assert.Equal(t, "mp4-stream-bytes", dlRec.Body.String())
+
+	tamperedRec := httptest.NewRecorder()
+	tamperedReq := httptest.NewRequest(http.MethodGet, dlURL.Path+"?access=invalid-capability", nil)
+	engine.ServeHTTP(tamperedRec, tamperedReq)
+	assert.Equal(t, http.StatusNotFound, tamperedRec.Code, tamperedRec.Body.String())
 
 	// 2. P0-3 & P1-1: Shared undeclared alias (doubao/seedance-2.0-fast on artsapi + seedance) + multipart input_reference
 	var mpBuf bytes.Buffer

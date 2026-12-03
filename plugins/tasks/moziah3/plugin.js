@@ -571,14 +571,9 @@ export const native = {
     if (Number(task.updated_at || 0) > 0) output.updated_at = Number(task.updated_at);
     if (publicStatus === "succeeded") {
       const artifact = ctx && ctx.artifacts && ctx.artifacts.video;
-      const signedUrl = trimmed(artifact && artifact.signedUrl);
-      const artifactUrl = signedUrl || trimmed(artifact && artifact.url);
+      const artifactUrl = trimmed(artifact && artifact.url);
       if (artifactUrl) {
         output.content = { url: artifactUrl };
-        const expiresAt = Number(artifact && artifact.expiresAt);
-        if (signedUrl && Number.isFinite(expiresAt) && expiresAt > 0) {
-          output.expires_at = Math.trunc(expiresAt);
-        }
       }
     } else if (publicStatus === "failed") {
       output.error = { code: "task_failed", message: trimmed(task.fail_reason) };
