@@ -330,7 +330,6 @@ func TestCompatibleVideoChannelsSkipChatCompletionTest(t *testing.T) {
 	for _, channelType := range []int{
 		constant.ChannelTypeMoziaSeedanceVideos,
 		constant.ChannelTypeMoziaArtsapi,
-		constant.ChannelTypeMoziaH3,
 	} {
 		result := testChannel(nil, &model.Channel{Type: channelType}, 0, "", "", false)
 

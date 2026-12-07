@@ -92,14 +92,15 @@ func TestMoziaTaskPluginChannelGradualMigration(t *testing.T) {
 	require.NoError(t, ttsChannel.Insert())
 
 	h3Channel := &model.Channel{
-		Name:    "prod-h3-207",
-		Type:    constant.ChannelTypeMoziaH3,
+		Name:    "prod-h3-plugin",
+		Type:    constant.ChannelTypeTaskPlugin,
 		Status:  common.ChannelStatusEnabled,
 		Key:     "sk-h3",
 		BaseURL: &h3URL,
-		Models:  "minimax-h3-prod-fl2va",
+		Models:  "minimax/minimax-h3-fl2va",
 		Group:   "default",
 	}
+	h3Channel.SetSetting(dto.ChannelSettings{TaskPluginKey: "moziah3"})
 	require.NoError(t, h3Channel.Insert())
 
 	openaiChannel := &model.Channel{
@@ -135,7 +136,7 @@ func TestMoziaTaskPluginChannelGradualMigration(t *testing.T) {
 	require.NoError(t, common.Unmarshal(getRec.Body.Bytes(), &previewResp))
 	require.True(t, previewResp.Success)
 	assert.True(t, previewResp.Data.DryRun)
-	assert.Equal(t, 5, previewResp.Data.CandidateCount)
+	assert.Equal(t, 4, previewResp.Data.CandidateCount)
 	assert.Equal(t, 0, previewResp.Data.MigratedCount)
 
 	forbiddenRec := httptest.NewRecorder()
@@ -181,7 +182,8 @@ func TestMoziaTaskPluginChannelGradualMigration(t *testing.T) {
 	assert.Equal(t, "https://ai.artsapi.com", reloadedArtsapi.GetBaseURL())
 
 	require.NoError(t, db.First(&reloadedH3, h3Channel.Id).Error)
-	assert.Equal(t, constant.ChannelTypeMoziaH3, reloadedH3.Type, "unselected channel stays on 207 until migrated")
+	assert.Equal(t, constant.ChannelTypeTaskPlugin, reloadedH3.Type)
+	assert.Equal(t, "moziah3", reloadedH3.GetSetting().TaskPluginKey)
 
 	abilitiesWithChannel, err := model.GetAllEnableAbilityWithChannels()
 	require.NoError(t, err)
@@ -204,7 +206,7 @@ func TestMoziaTaskPluginChannelGradualMigration(t *testing.T) {
 	require.True(t, ok, "ArtsAPI minimax/minimax-h3-2k mapped to MiniMax-H3 must not collide with hailuo")
 	assert.Equal(t, "artsapi", h32kAlias.PluginKey)
 
-	// 3. Migrate remaining channels (h3, qwen-image, matrix-tts) and verify idempotency on repeat execution.
+	// 3. Migrate remaining channels (qwen-image, matrix-tts) and verify idempotency on repeat execution.
 	restRec := httptest.NewRecorder()
 	restReq := httptest.NewRequest(http.MethodPost, "/api/mozia/channels/migrate-task-plugins", bytes.NewBufferString(`{}`))
 	restReq.Header.Set("Authorization", "Bearer "+writePAT)
@@ -212,11 +214,7 @@ func TestMoziaTaskPluginChannelGradualMigration(t *testing.T) {
 	engine.ServeHTTP(restRec, restReq)
 	require.Equal(t, http.StatusOK, restRec.Code)
 	require.NoError(t, common.Unmarshal(restRec.Body.Bytes(), &partialResp))
-	assert.Equal(t, 3, partialResp.Data.MigratedCount)
-
-	require.NoError(t, db.First(&reloadedH3, h3Channel.Id).Error)
-	assert.Equal(t, constant.ChannelTypeTaskPlugin, reloadedH3.Type)
-	assert.Equal(t, "moziah3", reloadedH3.GetSetting().TaskPluginKey)
+	assert.Equal(t, 2, partialResp.Data.MigratedCount)
 
 	var reloadedQwen, reloadedTTS, reloadedOpenAI model.Channel
 	require.NoError(t, db.First(&reloadedQwen, qwenImageChannel.Id).Error)
@@ -229,11 +227,6 @@ func TestMoziaTaskPluginChannelGradualMigration(t *testing.T) {
 
 	require.NoError(t, db.First(&reloadedOpenAI, openaiChannel.Id).Error)
 	assert.Equal(t, constant.ChannelTypeOpenAI, reloadedOpenAI.Type, "ordinary OpenAI channel stays untouched")
-
-	h3Alias, ok := model.ResolveTaskModelAlias(jsplugin.DefaultRegistry.Generation(), "minimax-h3-prod-fl2va")
-	require.True(t, ok)
-	assert.Equal(t, "moziah3", h3Alias.PluginKey)
-	assert.Equal(t, "minimax/minimax-h3-fl2va", h3Alias.Declared)
 
 	// Shared undeclared alias + cross-plugin declared model fallback:
 	backupSeedance := &model.Channel{

@@ -2,7 +2,7 @@ package service
 
 // H3 worker 状态采集。
 //
-// 自托管 H3（channel type 207）的 worker 自带 FIFO，网关"收到就转发"后
+// 自托管 H3（task_plugin_key=moziah3）的 worker 自带 FIFO，网关"收到就转发"后
 // 看不见队列：tasks.start_time 只在轮询恰好撞见 running 时才写（生产 76% 为空），
 // worker 假活时任务永远 QUEUED，要等 TaskTimeoutMinutes 才退款。
 //
@@ -101,10 +101,7 @@ var (
 // 采集循环、快照存储、假活判定、回填、队列接口全部复用。
 type WorkerSnapshotFetcher func(ctx context.Context, ch *model.Channel, now time.Time) (*WorkerQueueSnapshot, error)
 
-var workerProbeRegistry = map[int]WorkerSnapshotFetcher{
-	// SGLang Diffusion worker：audit 时间线，旧构建回退列表
-	constant.ChannelTypeMoziaH3: fetchWorkerSnapshot,
-}
+var workerProbeRegistry = map[int]WorkerSnapshotFetcher{}
 
 // H3WorkerChannelTypes 返回已注册采集的 channel 类型（升序，便于日志稳定）。
 func H3WorkerChannelTypes() []int {

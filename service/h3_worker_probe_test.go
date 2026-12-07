@@ -44,7 +44,8 @@ func TestH3Probe_AuditSnapshot(t *testing.T) {
 	})
 	defer srv.Close()
 
-	ch := &model.Channel{Id: 901, Type: constant.ChannelTypeMoziaH3, Name: "worker-a", Key: "test-key"}
+	h3Setting := `{"task_plugin_key":"moziah3"}`
+	ch := &model.Channel{Id: 901, Type: constant.ChannelTypeTaskPlugin, Name: "worker-a", Key: "test-key", Setting: &h3Setting}
 	ch.BaseURL = &srv.URL
 
 	snap, err := fetchWorkerSnapshot(context.Background(), ch, now)
@@ -84,7 +85,8 @@ func TestH3Probe_ListFallbackForOldBuild(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	ch := &model.Channel{Id: 902, Type: constant.ChannelTypeMoziaH3, Name: "worker-old", Key: "k"}
+	h3Setting := `{"task_plugin_key":"moziah3"}`
+	ch := &model.Channel{Id: 902, Type: constant.ChannelTypeTaskPlugin, Name: "worker-old", Key: "k", Setting: &h3Setting}
 	ch.BaseURL = &srv.URL
 	snap, err := fetchWorkerSnapshot(context.Background(), ch, now)
 	require.NoError(t, err)
@@ -190,7 +192,8 @@ func TestH3Probe_AlertOnSustainedFetchFailure(t *testing.T) {
 	h3SnapshotMu.Unlock()
 	t.Cleanup(func() { pruneWorkerSnapshots(map[int]bool{}) })
 
-	ch := &model.Channel{Id: 907, Name: "dead", Type: constant.ChannelTypeMoziaH3, BaseURL: strPtr("http://127.0.0.1:1")}
+	h3Setting := `{"task_plugin_key":"moziah3"}`
+	ch := &model.Channel{Id: 907, Name: "dead", Type: constant.ChannelTypeTaskPlugin, BaseURL: strPtr("http://127.0.0.1:1"), Setting: &h3Setting}
 	probeH3Channel(context.Background(), ch)
 	assert.Equal(t, 0, calls, "刚失败不告警")
 	h3ProbeNow = func() time.Time { return base.Add(6 * time.Minute) }

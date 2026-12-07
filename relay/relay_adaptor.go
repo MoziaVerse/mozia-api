@@ -156,7 +156,6 @@ var taskPluginKeys = map[constant.TaskPlatform]string{
 	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeVertexAi)):            "vertex-ai",
 	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeMoziaSeedanceVideos)): "seedance",
 	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeMoziaArtsapi)):        "artsapi",
-	constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeMoziaH3)):             "moziah3",
 }
 
 func ResolveTaskPluginForPlatform(generation *pluginruntime.RoutingGeneration, platform constant.TaskPlatform) (*pluginruntime.LoadedPlugin, bool) {

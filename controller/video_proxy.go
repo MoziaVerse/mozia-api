@@ -243,8 +243,7 @@ func buildNonPluginVideoContentRequest(c *gin.Context, task *model.Task) *relayc
 		default:
 			setting := channel.GetSetting()
 			if channel.Type == constant.ChannelTypeMoziaSeedanceVideos ||
-				channel.Type == constant.ChannelTypeMoziaH3 ||
-				(channel.Type == constant.ChannelTypeTaskPlugin && (setting.BindsTaskPlugin("seedance") || setting.BindsTaskPlugin("moziah3"))) {
+				(channel.Type == constant.ChannelTypeTaskPlugin && setting.BindsTaskPlugin("seedance")) {
 				videoURL, fromChannelBase := resolveMoziaVideoContentURL(channel.Type, baseURL, task)
 				if fromChannelBase {
 					return &relaychannel.TaskContentRequest{
@@ -382,8 +381,7 @@ func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.T
 	setting := channel.GetSetting()
 	proxy := strings.TrimSpace(setting.Proxy)
 	isMoziaVideoChannel := channel.Type == constant.ChannelTypeMoziaSeedanceVideos ||
-		channel.Type == constant.ChannelTypeMoziaH3 ||
-		(channel.Type == constant.ChannelTypeTaskPlugin && (setting.BindsTaskPlugin("seedance") || setting.BindsTaskPlugin("moziah3")))
+		(channel.Type == constant.ChannelTypeTaskPlugin && setting.BindsTaskPlugin("seedance"))
 	var trustedOrigin *url.URL
 	if (taskHasPluginExecution(task) || isMoziaVideoChannel) && !descriptor.Credentialless {
 		baseURL := channel.GetBaseURL()

@@ -46,8 +46,6 @@ func legacyMoziaChannelPluginMapping(ch *Channel) (pluginKey string, defaultBase
 		return "seedance", "", true
 	case constant.ChannelTypeMoziaArtsapi:
 		return "artsapi", "https://ai.artsapi.com", true
-	case constant.ChannelTypeMoziaH3:
-		return "moziah3", "", true
 	case constant.ChannelTypeOpenAI:
 		models := ch.GetModels()
 		if len(models) == 0 {
@@ -80,7 +78,7 @@ func legacyMoziaChannelPluginMapping(ch *Channel) (pluginKey string, defaultBase
 }
 
 // MigrateLegacyMoziaTaskPluginChannels converts legacy Mozia channels
-// (204 -> seedance, 206 -> artsapi, 207 -> moziah3, plus dedicated OpenAI-type
+// (204 -> seedance, 206 -> artsapi, plus dedicated OpenAI-type
 // Qwen Image -> qwen-image and Matrix TTS -> matrix-tts channels) into upstream
 // type-61 ChannelTypeTaskPlugin channels bound by setting.task_plugin_key.
 // When channelIDs is empty, all remaining candidate channels are selected.
@@ -123,7 +121,6 @@ func MigrateLegacyMoziaTaskPluginChannels(channelIDs []int, dryRun bool) (*Mozia
 			constant.ChannelTypeOpenAI,
 			constant.ChannelTypeMoziaSeedanceVideos,
 			constant.ChannelTypeMoziaArtsapi,
-			constant.ChannelTypeMoziaH3,
 		}
 		if err := query.Where("type IN ?", candidateTypes).Find(&channels).Error; err != nil {
 			return nil, err

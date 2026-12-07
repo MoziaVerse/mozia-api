@@ -10,19 +10,16 @@ package constant
 const (
 	ChannelTypeMoziaSeedanceVideos = 204 // Seedance 兼容异步视频渠道（/v1/videos）
 	ChannelTypeMoziaArtsapi        = 206 // ArtsAPI 兼容异步视频渠道
-	ChannelTypeMoziaH3             = 207 // MiniMax H3 SGLang Diffusion 异步视频
 )
 
 var moziaChannelTypeNames = map[int]string{
 	ChannelTypeMoziaSeedanceVideos: "SeedanceCompatible-Videos",
 	ChannelTypeMoziaArtsapi:        "Artsapi",
-	ChannelTypeMoziaH3:             "MoziaH3",
 }
 
 var moziaChannelBaseURLs = map[int]string{
 	ChannelTypeMoziaSeedanceVideos: "",
 	ChannelTypeMoziaArtsapi:        "https://ai.artsapi.com",
-	ChannelTypeMoziaH3:             "",
 }
 
 func init() {
@@ -46,8 +43,7 @@ func init() {
 func IsMoziaVideoTaskChannel(channelType int) bool {
 	switch channelType {
 	case ChannelTypeMoziaSeedanceVideos,
-		ChannelTypeMoziaArtsapi,
-		ChannelTypeMoziaH3:
+		ChannelTypeMoziaArtsapi:
 		return true
 	default:
 		return false
