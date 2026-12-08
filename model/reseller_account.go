@@ -37,8 +37,10 @@ const (
 	ResellerDefaultPricePlanCode = "default"
 	ResellerDefaultPricePlanName = "默认零售价目表"
 
-	ResellerMaxFactorPPM             int64 = 10_000_000 // 10.0x ceiling
-	MoziaResellerV2MigratedOptionKey       = "mozia.reseller_v2_migrated"
+	ResellerMaxOfficialDiscountPPM                     int64 = 2_000_000  // 2.0x ceiling for official_discount multiplier (1 = 100%, 0.95 = 95%)
+	ResellerMaxFactorPPM                               int64 = 10_000_000 // 10.0x ceiling for wholesale_markup
+	MoziaResellerV2MigratedOptionKey                         = "mozia.reseller_v2_migrated"
+	MoziaResellerDiscountMultiplierV2MigratedOptionKey       = "mozia.reseller_discount_multiplier_v2_migrated"
 )
 
 var (
@@ -804,7 +806,7 @@ func UpdateResellerAccountPolicy(params UpdateResellerAccountPolicyParams) (*Res
 	if params.WarningThresholdQuota != nil && (*params.WarningThresholdQuota < 0 || *params.WarningThresholdQuota > common.MaxWalletQuota) {
 		return nil, ErrInvalidResellerAccount
 	}
-	if params.DefaultWholesaleOfficialDiscountPPM != nil && (*params.DefaultWholesaleOfficialDiscountPPM <= 0 || *params.DefaultWholesaleOfficialDiscountPPM > ResellerMaxFactorPPM) {
+	if params.DefaultWholesaleOfficialDiscountPPM != nil && (*params.DefaultWholesaleOfficialDiscountPPM <= 0 || *params.DefaultWholesaleOfficialDiscountPPM > ResellerMaxOfficialDiscountPPM) {
 		return nil, ErrInvalidResellerPriceRule
 	}
 
@@ -1231,6 +1233,9 @@ func validateResellerPlanDefaultRule(tx *gorm.DB, resellerId int, mode string, f
 		}
 		return mode, factorPPM, nil
 	case ResellerPriceModeOfficialDiscount:
+		if factorPPM > ResellerMaxOfficialDiscountPPM {
+			return "", 0, ErrInvalidResellerPricePlan
+		}
 		account, err := ensureResellerAccountTx(tx, resellerId, ResellerDefaultMultiplierPPM)
 		if err != nil {
 			return "", 0, err
@@ -1465,6 +1470,9 @@ func UpsertResellerPricePlanItem(params UpsertResellerPricePlanItemParams) (*Res
 	case ResellerPriceModeOfficialDiscount, ResellerPriceModeWholesaleMarkup:
 		parsed, err := ParseResellerMultiplier(params.Factor)
 		if err != nil || parsed <= 0 || parsed > ResellerMaxFactorPPM {
+			return nil, ErrInvalidResellerPricePlan
+		}
+		if mode == ResellerPriceModeOfficialDiscount && parsed > ResellerMaxOfficialDiscountPPM {
 			return nil, ErrInvalidResellerPricePlan
 		}
 		if mode == ResellerPriceModeWholesaleMarkup && parsed < ResellerDefaultMultiplierPPM {
@@ -1996,6 +2004,9 @@ func MigrateMoziaResellerV2() error {
 	}
 	var marker Option
 	if err := DB.Where(commonKeyCol+" = ?", MoziaResellerV2MigratedOptionKey).First(&marker).Error; err == nil && marker.Value == "true" {
+		if err := migrateLegacyTenFoldResellerDiscounts(); err != nil {
+			return err
+		}
 		return LoadResellerRuntimeCache()
 	}
 
@@ -2183,7 +2194,93 @@ func MigrateMoziaResellerV2() error {
 	if err != nil {
 		return err
 	}
+	if err := migrateLegacyTenFoldResellerDiscounts(); err != nil {
+		return err
+	}
 	return LoadResellerRuntimeCache()
+}
+
+// migrateLegacyTenFoldResellerDiscounts converts any legacy 10-fold discount
+// entries (e.g. 9.5 stored as 9,500,000 PPM for 95% instead of 0.95 / 950,000 PPM)
+// into unified multiplier PPM across reseller accounts, price plans, plan items,
+// and model rules. Idempotent and cross-DB safe via GORM + Option marker.
+func migrateLegacyTenFoldResellerDiscounts() error {
+	if DB == nil || !DB.Migrator().HasTable(&Option{}) {
+		return nil
+	}
+	var marker Option
+	if err := DB.Where(commonKeyCol+" = ?", MoziaResellerDiscountMultiplierV2MigratedOptionKey).First(&marker).Error; err == nil && marker.Value == "true" {
+		return nil
+	}
+
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var locked Option
+		if err := lockForUpdate(tx).Where(commonKeyCol+" = ?", MoziaResellerDiscountMultiplierV2MigratedOptionKey).First(&locked).Error; err == nil && locked.Value == "true" {
+			return nil
+		}
+
+		if tx.Migrator().HasTable(&ResellerAccount{}) {
+			var accounts []ResellerAccount
+			if err := tx.Where("default_wholesale_official_discount_ppm > ? AND default_wholesale_official_discount_ppm <= ?", ResellerMaxOfficialDiscountPPM, ResellerMaxFactorPPM).Find(&accounts).Error; err != nil {
+				return err
+			}
+			for i := range accounts {
+				corrected := accounts[i].DefaultWholesaleOfficialDiscountPPM / 10
+				if corrected > 0 {
+					if err := tx.Model(&ResellerAccount{}).Where("id = ?", accounts[i].Id).Update("default_wholesale_official_discount_ppm", corrected).Error; err != nil {
+						return err
+					}
+				}
+			}
+		}
+
+		if tx.Migrator().HasTable(&ResellerPricePlan{}) {
+			var plans []ResellerPricePlan
+			if err := tx.Where("default_mode = ? AND default_factor_ppm > ? AND default_factor_ppm <= ?", ResellerPriceModeOfficialDiscount, ResellerMaxOfficialDiscountPPM, ResellerMaxFactorPPM).Find(&plans).Error; err != nil {
+				return err
+			}
+			for i := range plans {
+				corrected := plans[i].DefaultFactorPPM / 10
+				if corrected > 0 {
+					if err := tx.Model(&ResellerPricePlan{}).Where("id = ?", plans[i].Id).Update("default_factor_ppm", corrected).Error; err != nil {
+						return err
+					}
+				}
+			}
+		}
+
+		if tx.Migrator().HasTable(&ResellerPricePlanItem{}) {
+			var items []ResellerPricePlanItem
+			if err := tx.Where("mode = ? AND factor_ppm > ? AND factor_ppm <= ?", ResellerPriceModeOfficialDiscount, ResellerMaxOfficialDiscountPPM, ResellerMaxFactorPPM).Find(&items).Error; err != nil {
+				return err
+			}
+			for i := range items {
+				corrected := items[i].FactorPPM / 10
+				if corrected > 0 {
+					if err := tx.Model(&ResellerPricePlanItem{}).Where("id = ?", items[i].Id).Update("factor_ppm", corrected).Error; err != nil {
+						return err
+					}
+				}
+			}
+		}
+
+		if tx.Migrator().HasTable(&ResellerPriceRule{}) {
+			var rules []ResellerPriceRule
+			if err := tx.Where("multiplier_ppm > ? AND multiplier_ppm <= ?", ResellerMaxOfficialDiscountPPM, ResellerMaxFactorPPM).Find(&rules).Error; err != nil {
+				return err
+			}
+			for i := range rules {
+				corrected := rules[i].MultiplierPPM / 10
+				if corrected > 0 {
+					if err := tx.Model(&ResellerPriceRule{}).Where("id = ?", rules[i].Id).Update("multiplier_ppm", corrected).Error; err != nil {
+						return err
+					}
+				}
+			}
+		}
+
+		return saveOptionTx(tx, MoziaResellerDiscountMultiplierV2MigratedOptionKey, "true")
+	})
 }
 
 func backfillResellerSettlementsAndDailyRollupsTx(tx *gorm.DB, now int64) error {

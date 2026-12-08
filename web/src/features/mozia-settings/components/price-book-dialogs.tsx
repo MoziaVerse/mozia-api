@@ -352,8 +352,8 @@ export function PriceBookItemDialog(props: PriceBookItemDialogProps) {
     let comparisonText = ''
     if (preview.comparison?.matched && preview.comparison.min_discount) {
       comparisonText = preview.comparison.uniform
-        ? `${preview.comparison.min_discount} ${t('of official')}`
-        : `${preview.comparison.min_discount} ~ ${preview.comparison.max_discount} ${t('of official')}`
+        ? `${preview.comparison.min_discount}x ${t('of official')}`
+        : `${preview.comparison.min_discount}x ~ ${preview.comparison.max_discount}x ${t('of official')}`
     }
 
     return (

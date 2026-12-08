@@ -60,7 +60,7 @@ func TestResellerPricingModelAvailability(t *testing.T) {
 				assert.Equal(t, "1", rule.Multiplier)
 			}
 			for _, name := range []string{"delisted", "removed", "unknown"} {
-				for _, value := range []string{`"multiplier":"1"`, `"official_discount":"10"`} {
+				for _, value := range []string{`"multiplier":"1"`, `"official_discount":"1"`} {
 					body := fmt.Sprintf(`{"model":%q,%s,"expected_version":1}`, name, value)
 					blocked := request(http.MethodPost, endpoint.write, body, endpoint.token, "availability-write", headers)
 					assert.Equal(t, http.StatusConflict, blocked.Code)

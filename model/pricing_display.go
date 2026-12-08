@@ -134,7 +134,7 @@ func pricingOfficialDiscount(pricing Pricing) (*PricingOfficialDiscount, float64
 			complete = false
 			continue
 		}
-		rate := *item.OurAmountUSD / *item.OfficialAmountUSD * 10
+		rate := *item.OurAmountUSD / *item.OfficialAmountUSD
 		if rate < minRate {
 			minRate = rate
 		}
@@ -187,7 +187,7 @@ func resellerMultiplierFromOfficialDiscount(pricing Pricing, discount string) (i
 		return 0, ErrInvalidResellerPriceRule
 	}
 	discountPPM, err := ParseResellerMultiplier(discount)
-	if err != nil || discountPPM > 10*ResellerDefaultMultiplierPPM {
+	if err != nil || discountPPM <= 0 || discountPPM > ResellerMaxOfficialDiscountPPM {
 		return 0, ErrInvalidResellerPriceRule
 	}
 	multiplier := math.Round(float64(discountPPM) / baseRate)

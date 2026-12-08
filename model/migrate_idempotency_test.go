@@ -187,8 +187,36 @@ func TestMigrateDBIdempotencyAndTableCoverage(t *testing.T) {
 	DB = upDB
 	LOG_DB = upDB
 	require.NoError(t, migrateDB())
+	legacyPlan := ResellerPricePlan{
+		ResellerId:       r1.Id,
+		Code:             "legacy_fold_plan",
+		Name:             "Legacy 9.5 Plan",
+		DefaultMode:      ResellerPriceModeOfficialDiscount,
+		DefaultFactorPPM: 9_500_000,
+		Enabled:          true,
+	}
+	require.NoError(t, DB.Create(&legacyPlan).Error)
+	legacyRule := ResellerPriceRule{
+		ResellerId:    r1.Id,
+		Kind:          ResellerPriceRuleKindRetail,
+		ModelName:     "deepseek-v3",
+		CustomerId:    1,
+		MultiplierPPM: 7_000_000,
+		Version:       1,
+		Enabled:       true,
+		EffectiveAt:   1700000000,
+		CreatedBy:     "legacy-ui",
+	}
+	require.NoError(t, DB.Create(&legacyRule).Error)
 	require.NoError(t, MigrateMoziaResellerV2())
 	require.NoError(t, MigrateMoziaResellerV2())
+
+	var migratedPlan ResellerPricePlan
+	require.NoError(t, DB.First(&migratedPlan, legacyPlan.Id).Error)
+	assert.Equal(t, int64(950_000), migratedPlan.DefaultFactorPPM)
+	var migratedRule ResellerPriceRule
+	require.NoError(t, DB.First(&migratedRule, legacyRule.Id).Error)
+	assert.Equal(t, int64(700_000), migratedRule.MultiplierPPM)
 
 	sso0, err := GetOrCreateSSOUserForTenant(0, "sq-shared-sub")
 	require.NoError(t, err)
@@ -799,9 +827,38 @@ func TestExternalDatabaseMigrationAndUpgrade(t *testing.T) {
 			assert.InDelta(t, 0.6, user1Resolved.OfficialFactor, 1e-6)
 
 			// Verify Phase 2.1 Reseller V2 migration, double-run idempotency, subagent retirement,
-			// transitional wholesale credit seeding, daily rollup backfill, and multi-tenant uniqueness.
+			// transitional wholesale credit seeding, daily rollup backfill, multi-tenant uniqueness,
+			// and legacy 10-fold discount migration (9.5 -> 0.95).
+			extLegacyPlan := ResellerPricePlan{
+				ResellerId:       seededReseller.Id,
+				Code:             "legacy_fold_plan",
+				Name:             "Legacy 9.5 Plan",
+				DefaultMode:      ResellerPriceModeOfficialDiscount,
+				DefaultFactorPPM: 9_500_000,
+				Enabled:          true,
+			}
+			require.NoError(t, DB.Create(&extLegacyPlan).Error)
+			extLegacyRule := ResellerPriceRule{
+				ResellerId:    seededReseller.Id,
+				Kind:          ResellerPriceRuleKindRetail,
+				ModelName:     "kimi-k2.5",
+				CustomerId:    1,
+				MultiplierPPM: 7_000_000,
+				Version:       1,
+				Enabled:       true,
+				EffectiveAt:   1700000000,
+				CreatedBy:     "legacy-ui",
+			}
+			require.NoError(t, DB.Create(&extLegacyRule).Error)
 			require.NoError(t, MigrateMoziaResellerV2())
 			require.NoError(t, MigrateMoziaResellerV2())
+
+			var extMigratedPlan ResellerPricePlan
+			require.NoError(t, DB.First(&extMigratedPlan, extLegacyPlan.Id).Error)
+			assert.Equal(t, int64(950_000), extMigratedPlan.DefaultFactorPPM)
+			var extMigratedRule ResellerPriceRule
+			require.NoError(t, DB.First(&extMigratedRule, extLegacyRule.Id).Error)
+			assert.Equal(t, int64(700_000), extMigratedRule.MultiplierPPM)
 
 			var retiredSubagent ResellerMember
 			require.NoError(t, DB.First(&retiredSubagent, seededSubagent.Id).Error)

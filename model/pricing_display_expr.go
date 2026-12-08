@@ -857,8 +857,8 @@ func platformEffectiveExpr(pricing Pricing) string {
 }
 
 // compareExpressionsByProbes evaluates two billing expressions across
-// deterministic positive vectors and computes the observed discount range in
-// "折" (10 = 100%, 3.5 = 35%).
+// deterministic positive vectors and computes the observed multiplier range
+// relative to official pricing (1 = 100%, 0.95 = 95%).
 func compareExpressionsByProbes(
 	ourExpr string,
 	ourScale float64,
@@ -894,7 +894,7 @@ func compareExpressionsByProbes(
 		if offUSD <= 0 || ourUSD <= 0 {
 			return
 		}
-		rate := ourUSD / offUSD * 10
+		rate := ourUSD / offUSD
 		if rate < minRate {
 			minRate = rate
 		}
@@ -1275,7 +1275,7 @@ func summarizeDisplayComparison(
 			complete = false
 			continue
 		}
-		rate := *item.OurAmountUSD / *item.OfficialAmountUSD * 10
+		rate := *item.OurAmountUSD / *item.OfficialAmountUSD
 		if rate < minRate {
 			minRate = rate
 		}

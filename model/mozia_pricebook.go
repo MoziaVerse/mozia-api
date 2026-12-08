@@ -1261,9 +1261,9 @@ func MigrateMoziaPricingFoundation() error {
 				continue
 			}
 
-			ref, minFold := compareLegacyPricingAgainstOfficial(legacyPricing, official.BillingExpr, officialScale)
-			if ref != nil && ref.Editable && minFold > 0 {
-				factor := clampMigratedOfficialDiscount(minFold / 10.0)
+			ref, minFactor := compareLegacyPricingAgainstOfficial(legacyPricing, official.BillingExpr, officialScale)
+			if ref != nil && ref.Editable && minFactor > 0 {
+				factor := clampMigratedOfficialDiscount(minFactor)
 				baseFactorVsOfficial[modelName] = factor
 				if math.Abs(factor-1.0) > 1e-6 {
 					item := MoziaPriceBookItem{
@@ -1707,7 +1707,7 @@ func compareLegacyPricingAgainstOfficial(legacy Pricing, officialExpr string, of
 			complete = false
 			continue
 		}
-		rate := *item.OurAmountUSD / *item.OfficialAmountUSD * 10
+		rate := *item.OurAmountUSD / *item.OfficialAmountUSD
 		if rate < minRate {
 			minRate = rate
 		}

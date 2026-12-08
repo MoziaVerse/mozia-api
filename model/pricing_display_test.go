@@ -116,8 +116,8 @@ func TestBuildPricingDisplayContextTiersAndTaskUsage(t *testing.T) {
 	ref, baseRate := pricingOfficialDiscount(claude)
 	require.NotNil(t, ref)
 	assert.True(t, ref.Editable)
-	assert.Equal(t, "5", ref.BaseMin)
-	assert.InDelta(t, 5, baseRate, 1e-6)
+	assert.Equal(t, "0.5", ref.BaseMin)
+	assert.InDelta(t, 0.5, baseRate, 1e-6)
 
 	// Task usage expression with CNY official pricing (¥7.2 = $1.0, ¥3.6 = $0.5; platform is 80%)
 	video := Pricing{
@@ -138,7 +138,7 @@ func TestBuildPricingDisplayContextTiersAndTaskUsage(t *testing.T) {
 	videoRef, _ := pricingOfficialDiscount(video)
 	require.NotNil(t, videoRef)
 	assert.True(t, videoRef.Editable)
-	assert.Equal(t, "8", videoRef.BaseMin)
+	assert.Equal(t, "0.8", videoRef.BaseMin)
 }
 
 func TestOfficialPriceToUSDUsesConfiguredExchangeRate(t *testing.T) {
@@ -174,11 +174,13 @@ func TestPricingOfficialDiscountRequiresOneUniformCompleteRate(t *testing.T) {
 	reference, baseRate := pricingOfficialDiscount(pricing)
 	require.NotNil(t, reference)
 	assert.True(t, reference.Editable)
-	assert.Equal(t, "5", reference.BaseMin)
-	assert.InDelta(t, 5, baseRate, 0.000001)
-	multiplier, err := resellerMultiplierFromOfficialDiscount(pricing, "7.5")
+	assert.Equal(t, "0.5", reference.BaseMin)
+	assert.InDelta(t, 0.5, baseRate, 0.000001)
+	multiplier, err := resellerMultiplierFromOfficialDiscount(pricing, "0.75")
 	require.NoError(t, err)
 	assert.Equal(t, int64(1_500_000), multiplier)
+	_, err = resellerMultiplierFromOfficialDiscount(pricing, "7.5")
+	assert.ErrorIs(t, err, ErrInvalidResellerPriceRule)
 
 	require.NoError(t, config.UpdateConfigFromMap(config.GlobalConfig.Get("billing_setting"), map[string]string{
 		"official_pricing": `{
@@ -215,7 +217,7 @@ func TestPreviewBillingExpressionValidatesAndCompares(t *testing.T) {
 	require.NotNil(t, preview.Comparison)
 	assert.True(t, preview.Comparison.Matched)
 	assert.True(t, preview.Comparison.Uniform)
-	assert.Equal(t, "5", preview.Comparison.MinDiscount)
+	assert.Equal(t, "0.5", preview.Comparison.MinDiscount)
 
 	invalid := PreviewBillingExpression(BillingExprPreviewRequest{
 		BillingExpr: "p *",
