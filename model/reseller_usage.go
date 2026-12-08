@@ -126,20 +126,149 @@ func isUTCDayAlignedRange(startTimestamp *int64, endTimestamp *int64) (string, s
 	return startDate, endDate, true
 }
 
-// ListResellerUsage queries pre-aggregated daily usage rows (or SQL GROUP BY on
-// structured integer columns for sub-day second-precision filters), never loading
-// individual request rows or usage_json into Go memory.
 func ListResellerUsage(resellerId int, customerId *int, startTimestamp *int64, endTimestamp *int64, modelName *string) (*ResellerUsageResult, error) {
 	result := &ResellerUsageResult{
 		Items:      make([]ResellerUsageItem, 0),
 		DailySpend: make([]ResellerDailyUsageSpend, 0),
 	}
 
+	hasDaily := DB.Migrator().HasTable(&ResellerUsageDaily{})
 	startDate, endDate, dayAligned := isUTCDayAlignedRange(startTimestamp, endTimestamp)
-	if dayAligned && DB.Migrator().HasTable(&ResellerUsageDaily{}) {
+	if dayAligned && hasDaily {
 		return listResellerUsageFromDailyTable(resellerId, customerId, startDate, endDate, modelName)
 	}
-	return listResellerUsageFromStructuredColumns(resellerId, customerId, startTimestamp, endTimestamp, modelName, result)
+	if hasDaily && startTimestamp != nil && endTimestamp != nil && *startTimestamp >= 0 && *endTimestamp >= *startTimestamp {
+		return listResellerUsageHybrid(resellerId, customerId, *startTimestamp, *endTimestamp, modelName, result)
+	}
+	return listResellerUsageFromSettlementSlice(resellerId, customerId, startTimestamp, endTimestamp, modelName, result)
+}
+
+func listResellerUsageHybrid(resellerId int, customerId *int, startTs int64, endTs int64, modelName *string, result *ResellerUsageResult) (*ResellerUsageResult, error) {
+	firstFullDayStart := startTs
+	if rem := startTs % 86400; rem != 0 {
+		firstFullDayStart = startTs + (86400 - rem)
+	}
+	lastFullDayEnd := endTs
+	if rem := (endTs + 1) % 86400; rem != 0 {
+		lastFullDayEnd = (endTs + 1) - rem - 1
+	}
+
+	if firstFullDayStart > lastFullDayEnd {
+		return listResellerUsageFromSettlementSlice(resellerId, customerId, &startTs, &endTs, modelName, result)
+	}
+
+	type itemKey struct {
+		customerId int
+		modelName  string
+	}
+	mergedItems := make(map[itemKey]*resellerAggregatedItemRow)
+	mergedDaily := make(map[string]*ResellerDailyUsageSpend)
+
+	mergeItem := func(row resellerAggregatedItemRow) {
+		trimmedModel := strings.TrimSpace(row.ModelName)
+		key := itemKey{customerId: row.CustomerId, modelName: trimmedModel}
+		dst := mergedItems[key]
+		if dst == nil {
+			dst = &resellerAggregatedItemRow{CustomerId: row.CustomerId, ModelName: trimmedModel}
+			mergedItems[key] = dst
+		}
+		dst.RequestCount += row.RequestCount
+		dst.PromptTokens += row.PromptTokens
+		dst.CompletionTokens += row.CompletionTokens
+		dst.CachedTokens += row.CachedTokens
+		dst.TotalTokens += row.TotalTokens
+		dst.CustomerQuota += row.CustomerQuota
+		dst.WholesaleQuota += row.WholesaleQuota
+		dst.UpstreamCostQuota += row.UpstreamCostQuota
+	}
+	mergeDay := func(date string, customerQuota int64, wholesaleQuota int64) {
+		dst := mergedDaily[date]
+		if dst == nil {
+			dst = &ResellerDailyUsageSpend{Date: date}
+			mergedDaily[date] = dst
+		}
+		dst.CustomerQuota += customerQuota
+		dst.WholesaleQuota += wholesaleQuota
+	}
+
+	startDate := time.Unix(firstFullDayStart, 0).UTC().Format("2006-01-02")
+	endDate := time.Unix(lastFullDayEnd, 0).UTC().Format("2006-01-02")
+	dailyPart, err := listResellerUsageFromDailyTable(resellerId, customerId, startDate, endDate, modelName)
+	if err != nil {
+		return nil, err
+	}
+	for _, it := range dailyPart.Items {
+		mergeItem(resellerAggregatedItemRow{
+			CustomerId:        it.CustomerId,
+			ModelName:         it.Model,
+			RequestCount:      it.RequestCount,
+			PromptTokens:      it.PromptTokens,
+			CompletionTokens:  it.CompletionTokens,
+			CachedTokens:      it.CachedTokens,
+			TotalTokens:       it.TotalTokens,
+			CustomerQuota:     it.CustomerQuota,
+			WholesaleQuota:    it.WholesaleQuota,
+			UpstreamCostQuota: it.UpstreamCostQuota,
+		})
+	}
+	for _, d := range dailyPart.DailySpend {
+		mergeDay(d.Date, d.CustomerQuota, d.WholesaleQuota)
+	}
+
+	var slicesToScan [][2]int64
+	if startTs < firstFullDayStart {
+		slicesToScan = append(slicesToScan, [2]int64{startTs, firstFullDayStart - 1})
+	}
+	if lastFullDayEnd < endTs {
+		slicesToScan = append(slicesToScan, [2]int64{lastFullDayEnd + 1, endTs})
+	}
+	for _, bound := range slicesToScan {
+		sStart, sEnd := bound[0], bound[1]
+		part := &ResellerUsageResult{
+			Items:      make([]ResellerUsageItem, 0),
+			DailySpend: make([]ResellerDailyUsageSpend, 0),
+		}
+		if _, err := listResellerUsageFromSettlementSlice(resellerId, customerId, &sStart, &sEnd, modelName, part); err != nil {
+			return nil, err
+		}
+		for _, it := range part.Items {
+			mergeItem(resellerAggregatedItemRow{
+				CustomerId:        it.CustomerId,
+				ModelName:         it.Model,
+				RequestCount:      it.RequestCount,
+				PromptTokens:      it.PromptTokens,
+				CompletionTokens:  it.CompletionTokens,
+				CachedTokens:      it.CachedTokens,
+				TotalTokens:       it.TotalTokens,
+				CustomerQuota:     it.CustomerQuota,
+				WholesaleQuota:    it.WholesaleQuota,
+				UpstreamCostQuota: it.UpstreamCostQuota,
+			})
+		}
+		for _, d := range part.DailySpend {
+			mergeDay(d.Date, d.CustomerQuota, d.WholesaleQuota)
+		}
+	}
+
+	if len(mergedItems) == 0 {
+		return result, nil
+	}
+	itemRows := make([]resellerAggregatedItemRow, 0, len(mergedItems))
+	for _, v := range mergedItems {
+		itemRows = append(itemRows, *v)
+	}
+	if err := populateResellerUsageItemsAndSummary(result, itemRows); err != nil {
+		return nil, err
+	}
+	for _, d := range mergedDaily {
+		if d.CustomerQuota > 0 || d.WholesaleQuota > 0 {
+			result.DailySpend = append(result.DailySpend, *d)
+		}
+	}
+	slices.SortFunc(result.DailySpend, func(a, b ResellerDailyUsageSpend) int {
+		return strings.Compare(a.Date, b.Date)
+	})
+	return result, nil
 }
 
 func listResellerUsageFromDailyTable(resellerId int, customerId *int, startDate string, endDate string, modelName *string) (*ResellerUsageResult, error) {
@@ -202,7 +331,7 @@ func listResellerUsageFromDailyTable(resellerId int, customerId *int, startDate 
 	return result, nil
 }
 
-func listResellerUsageFromStructuredColumns(resellerId int, customerId *int, startTimestamp *int64, endTimestamp *int64, modelName *string, result *ResellerUsageResult) (*ResellerUsageResult, error) {
+func listResellerUsageFromSettlementSlice(resellerId int, customerId *int, startTimestamp *int64, endTimestamp *int64, modelName *string, result *ResellerUsageResult) (*ResellerUsageResult, error) {
 	baseScope := func() *gorm.DB {
 		q := DB.Model(&ResellerRequestSettlement{}).
 			Where("reseller_id = ? AND status = ?", resellerId, ResellerSettlementStatusSettled)
@@ -229,6 +358,45 @@ func listResellerUsageFromStructuredColumns(resellerId int, customerId *int, sta
 	if len(itemRows) == 0 {
 		return result, nil
 	}
+
+	// If any pre-V2 historical rows inside this narrow (<24h) boundary slice still
+	// have unextracted usage_json tokens, supplement token counts incrementally.
+	var unparsedCount int64
+	if err := baseScope().
+		Where("prompt_tokens = 0 AND completion_tokens = 0 AND total_tokens = 0 AND usage_json <> ''").
+		Count(&unparsedCount).Error; err == nil && unparsedCount > 0 {
+		type key struct {
+			cid   int
+			model string
+		}
+		byKey := make(map[key]*resellerAggregatedItemRow, len(itemRows))
+		for i := range itemRows {
+			byKey[key{cid: itemRows[i].CustomerId, model: strings.TrimSpace(itemRows[i].ModelName)}] = &itemRows[i]
+		}
+		var lastID int64
+		for {
+			var legacyBatch []ResellerRequestSettlement
+			if err := baseScope().
+				Select("id, customer_id, model_name, usage_json").
+				Where("id > ? AND prompt_tokens = 0 AND completion_tokens = 0 AND total_tokens = 0 AND usage_json <> ''", lastID).
+				Order("id ASC").
+				Limit(2000).
+				Find(&legacyBatch).Error; err != nil || len(legacyBatch) == 0 {
+				break
+			}
+			for _, lr := range legacyBatch {
+				lastID = lr.Id
+				pt, ct, cacht, tt := parseResellerUsageTokenDetails(lr.UsageJSON)
+				if dst := byKey[key{cid: lr.CustomerId, model: strings.TrimSpace(lr.ModelName)}]; dst != nil {
+					dst.PromptTokens += pt
+					dst.CompletionTokens += ct
+					dst.CachedTokens += cacht
+					dst.TotalTokens += tt
+				}
+			}
+		}
+	}
+
 	if err := populateResellerUsageItemsAndSummary(result, itemRows); err != nil {
 		return nil, err
 	}

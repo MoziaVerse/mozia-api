@@ -2189,31 +2189,6 @@ func MigrateMoziaResellerV2() error {
 func backfillResellerSettlementsAndDailyRollupsTx(tx *gorm.DB, now int64) error {
 	if tx.Dialector.Name() == "postgres" {
 		if spErr := tx.SavePoint("pg_reseller_daily_backfill").Error; spErr == nil {
-			updateSQL := `
-WITH parsed AS (
-	SELECT id,
-	       GREATEST(COALESCE((usage_json::jsonb ->> 'prompt_tokens')::bigint, (usage_json::jsonb ->> 'input_tokens')::bigint, 0), 0) AS pt,
-	       GREATEST(COALESCE((usage_json::jsonb ->> 'completion_tokens')::bigint, (usage_json::jsonb ->> 'output_tokens')::bigint, 0), 0) AS ct,
-	       GREATEST(COALESCE(
-	           (usage_json::jsonb ->> 'cached_tokens')::bigint,
-	           (usage_json::jsonb ->> 'cache_tokens')::bigint,
-	           (usage_json::jsonb #>> '{prompt_tokens_details,cached_tokens}')::bigint,
-	           (usage_json::jsonb ->> 'prompt_cache_hit_tokens')::bigint,
-	           (usage_json::jsonb ->> 'cache_read_input_tokens')::bigint,
-	           0
-	       ), 0) AS cacht,
-	       GREATEST(COALESCE((usage_json::jsonb ->> 'total_tokens')::bigint, 0), 0) AS raw_tt
-	FROM reseller_request_settlements
-	WHERE status = ? AND prompt_tokens = 0 AND completion_tokens = 0 AND total_tokens = 0 AND usage_json <> ''
-)
-UPDATE reseller_request_settlements AS s
-SET prompt_tokens = p.pt,
-    completion_tokens = p.ct,
-    cached_tokens = p.cacht,
-    total_tokens = CASE WHEN p.raw_tt > 0 THEN p.raw_tt ELSE p.pt + p.ct END
-FROM parsed AS p
-WHERE s.id = p.id AND (p.pt > 0 OR p.ct > 0 OR p.cacht > 0 OR p.raw_tt > 0)`
-
 			insertSQL := `
 INSERT INTO reseller_usage_dailies (
 	reseller_id, usage_date, customer_id, model_name,
@@ -2221,31 +2196,57 @@ INSERT INTO reseller_usage_dailies (
 	customer_quota, wholesale_quota, upstream_cost_quota, updated_at
 )
 SELECT
-	reseller_id,
-	to_char(to_timestamp(CASE WHEN created_at > 0 THEN created_at ELSE ? END) AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS usage_date,
-	customer_id,
-	BTRIM(model_name) AS model_name,
+	s.reseller_id,
+	to_char(to_timestamp(CASE WHEN s.created_at > 0 THEN s.created_at ELSE ? END) AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS usage_date,
+	s.customer_id,
+	BTRIM(s.model_name) AS model_name,
 	COUNT(*) AS request_count,
-	COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
-	COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
-	COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
-	COALESCE(SUM(total_tokens), 0) AS total_tokens,
-	COALESCE(SUM(actual_customer_quota), 0) AS customer_quota,
-	COALESCE(SUM(actual_wholesale_quota), 0) AS wholesale_quota,
-	COALESCE(SUM(upstream_cost_quota), 0) AS upstream_cost_quota,
+	COALESCE(SUM(t.pt), 0) AS prompt_tokens,
+	COALESCE(SUM(t.ct), 0) AS completion_tokens,
+	COALESCE(SUM(t.cacht), 0) AS cached_tokens,
+	COALESCE(SUM(CASE WHEN t.raw_tt > 0 THEN t.raw_tt ELSE t.pt + t.ct END), 0) AS total_tokens,
+	COALESCE(SUM(s.actual_customer_quota), 0) AS customer_quota,
+	COALESCE(SUM(s.actual_wholesale_quota), 0) AS wholesale_quota,
+	COALESCE(SUM(s.upstream_cost_quota), 0) AS upstream_cost_quota,
 	? AS updated_at
-FROM reseller_request_settlements
-WHERE status = ? AND reseller_id > 0 AND customer_id > 0 AND BTRIM(model_name) <> ''
+FROM reseller_request_settlements AS s
+LEFT JOIN LATERAL (
+	SELECT CASE
+		WHEN s.prompt_tokens = 0 AND s.completion_tokens = 0 AND s.total_tokens = 0 AND s.usage_json <> ''
+		THEN s.usage_json::jsonb
+	END AS j
+) AS parsed ON TRUE
+CROSS JOIN LATERAL (
+	SELECT
+		CASE WHEN parsed.j IS NULL THEN GREATEST(s.prompt_tokens, 0)
+		     ELSE GREATEST(COALESCE((parsed.j ->> 'prompt_tokens')::bigint, (parsed.j ->> 'input_tokens')::bigint, 0), 0)
+		END AS pt,
+		CASE WHEN parsed.j IS NULL THEN GREATEST(s.completion_tokens, 0)
+		     ELSE GREATEST(COALESCE((parsed.j ->> 'completion_tokens')::bigint, (parsed.j ->> 'output_tokens')::bigint, 0), 0)
+		END AS ct,
+		CASE WHEN parsed.j IS NULL THEN GREATEST(s.cached_tokens, 0)
+		     ELSE GREATEST(COALESCE(
+		         (parsed.j ->> 'cached_tokens')::bigint,
+		         (parsed.j ->> 'cache_tokens')::bigint,
+		         (parsed.j #>> '{prompt_tokens_details,cached_tokens}')::bigint,
+		         (parsed.j ->> 'prompt_cache_hit_tokens')::bigint,
+		         (parsed.j ->> 'cache_read_input_tokens')::bigint,
+		         0
+		     ), 0)
+		END AS cacht,
+		CASE WHEN parsed.j IS NULL THEN GREATEST(s.total_tokens, 0)
+		     ELSE GREATEST(COALESCE((parsed.j ->> 'total_tokens')::bigint, 0), 0)
+		END AS raw_tt
+) AS t
+WHERE s.status = ? AND s.reseller_id > 0 AND s.customer_id > 0 AND BTRIM(s.model_name) <> ''
 GROUP BY
-	reseller_id,
-	to_char(to_timestamp(CASE WHEN created_at > 0 THEN created_at ELSE ? END) AT TIME ZONE 'UTC', 'YYYY-MM-DD'),
-	customer_id,
-	BTRIM(model_name)`
+	s.reseller_id,
+	to_char(to_timestamp(CASE WHEN s.created_at > 0 THEN s.created_at ELSE ? END) AT TIME ZONE 'UTC', 'YYYY-MM-DD'),
+	s.customer_id,
+	BTRIM(s.model_name)`
 
-			if err := tx.Exec(updateSQL, ResellerSettlementStatusSettled).Error; err == nil {
-				if err := tx.Exec(insertSQL, now, now, ResellerSettlementStatusSettled, now).Error; err == nil {
-					return nil
-				}
+			if err := tx.Exec(insertSQL, now, now, ResellerSettlementStatusSettled, now).Error; err == nil {
+				return nil
 			}
 			_ = tx.RollbackTo("pg_reseller_daily_backfill").Error
 		}
@@ -2259,11 +2260,13 @@ GROUP BY
 	}
 	rollups := make(map[dailyKey]*ResellerUsageDaily)
 
-	const batchSize = 2000
+	const batchSize = 5000
 	var lastID int64
 	for {
 		var batch []ResellerRequestSettlement
-		if err := tx.Where("id > ? AND status = ?", lastID, ResellerSettlementStatusSettled).
+		if err := tx.Select(
+			"id, reseller_id, customer_id, model_name, created_at, prompt_tokens, completion_tokens, cached_tokens, total_tokens, actual_customer_quota, actual_wholesale_quota, upstream_cost_quota, usage_json",
+		).Where("id > ? AND status = ?", lastID, ResellerSettlementStatusSettled).
 			Order("id ASC").
 			Limit(batchSize).
 			Find(&batch).Error; err != nil {
@@ -2281,18 +2284,6 @@ GROUP BY
 			totalTokens := row.TotalTokens
 			if promptTokens == 0 && completionTokens == 0 && totalTokens == 0 && row.UsageJSON != "" {
 				promptTokens, completionTokens, cachedTokens, totalTokens = parseResellerUsageTokenDetails(row.UsageJSON)
-				if promptTokens != 0 || completionTokens != 0 || cachedTokens != 0 || totalTokens != 0 {
-					if err := tx.Model(&ResellerRequestSettlement{}).
-						Where("id = ?", row.Id).
-						Updates(map[string]any{
-							"prompt_tokens":     promptTokens,
-							"completion_tokens": completionTokens,
-							"cached_tokens":     cachedTokens,
-							"total_tokens":      totalTokens,
-						}).Error; err != nil {
-						return err
-					}
-				}
 			}
 			modelName := strings.TrimSpace(row.ModelName)
 			if row.ResellerId < 1 || row.CustomerId < 1 || modelName == "" {
