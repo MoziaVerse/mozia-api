@@ -499,7 +499,8 @@ func TestRelayTaskSubmitRejectsExpiredPlatformMaterialBeforeBillingAndUpstream(t
 			require.NoError(t, err)
 			defer func() { _ = bodyStorage.Close() }()
 
-			common.SetContextKey(ctx, constant.ContextKeyChannelType, constant.ChannelTypeMoziaH3)
+			common.SetContextKey(ctx, constant.ContextKeyChannelType, constant.ChannelTypeTaskPlugin)
+			ctx.Set("task_plugin_key", "moziah3")
 			common.SetContextKey(ctx, constant.ContextKeyChannelId, 101)
 			common.SetContextKey(ctx, constant.ContextKeyChannelBaseUrl, upstream.URL)
 			common.SetContextKey(ctx, constant.ContextKeyChannelKey, "secret")

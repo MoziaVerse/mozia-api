@@ -178,10 +178,10 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 			}
 			modelMap = parsedMap
 		}
-		// Dedicated task channels (Seedance 204, Artsapi 206, MoziaH3 207, or
-		// task-plugin channels bound to Mozia plugins) allow operators to expose
-		// arbitrary model IDs in channel.Models without hardcoding every endpoint
-		// name in plugin.js, and must not misattribute vendor mapped names (such as
+		// Dedicated task channels (Seedance 204, Artsapi 206, or task-plugin
+		// channels bound to Mozia plugins) allow operators to expose arbitrary
+		// model IDs in channel.Models without hardcoding every endpoint name in
+		// plugin.js, and must not misattribute vendor mapped names (such as
 		// "MiniMax-H3" on an ArtsAPI channel) to unrelated vendor plugins.
 		dedicatedKey := ""
 		switch channel.Type {
@@ -189,11 +189,9 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 			dedicatedKey = "seedance"
 		case constant.ChannelTypeMoziaArtsapi:
 			dedicatedKey = "artsapi"
-		case constant.ChannelTypeMoziaH3:
-			dedicatedKey = "moziah3"
 		case constant.ChannelTypeTaskPlugin:
 			setting := channel.GetSetting()
-			for _, candidateKey := range []string{"seedance", "artsapi", "moziah3", "qwen-image"} {
+			for _, candidateKey := range []string{"seedance", "artsapi", "qwen-image"} {
 				if !setting.BindsTaskPlugin(candidateKey) {
 					continue
 				}
@@ -275,22 +273,11 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 			}
 			fold := jsplugin.ASCIIFold(exposed)
 			declared := plugin.Meta.Models[0]
-			tail := exposed
 			if len(modelMap) > 0 {
 				if mappedTail, cyclic := followChannelModelMapping(modelMap, exposed); !cyclic && mappedTail != "" {
-					tail = mappedTail
 					if canon, found := generation.CanonicalModel(mappedTail); found && slices.Contains(plugin.Meta.Models, canon) {
 						declared = canon
 					}
-				}
-			}
-			if dedicatedKey == "moziah3" {
-				lowerHint := strings.ToLower(exposed + " " + tail)
-				switch {
-				case strings.Contains(lowerHint, "ref2va") && slices.Contains(plugin.Meta.Models, "minimax/minimax-h3-ref2va"):
-					declared = "minimax/minimax-h3-ref2va"
-				case strings.Contains(lowerHint, "fl2va") && slices.Contains(plugin.Meta.Models, "minimax/minimax-h3-fl2va"):
-					declared = "minimax/minimax-h3-fl2va"
 				}
 			}
 			draft := drafts[fold]

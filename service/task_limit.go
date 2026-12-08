@@ -353,31 +353,6 @@ func BuildTaskQueueView(userId int, userGroup, tokenGroup, modelPrefix string) *
 		view.Blocked = d
 	}
 
-	// 池子汇总 + 每条任务的位置
-	snapshots := map[int]*WorkerQueueSnapshot{}
-	var p50s []float64
-	for _, s := range ListWorkerQueueSnapshots() {
-		snapshots[s.ChannelId] = s
-		view.Pool.Workers++
-		view.Pool.Running += s.Running
-		view.Pool.Queued += s.Queued
-		if s.HasTimeline {
-			view.Pool.HasTimeline = true
-		}
-		if s.P50RunSeconds > 0 {
-			p50s = append(p50s, s.P50RunSeconds)
-		}
-		if s.SampledAt > view.SampledAt {
-			view.SampledAt = s.SampledAt
-		}
-	}
-	if len(p50s) > 0 {
-		sum := 0.0
-		for _, v := range p50s {
-			sum += v
-		}
-		view.Pool.P50RunSeconds = sum / float64(len(p50s))
-	}
 	active := make([]*model.Task, len(usage.ActiveTasks))
 	copy(active, usage.ActiveTasks)
 	sort.Slice(active, func(i, j int) bool { // 按提交先后
@@ -391,40 +366,9 @@ func BuildTaskQueueView(userId int, userGroup, tokenGroup, modelPrefix string) *
 			TaskID: t.TaskID, Model: t.Properties.OriginModelName, Status: string(t.Status),
 			ChannelId: t.ChannelId, SubmitTime: t.SubmitTime, StartTime: t.StartTime,
 		}
-		snap := snapshots[t.ChannelId]
-		if snap == nil {
-			snap = GetWorkerQueueSnapshot(t.ChannelId)
-		}
-		if snap != nil {
-			item.WorkerSuspect = snap.Suspect
-			if t.Status == model.TaskStatusInProgress {
-				zero := 0
-				item.Ahead = &zero
-			} else if e, ok := snap.Active[t.GetUpstreamTaskID()]; ok && snap.HasTimeline {
-				ahead := 0
-				mine := e.QueuedAt
-				if mine == 0 {
-					mine = e.AcceptedAt
-				}
-				for id, other := range snap.Active {
-					if id == e.ID || other.State != "queued" {
-						continue
-					}
-					oq := other.QueuedAt
-					if oq == 0 {
-						oq = other.AcceptedAt
-					}
-					if oq < mine || (oq == mine && id < e.ID) {
-						ahead++
-					}
-				}
-				item.Ahead = &ahead
-				if snap.P50RunSeconds > 0 {
-					// 前面的任务串行跑完 + 当前 running 的剩余按半个 p50 估
-					eta := int(float64(ahead)*snap.P50RunSeconds + snap.P50RunSeconds*0.5*float64(minInt(snap.Running, 1)))
-					item.EtaSeconds = &eta
-				}
-			}
+		if t.Status == model.TaskStatusInProgress {
+			zero := 0
+			item.Ahead = &zero
 		}
 		view.Tasks = append(view.Tasks, item)
 	}

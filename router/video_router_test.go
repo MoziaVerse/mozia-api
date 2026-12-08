@@ -71,14 +71,14 @@ func TestVideoTaskFetchWithDistribution(t *testing.T) {
 		require.NoError(t, sqlDB.Close())
 	})
 	require.NoError(t, db.AutoMigrate(&model.Task{}, &model.Channel{}))
-	require.NoError(t, db.Create(&model.Channel{Id: 1, Type: constant.ChannelTypeMoziaH3}).Error)
+	require.NoError(t, db.Create(&model.Channel{Id: 1, Type: constant.ChannelTypeMoziaSeedanceVideos}).Error)
 	require.NoError(t, db.Create(&model.Channel{
-		Id: 2, Type: constant.ChannelTypeMoziaH3, Status: common.ChannelStatusEnabled,
+		Id: 2, Type: constant.ChannelTypeMoziaSeedanceVideos, Status: common.ChannelStatusEnabled,
 		ChannelInfo: model.ChannelInfo{IsMultiKey: true},
 	}).Error)
 	task := model.Task{
 		TaskID: "task_existing", UserId: 42, ChannelId: 1,
-		Platform:   constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeMoziaH3)),
+		Platform:   constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeMoziaSeedanceVideos)),
 		Status:     model.TaskStatusQueued,
 		Properties: model.Properties{OriginModelName: "public/h3"},
 		Data:       []byte(`{"status":"queued"}`),
@@ -415,17 +415,18 @@ func TestVideoGenerationsPluginRoutesAndLegacyFlatContract(t *testing.T) {
 
 	h3Base := h3Upstream.URL
 	h3Channel := model.Channel{
-		Id: 207, Type: constant.ChannelTypeMoziaH3, Key: "h3-secret",
+		Id: 207, Type: constant.ChannelTypeTaskPlugin, Key: "h3-secret",
 		BaseURL: &h3Base, Models: "minimax/minimax-h3-t2va",
 		Group: "default", Status: common.ChannelStatusEnabled,
 	}
+	h3Channel.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "moziah3"})
 	require.NoError(t, model.DB.Create(&h3Channel).Error)
 	require.NoError(t, h3Channel.AddAbilities(model.DB))
 
-	// Pre-upgrade legacy DB tasks (Platform = "206" and "207")
+	// Stored tasks (plugin-era moziah3 and pre-upgrade legacy DB task Platform = "206")
 	legacyH3 := &model.Task{
 		TaskID: "task_legacy_h3", UserId: 95, ChannelId: 207,
-		Platform:   constant.TaskPlatform("207"),
+		Platform:   constant.TaskPlatform("moziah3"),
 		Status:     model.TaskStatusSuccess,
 		Progress:   "30%",
 		CreatedAt:  100,

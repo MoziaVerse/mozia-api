@@ -113,7 +113,6 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		constant.ChannelTypeDoubaoVideo,
 		constant.ChannelTypeMoziaSeedanceVideos,
 		constant.ChannelTypeMoziaArtsapi,
-		constant.ChannelTypeMoziaH3,
 		constant.ChannelTypeVidu,
 		constant.ChannelTypeTaskPlugin,
 	}

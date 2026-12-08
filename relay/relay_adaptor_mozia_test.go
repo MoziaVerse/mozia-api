@@ -28,19 +28,14 @@ func TestMoziaVideoChannelsResolveToBuiltInTaskPlugins(t *testing.T) {
 		assert.Equal(t, "ArtsAPI", adaptor.GetChannelName())
 	}
 
-	assert.Equal(t, "MoziaH3", constant.ChannelTypeNames[constant.ChannelTypeMoziaH3])
-	assert.Empty(t, constant.ChannelBaseURLs[constant.ChannelTypeMoziaH3])
-
-	for _, platform := range []constant.TaskPlatform{"moziah3", "207"} {
-		adaptor := GetTaskAdaptor(platform)
-		require.NotNil(t, adaptor, platform)
-		assert.Equal(t, "Mozia H3", adaptor.GetChannelName())
-		assert.Equal(t, []string{
-			"minimax/minimax-h3-t2va",
-			"minimax/minimax-h3-fl2va",
-			"minimax/minimax-h3-ref2va",
-			"minimax/minimax-h3-fl2va-lora",
-			"minimax/minimax-h3-ref2va-lora",
-		}, adaptor.GetModelList())
-	}
+	adaptor := GetTaskAdaptor("moziah3")
+	require.NotNil(t, adaptor)
+	assert.Equal(t, "Mozia H3", adaptor.GetChannelName())
+	assert.Equal(t, []string{
+		"minimax/minimax-h3-t2va",
+		"minimax/minimax-h3-fl2va",
+		"minimax/minimax-h3-ref2va",
+		"minimax/minimax-h3-fl2va-lora",
+		"minimax/minimax-h3-ref2va-lora",
+	}, adaptor.GetModelList())
 }

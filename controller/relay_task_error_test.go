@@ -68,7 +68,7 @@ func TestRespondTaskErrorAddsType(t *testing.T) {
 
 // 用户维度的任务限流 429 换渠道结果相同，不进入重试循环（否则白跑 RetryTimes 次配额查询）
 func TestTaskLimit429NeverRetries(t *testing.T) {
-	for _, channelType := range []int{constant.ChannelTypeMoziaH3, 1} {
+	for _, channelType := range []int{constant.ChannelTypeTaskPlugin, 1} {
 		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 		ctx.Set("channel_type", channelType)
 		taskErr := &dto.TaskError{Code: service.TaskLimitErrorCode, StatusCode: 429, LocalError: true}
