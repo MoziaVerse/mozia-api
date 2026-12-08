@@ -21,6 +21,7 @@ const (
 	SyncTopicModels            = "models"
 	SyncTopicSubscriptionPlans = "subscription_plans"
 	SyncTopicPriceBooks        = "price_books"
+	SyncTopicResellers         = "resellers"
 )
 
 // syncTaskTypePrefix starts the type of every sync task; the topic follows.

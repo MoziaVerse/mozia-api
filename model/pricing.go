@@ -59,6 +59,7 @@ type Pricing struct {
 	DisplayPricing          *PricingDisplay                      `json:"display_pricing,omitempty"`
 	Performance             *PricingPerformance                  `json:"performance,omitempty"`
 	customerPriceMultiplier float64
+	customExprCurrency      string
 }
 
 // PricingPerformance contains aggregate public metrics, without request counts

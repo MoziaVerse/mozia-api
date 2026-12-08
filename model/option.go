@@ -247,6 +247,9 @@ func SyncOptions(frequency int) {
 		if err := LoadMoziaPriceBookCache(); err != nil {
 			common.SysError(common.LogText("failed to load mozia price book cache: %s", err.Error()))
 		}
+		if err := LoadResellerRuntimeCache(); err != nil {
+			common.SysError(common.LogText("failed to load reseller runtime cache: %s", err.Error()))
+		}
 	}
 }
 

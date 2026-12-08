@@ -302,3 +302,209 @@ func TestUpdateManagedAdminPermissionsRequiresStepUpVerification(t *testing.T) {
 	assert.True(t, audit.Success)
 	assert.JSONEq(t, `"password"`, fmt.Sprintf("%s", audit.Other.Op.Params["verification_method"]))
 }
+
+func TestSSOMultiTenantResellerIsolationAndRedemptionBoundary(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(
+		&model.UserSSO{},
+		&model.Reseller{},
+		&model.ResellerCustomer{},
+		&model.Redemption{},
+		&model.AuditLog{},
+	))
+	model.InvalidateResellerRuntimeCache()
+	t.Cleanup(model.InvalidateResellerRuntimeCache)
+
+	root := model.User{
+		Username:    "root-tenant-sso",
+		Password:    "password",
+		Role:        common.RoleRootUser,
+		Status:      common.UserStatusEnabled,
+		AuthVersion: 1,
+		AffCode:     "rttnt1",
+	}
+	require.NoError(t, db.Create(&root).Error)
+	require.NoError(t, model.PublishUserAuthCache(root.Id))
+	bridgePAT := createTestScopedPAT(t, root.Id, 0, "sso_bridge:read", "sso_bridge:write")
+
+	resellerA := model.Reseller{Name: "Tenant A", Status: model.ResellerStatusActive}
+	resellerB := model.Reseller{Name: "Tenant B", Status: model.ResellerStatusActive}
+	resellerSuspended := model.Reseller{Name: "Tenant Suspended", Status: model.ResellerStatusSuspended}
+	require.NoError(t, db.Create(&resellerA).Error)
+	require.NoError(t, db.Create(&resellerB).Error)
+	require.NoError(t, db.Create(&resellerSuspended).Error)
+
+	suspendedCustomer := model.ResellerCustomer{
+		ResellerId: resellerA.Id,
+		Subject:    "oidc-suspended-sub",
+		Status:     model.ResellerCustomerStatusSuspend,
+	}
+	require.NoError(t, db.Create(&suspendedCustomer).Error)
+
+	engine := gin.New()
+	ssoGroup := engine.Group("/api/sso", middleware.AccessTokenAudit(), middleware.SSOAuth())
+	ssoGroup.GET("/user/wallet", GetSSOMoziaWallet)
+	ssoGroup.POST("/user/topup", SSOTopUp)
+
+	// 1. OWASP ASVS V5.1 / V4.1 / V4.2: header smuggling, malformed tenant IDs, unknown/suspended reseller, and suspended customer.
+	t.Run("rejects duplicate malformed unknown or suspended tenant headers", func(t *testing.T) {
+		dupReq := httptest.NewRequest(http.MethodGet, "/api/sso/user/wallet", nil)
+		dupReq.Header.Set("Authorization", "Bearer "+bridgePAT)
+		dupReq.Header.Set("X-SSO-SUB", "oidc-dup-header")
+		dupReq.Header.Add("X-SSO-RESELLER-ID", "0")
+		dupReq.Header.Add("X-SSO-RESELLER-ID", fmt.Sprint(resellerA.Id))
+		dupRec := httptest.NewRecorder()
+		engine.ServeHTTP(dupRec, dupReq)
+		assert.Equal(t, http.StatusBadRequest, dupRec.Code)
+
+		for _, badHeader := range []string{"-1", "abc", "1\r\nX-Injected: 1", "99999999999999999999"} {
+			req := httptest.NewRequest(http.MethodGet, "/api/sso/user/wallet", nil)
+			req.Header.Set("Authorization", "Bearer "+bridgePAT)
+			req.Header.Set("X-SSO-SUB", "oidc-bad-tenant")
+			req.Header[http.CanonicalHeaderKey("X-SSO-RESELLER-ID")] = []string{badHeader}
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusBadRequest, rec.Code, "header=%q", badHeader)
+		}
+
+		unknownReq := httptest.NewRequest(http.MethodGet, "/api/sso/user/wallet", nil)
+		unknownReq.Header.Set("Authorization", "Bearer "+bridgePAT)
+		unknownReq.Header.Set("X-SSO-SUB", "oidc-unknown-tenant")
+		unknownReq.Header.Set("X-SSO-RESELLER-ID", "999999")
+		unknownRec := httptest.NewRecorder()
+		engine.ServeHTTP(unknownRec, unknownReq)
+		assert.Equal(t, http.StatusNotFound, unknownRec.Code)
+
+		suspTenantReq := httptest.NewRequest(http.MethodGet, "/api/sso/user/wallet", nil)
+		suspTenantReq.Header.Set("Authorization", "Bearer "+bridgePAT)
+		suspTenantReq.Header.Set("X-SSO-SUB", "oidc-susp-tenant")
+		suspTenantReq.Header.Set("X-SSO-RESELLER-ID", fmt.Sprint(resellerSuspended.Id))
+		suspTenantRec := httptest.NewRecorder()
+		engine.ServeHTTP(suspTenantRec, suspTenantReq)
+		assert.Equal(t, http.StatusForbidden, suspTenantRec.Code)
+
+		suspCustReq := httptest.NewRequest(http.MethodGet, "/api/sso/user/wallet", nil)
+		suspCustReq.Header.Set("Authorization", "Bearer "+bridgePAT)
+		suspCustReq.Header.Set("X-SSO-SUB", "oidc-suspended-sub")
+		suspCustReq.Header.Set("X-SSO-RESELLER-ID", fmt.Sprint(resellerA.Id))
+		suspCustRec := httptest.NewRecorder()
+		engine.ServeHTTP(suspCustRec, suspCustReq)
+		assert.Equal(t, http.StatusForbidden, suspCustRec.Code)
+
+		var leakedCount int64
+		require.NoError(t, db.Model(&model.UserSSO{}).Where("sso_sub = ?", "oidc-suspended-sub").Count(&leakedCount).Error)
+		assert.Zero(t, leakedCount, "rejected suspended customer must roll back any provisional UserSSO row")
+	})
+
+	// 2. Multi-tenant (reseller_id, sso_sub) account, wallet, and audit isolation for the same natural person.
+	const sharedSub = "oidc-shared-natural-person"
+	callWallet := func(tenantHeader string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/sso/user/wallet", nil)
+		req.Header.Set("Authorization", "Bearer "+bridgePAT)
+		req.Header.Set("X-SSO-SUB", sharedSub)
+		if tenantHeader != "" {
+			req.Header.Set("X-SSO-RESELLER-ID", tenantHeader)
+		}
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		return rec
+	}
+
+	require.Equal(t, http.StatusOK, callWallet("0").Code)
+	require.Equal(t, http.StatusOK, callWallet(fmt.Sprint(resellerA.Id)).Code)
+	require.Equal(t, http.StatusOK, callWallet(fmt.Sprint(resellerB.Id)).Code)
+
+	officialLink, err := model.GetUserSSOByTenantSub(0, sharedSub)
+	require.NoError(t, err)
+	tenantALink, err := model.GetUserSSOByTenantSub(resellerA.Id, sharedSub)
+	require.NoError(t, err)
+	tenantBLink, err := model.GetUserSSOByTenantSub(resellerB.Id, sharedSub)
+	require.NoError(t, err)
+
+	assert.NotEqual(t, officialLink.UserId, tenantALink.UserId)
+	assert.NotEqual(t, officialLink.UserId, tenantBLink.UserId)
+	assert.NotEqual(t, tenantALink.UserId, tenantBLink.UserId)
+
+	// Top up official account (+800 paid) via omitted header (resolves reseller_id = 0) and grant Tenant A (+350 gift).
+	topupReq := httptest.NewRequest(http.MethodPost, "/api/sso/user/topup",
+		strings.NewReader(`{"delta_quota":800,"source":"paid","reason":"official-order","idempotency_key":"official-800"}`))
+	topupReq.Header.Set("Content-Type", "application/json")
+	topupReq.Header.Set("Authorization", "Bearer "+bridgePAT)
+	topupReq.Header.Set("X-SSO-SUB", sharedSub)
+	topupRec := httptest.NewRecorder()
+	engine.ServeHTTP(topupRec, topupReq)
+	require.Equal(t, http.StatusOK, topupRec.Code, topupRec.Body.String())
+
+	var custA model.ResellerCustomer
+	require.NoError(t, db.Where("reseller_id = ? AND subject = ?", resellerA.Id, sharedSub).First(&custA).Error)
+	assert.Equal(t, tenantALink.UserId, custA.UserId)
+	grantRes, err := model.GrantOrAdjustResellerCustomerQuota(model.ResellerCustomerQuotaGrantParams{
+		ResellerId:     resellerA.Id,
+		CustomerId:     custA.Id,
+		DeltaQuota:     350,
+		Source:         model.MoziaWalletSourceGift,
+		IdempotencyKey: "tenant-a-trial-350",
+		Operator:       "owner-a",
+		Note:           "trial credit",
+	}, true)
+	require.NoError(t, err)
+	assert.True(t, grantRes.Applied)
+
+	officialWallet, err := model.GetMoziaWalletView(officialLink.UserId)
+	require.NoError(t, err)
+	tenantAWallet, err := model.GetMoziaWalletView(tenantALink.UserId)
+	require.NoError(t, err)
+	tenantBWallet, err := model.GetMoziaWalletView(tenantBLink.UserId)
+	require.NoError(t, err)
+
+	assert.Equal(t, 800, officialWallet.Sources[model.MoziaWalletSourcePaid])
+	assert.Equal(t, 350, tenantAWallet.Sources[model.MoziaWalletSourceGift])
+	assert.Equal(t, 0, tenantAWallet.Sources[model.MoziaWalletSourcePaid])
+	assert.Equal(t, 0, tenantBWallet.Total)
+
+	// 3. Strict tenant boundary on redemption codes: cross-tenant redemption is blocked in every direction.
+	batchA, err := model.CreateResellerRedemptionCodes(model.CreateResellerRedemptionParams{
+		ResellerId:   resellerA.Id,
+		Name:         "TenantA-Card",
+		Quota:        600,
+		Count:        1,
+		WalletSource: model.MoziaWalletSourcePaid,
+	})
+	require.NoError(t, err)
+	codeA := batchA.Codes[0]
+
+	officialRedemption := model.Redemption{
+		ResellerId:  0,
+		Name:        "Official-Card",
+		Key:         common.GetUUID(),
+		Status:      common.RedemptionCodeStatusEnabled,
+		Quota:       900,
+		CreatedTime: common.GetTimestamp(),
+	}
+	require.NoError(t, db.Create(&officialRedemption).Error)
+
+	_, err = model.Redeem(codeA, officialLink.UserId)
+	require.Error(t, err, "official user must not redeem reseller A code")
+	_, err = model.Redeem(codeA, tenantBLink.UserId)
+	require.Error(t, err, "reseller B user must not redeem reseller A code")
+	_, err = model.Redeem(officialRedemption.Key, tenantALink.UserId)
+	require.Error(t, err, "reseller A user must not redeem official platform code")
+
+	redeemedQuota, err := model.Redeem(codeA, tenantALink.UserId)
+	require.NoError(t, err)
+	assert.Equal(t, 600, redeemedQuota)
+
+	tenantAWalletAfter, err := model.GetMoziaWalletView(tenantALink.UserId)
+	require.NoError(t, err)
+	assert.Equal(t, 600, tenantAWalletAfter.Sources[model.MoziaWalletSourcePaid])
+	assert.Equal(t, 350, tenantAWalletAfter.Sources[model.MoziaWalletSourceGift])
+	assert.Equal(t, 950, tenantAWalletAfter.Total)
+
+	// Audit entries never expose raw PAT credentials and record tenant scope.
+	var audits []model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("category = ? AND token_ref = ?", model.AuditCategoryAccessToken, model.AccessTokenFingerprint(bridgePAT)).Find(&audits).Error)
+	require.NotEmpty(t, audits)
+	for _, entry := range audits {
+		assert.NotContains(t, fmt.Sprintf("%+v", entry), bridgePAT)
+	}
+}

@@ -32,7 +32,6 @@ type resellerEarningsData struct {
 	Items         []resellerEarningsRow `json:"items"`
 	CustomerSpend []resellerEarningsRow `json:"customer_spend"`
 	ModelSpend    []resellerEarningsRow `json:"model_spend"`
-	SubagentSpend []resellerEarningsRow `json:"subagent_spend"`
 }
 
 func TestResellerUsageEarningsContract(t *testing.T) {
@@ -41,9 +40,6 @@ func TestResellerUsageEarningsContract(t *testing.T) {
 	other := seedResellerM2(t, db, "Earnings B", "earnings-b.example.com", model.ResellerRoleOwner, "earnings-other-owner", "earnings-other-admin", "earnings-other-viewer")
 	first := seedCustomerM2(t, db, reseller.Id, "earnings-customer-a", model.ResellerCustomerStatusActive)
 	second := seedCustomerM2(t, db, reseller.Id, "earnings-customer-b", model.ResellerCustomerStatusSuspend)
-	subagent := model.ResellerMember{ResellerId: reseller.Id, Subject: "earnings-subagent", Role: model.ResellerRoleSubagent, Status: model.ResellerMemberStatusActive, CanManagePricing: true}
-	require.NoError(t, db.Create(&subagent).Error)
-	require.NoError(t, db.Model(&first).Updates(map[string]any{"subagent_member_id": subagent.Id, "subagent_assigned_at": int64(150)}).Error)
 	for _, row := range []struct {
 		resellerID, customerID int
 		modelName, status      string
@@ -94,9 +90,6 @@ func TestResellerUsageEarningsContract(t *testing.T) {
 		assert.Equal(t, "700000", rows[0].Earnings.MarginQuota)
 		assert.Equal(t, "50000", rows[1].Earnings.MarginQuota)
 	}
-	require.Len(t, all.SubagentSpend, 1)
-	require.NotNil(t, all.SubagentSpend[0].Earnings)
-	assert.Equal(t, "300000", all.SubagentSpend[0].Earnings.MarginQuota)
 
 	bounded := get("?start_timestamp=100&end_timestamp=100")
 	assert.Equal(t, "450000", bounded.Summary.Earnings.MarginQuota)
@@ -111,14 +104,12 @@ func TestResellerUsageEarningsContract(t *testing.T) {
 
 	headers["X-Reseller-Subject"] = "earnings-admin"
 	assert.Equal(t, all.Summary, get("").Summary)
-	for _, subject := range []string{"earnings-viewer", "earnings-subagent"} {
-		headers["X-Reseller-Subject"] = subject
-		response := request(http.MethodGet, path, "", "matrix-reseller-management-test-token", "earnings-redacted_123", headers)
-		require.Equal(t, http.StatusOK, response.Code)
-		assert.NotContains(t, response.Body.String(), `"earnings"`)
-		assert.NotContains(t, response.Body.String(), "wholesale_quota")
-		assert.NotContains(t, response.Body.String(), "margin_quota")
-	}
+	headers["X-Reseller-Subject"] = "earnings-viewer"
+	response := request(http.MethodGet, path, "", "matrix-reseller-management-test-token", "earnings-redacted_123", headers)
+	require.Equal(t, http.StatusOK, response.Code)
+	assert.NotContains(t, response.Body.String(), `"earnings"`)
+	assert.NotContains(t, response.Body.String(), "wholesale_quota")
+	assert.NotContains(t, response.Body.String(), "margin_quota")
 	headers["X-Reseller-Subject"] = "earnings-owner"
 	headers["X-Reseller-Host"] = "earnings-b.example.com"
 	denied := request(http.MethodGet, path, "", "matrix-reseller-management-test-token", "earnings-cross-tenant_123", headers)
@@ -142,6 +133,6 @@ func TestResellerUsageEarningsContract(t *testing.T) {
 		ModelName: "overflow", Status: model.ResellerSettlementStatusSettled,
 		ActualCustomerQuota: math.MaxInt64, ActualWholesaleQuota: math.MaxInt64,
 	})
-	_, err := model.ListResellerUsage(reseller.Id, nil, nil, nil, nil, nil)
+	_, err := model.ListResellerUsage(reseller.Id, nil, nil, nil, nil)
 	assert.ErrorIs(t, err, model.ErrResellerQuotaOverflow)
 }

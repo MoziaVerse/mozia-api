@@ -455,6 +455,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		q := decimal.NewFromFloat(summary.AudioInputPrice).Div(decimal.NewFromInt(1000000)).Mul(decimal.NewFromInt(int64(summary.AudioTokens))).Mul(decimal.NewFromFloat(summary.GroupRatio)).Mul(decimal.NewFromFloat(common.QuotaPerUnit))
 		extraContent = append(extraContent, common.NewMessage("Audio input cost {{quota}}", map[string]any{"quota": logger.FormatQuota(common.QuotaFromDecimal(q))}))
 	}
+	CaptureResellerBillingUsage(relayInfo, billingUsage)
 	customerQuota, customerQuotaErr := CustomerQuotaForBase(relayInfo, summary.Quota)
 	if customerQuotaErr != nil {
 		logger.LogError(ctx, "error calculating reseller customer quota: "+customerQuotaErr.Error())
@@ -469,7 +470,6 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, summary.Quota)
 	}
 
-	CaptureResellerBillingUsage(relayInfo, billingUsage)
 	if err := SettleBilling(ctx, relayInfo, summary.Quota); err != nil {
 		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
 		metrics.RecordBillingError("settle", "db_or_internal_error")

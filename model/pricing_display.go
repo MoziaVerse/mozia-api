@@ -54,6 +54,11 @@ func buildPlatformDisplayItems(pricing Pricing, customerRatio float64) []Pricing
 	}
 	if pricing.BillingMode == billing_setting.BillingModeTieredExpr && strings.TrimSpace(pricing.BillingExpr) != "" {
 		exprScale := billing_setting.GetExprBaseUnitScaleForModel(pricing.ModelName, pricing.BillingExpr)
+		if pricing.customExprCurrency != "" {
+			if scale, ok := billing_setting.CurrencyToBaseUnitScale(pricing.customExprCurrency); ok && scale > 0 {
+				exprScale = scale
+			}
+		}
 		items := extractExprPricingItems(pricing.BillingExpr, exprScale*customerRatio, pricing.BillingUsageSchema)
 		if len(items) > 0 {
 			return items

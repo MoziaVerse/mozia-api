@@ -143,6 +143,13 @@ func main() {
 		model.InvalidatePricingCache()
 		return nil
 	})
+	service.RegisterSyncTopic(model.SyncTopicResellers, func(context.Context) error {
+		if err := model.LoadResellerRuntimeCache(); err != nil {
+			return err
+		}
+		model.InvalidatePricingCache()
+		return nil
+	})
 	if !common.RedisEnabled {
 		// With Redis every node shares the plan cache.
 		service.RegisterSyncTopic(model.SyncTopicSubscriptionPlans, func(context.Context) error { return model.PurgeSubscriptionPlanCache() })
@@ -459,9 +466,18 @@ func InitResources() error {
 		if err := model.MigrateMoziaPricingFoundation(); err != nil {
 			common.SysError(common.LogText("failed to migrate mozia pricing foundation: %s", err.Error()))
 		}
-	} else if err := model.LoadMoziaPriceBookCache(); err != nil {
-		common.SysError(common.LogText("failed to load mozia price book cache: %s", err.Error()))
-		service.SyncTopicLoadFailed(model.SyncTopicPriceBooks, err)
+		if err := model.MigrateMoziaResellerV2(); err != nil {
+			common.SysError(common.LogText("failed to migrate mozia reseller v2: %s", err.Error()))
+		}
+	} else {
+		if err := model.LoadMoziaPriceBookCache(); err != nil {
+			common.SysError(common.LogText("failed to load mozia price book cache: %s", err.Error()))
+			service.SyncTopicLoadFailed(model.SyncTopicPriceBooks, err)
+		}
+		if err := model.LoadResellerRuntimeCache(); err != nil {
+			common.SysError(common.LogText("failed to load reseller runtime cache: %s", err.Error()))
+			service.SyncTopicLoadFailed(model.SyncTopicResellers, err)
+		}
 	}
 
 	// 清理旧的磁盘缓存文件

@@ -1,16 +1,29 @@
 package common
 
-import "github.com/gin-gonic/gin"
+import (
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/gin-gonic/gin"
+)
 
-// ResellerBillingContext contains only the immutable identifiers and integer
-// multipliers needed after pre-consume. The authoritative snapshot lives in
-// the main database; this value is never serialized to customer responses.
+// ResellerBillingContext contains only the immutable identifiers, integer
+// multipliers, and optional compiled custom retail snapshot needed after
+// pre-consume. The authoritative snapshot lives in the main database; this
+// value is never serialized to customer responses.
 type ResellerBillingContext struct {
 	SettlementRequestId    string
 	ResellerId             int
 	CustomerId             int
+	PricePlanId            int64
+	RetailMode             string
 	RetailMultiplierPPM    int64
+	RetailCustomSnapshot   *billingexpr.BillingSnapshot
 	WholesaleMultiplierPPM int64
+	PromptTokens           int64
+	CompletionTokens       int64
+	CachedTokens           int64
+	TotalTokens            int64
+	ActualUsage            *dto.Usage
 	UsageJSON              string
 }
 

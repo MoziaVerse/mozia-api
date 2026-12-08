@@ -27,7 +27,6 @@ type resellerUsageResponse struct {
 	DailySpend    []resellerDailySpendResponse    `json:"daily_spend"`
 	CustomerSpend []resellerCustomerSpendResponse `json:"customer_spend"`
 	ModelSpend    []resellerModelSpendResponse    `json:"model_spend"`
-	SubagentSpend []resellerSubagentSpendResponse `json:"subagent_spend"`
 }
 
 type resellerUsageEarningsResponse struct {
@@ -39,17 +38,9 @@ type resellerUsageEarningsResponse struct {
 }
 
 type resellerDailySpendResponse struct {
-	Date          string `json:"date"`
-	CustomerQuota string `json:"customer_quota"`
-}
-
-type resellerSubagentSpendResponse struct {
-	Earnings             *resellerUsageEarningsResponse `json:"earnings,omitempty"`
-	SubagentMemberId     int                            `json:"subagent_member_id"`
-	RequestCount         string                         `json:"request_count"`
-	TotalTokens          string                         `json:"total_tokens"`
-	CustomerQuota        string                         `json:"customer_quota"`
-	CustomerQuotaDisplay string                         `json:"customer_quota_display"`
+	Earnings      *resellerUsageEarningsResponse `json:"earnings,omitempty"`
+	Date          string                         `json:"date"`
+	CustomerQuota string                         `json:"customer_quota"`
 }
 
 type resellerCustomerSpendResponse struct {
@@ -71,6 +62,7 @@ type resellerUsageSummaryResponse struct {
 	RequestCount         string                         `json:"request_count"`
 	PromptTokens         string                         `json:"prompt_tokens"`
 	CompletionTokens     string                         `json:"completion_tokens"`
+	CachedTokens         string                         `json:"cached_tokens"`
 	TotalTokens          string                         `json:"total_tokens"`
 	CustomerQuota        string                         `json:"customer_quota"`
 	CustomerQuotaDisplay string                         `json:"customer_quota_display"`
@@ -84,6 +76,7 @@ type resellerUsageItemResponse struct {
 	RequestCount         string                         `json:"request_count"`
 	PromptTokens         string                         `json:"prompt_tokens"`
 	CompletionTokens     string                         `json:"completion_tokens"`
+	CachedTokens         string                         `json:"cached_tokens"`
 	TotalTokens          string                         `json:"total_tokens"`
 	CustomerQuota        string                         `json:"customer_quota"`
 	CustomerQuotaDisplay string                         `json:"customer_quota_display"`
@@ -102,18 +95,8 @@ func GetResellerManagementUsage(c *gin.Context) {
 	if !ok {
 		return
 	}
-	subagentMemberId, ok := resellerUsageSubagentMemberID(c, resellerContext)
-	if !ok {
-		return
-	}
 	if customerId != nil {
-		var err error
-		if subagentMemberId == nil {
-			_, err = model.GetResellerCustomerRecord(resellerContext.ResellerId, *customerId, false)
-		} else {
-			_, err = model.GetResellerSubagentCustomerRecord(resellerContext.ResellerId, *subagentMemberId, *customerId)
-		}
-		if err != nil {
+		if _, err := model.GetResellerCustomerRecord(resellerContext.ResellerId, *customerId, false); err != nil {
 			handleResellerUsageError(c, err)
 			return
 		}
@@ -122,7 +105,7 @@ func GetResellerManagementUsage(c *gin.Context) {
 	if !ok {
 		return
 	}
-	response, err := resellerUsageResponseFor(resellerContext.ResellerId, customerId, startTimestamp, endTimestamp, modelName, subagentMemberId, resellerManagementWriteAllowed(resellerContext.Role))
+	response, err := resellerUsageResponseFor(resellerContext.ResellerId, customerId, startTimestamp, endTimestamp, modelName, resellerManagementWriteAllowed(resellerContext.Role))
 	if err != nil {
 		handleResellerUsageError(c, err)
 		return
@@ -158,7 +141,7 @@ func GetResellerPlatformUsage(c *gin.Context) {
 	if !ok {
 		return
 	}
-	response, err := resellerUsageResponseFor(resellerId, customerId, startTimestamp, endTimestamp, modelName, nil, true)
+	response, err := resellerUsageResponseFor(resellerId, customerId, startTimestamp, endTimestamp, modelName, true)
 	if err != nil {
 		handleResellerUsageError(c, err)
 		return
@@ -166,8 +149,8 @@ func GetResellerPlatformUsage(c *gin.Context) {
 	writeResellerAdminSuccess(c, http.StatusOK, response)
 }
 
-func resellerUsageResponseFor(resellerId int, customerId *int, startTimestamp *int64, endTimestamp *int64, modelName *string, subagentMemberId *int, includeEarnings bool) (*resellerUsageResponse, error) {
-	result, err := model.ListResellerUsage(resellerId, customerId, startTimestamp, endTimestamp, modelName, subagentMemberId)
+func resellerUsageResponseFor(resellerId int, customerId *int, startTimestamp *int64, endTimestamp *int64, modelName *string, includeEarnings bool) (*resellerUsageResponse, error) {
+	result, err := model.ListResellerUsage(resellerId, customerId, startTimestamp, endTimestamp, modelName)
 	if err != nil {
 		return nil, err
 	}
@@ -177,23 +160,24 @@ func resellerUsageResponseFor(resellerId int, customerId *int, startTimestamp *i
 			RequestCount:         strconv.FormatInt(result.Summary.RequestCount, 10),
 			PromptTokens:         strconv.FormatInt(result.Summary.PromptTokens, 10),
 			CompletionTokens:     strconv.FormatInt(result.Summary.CompletionTokens, 10),
+			CachedTokens:         strconv.FormatInt(result.Summary.CachedTokens, 10),
 			TotalTokens:          strconv.FormatInt(result.Summary.TotalTokens, 10),
 			CustomerQuota:        strconv.FormatInt(result.Summary.CustomerQuota, 10),
 			CustomerQuotaDisplay: formatResellerUsageQuota(result.Summary.CustomerQuota),
 			ModelCount:           result.Summary.ModelCount,
 		},
 		Items:         resellerUsageItemsResponse(result.Items, includeEarnings),
-		DailySpend:    resellerDailySpendResponses(result.DailySpend),
+		DailySpend:    resellerDailySpendResponses(result.DailySpend, includeEarnings),
 		CustomerSpend: resellerCustomerSpendResponseFromItems(result.Items, includeEarnings),
 		ModelSpend:    resellerModelSpendResponseFromItems(result.Items, includeEarnings),
-		SubagentSpend: resellerSubagentSpendResponses(result.SubagentSpend, includeEarnings),
 	}, nil
 }
 
-func resellerDailySpendResponses(items []model.ResellerDailyUsageSpend) []resellerDailySpendResponse {
+func resellerDailySpendResponses(items []model.ResellerDailyUsageSpend, includeEarnings bool) []resellerDailySpendResponse {
 	response := make([]resellerDailySpendResponse, 0, len(items))
 	for _, item := range items {
 		response = append(response, resellerDailySpendResponse{
+			Earnings:      resellerUsageEarnings(item.CustomerQuota, item.WholesaleQuota, includeEarnings),
 			Date:          item.Date,
 			CustomerQuota: strconv.FormatInt(item.CustomerQuota, 10),
 		})
@@ -226,23 +210,10 @@ func GetResellerManagementTasks(c *gin.Context) {
 		result *model.ResellerTaskPage
 		err    error
 	)
-	subagentMemberId, ok := resellerUsageSubagentMemberID(c, resellerContext)
-	if !ok {
-		return
-	}
 	if customerId == nil {
-		result, err = model.ListResellerTasks(resellerContext.ResellerId, page, pageSize, startTimestamp, endTimestamp, taskID, subagentMemberId)
+		result, err = model.ListResellerTasks(resellerContext.ResellerId, page, pageSize, startTimestamp, endTimestamp, taskID)
 	} else {
-		var customer *model.ResellerCustomerRecord
-		var customerErr error
-		if subagentMemberId == nil {
-			customer, customerErr = model.GetResellerCustomerRecord(resellerContext.ResellerId, *customerId, false)
-		} else {
-			customer, customerErr = model.GetResellerSubagentCustomerRecord(resellerContext.ResellerId, *subagentMemberId, *customerId)
-			if customer != nil && customer.SubagentAssignedAt > customer.JoinedAt {
-				customer.JoinedAt = customer.SubagentAssignedAt
-			}
-		}
+		customer, customerErr := model.GetResellerCustomerRecord(resellerContext.ResellerId, *customerId, false)
 		if customerErr != nil {
 			handleResellerUsageError(c, customerErr)
 			return
@@ -256,39 +227,6 @@ func GetResellerManagementTasks(c *gin.Context) {
 	writeResellerAdminSuccess(c, http.StatusOK, result)
 }
 
-func resellerUsageSubagentMemberID(c *gin.Context, resellerContext *model.ResellerContext) (*int, bool) {
-	requested, ok := optionalPositiveQueryID(c, "subagent_member_id")
-	if !ok {
-		return nil, false
-	}
-	if resellerContext.Role == model.ResellerRoleSubagent {
-		return &resellerContext.MemberId, true
-	}
-	if requested == nil {
-		return nil, true
-	}
-	if _, err := model.GetResellerSubagentMemberRecord(resellerContext.ResellerId, *requested); err != nil {
-		handleResellerUsageError(c, err)
-		return nil, false
-	}
-	return requested, true
-}
-
-func resellerSubagentSpendResponses(items []model.ResellerSubagentUsageSpend, includeEarnings bool) []resellerSubagentSpendResponse {
-	response := make([]resellerSubagentSpendResponse, 0, len(items))
-	for _, item := range items {
-		response = append(response, resellerSubagentSpendResponse{
-			Earnings:             resellerUsageEarnings(item.CustomerQuota, item.WholesaleQuota, includeEarnings),
-			SubagentMemberId:     item.SubagentMemberId,
-			RequestCount:         strconv.FormatInt(item.RequestCount, 10),
-			TotalTokens:          strconv.FormatInt(item.TotalTokens, 10),
-			CustomerQuota:        strconv.FormatInt(item.CustomerQuota, 10),
-			CustomerQuotaDisplay: formatResellerUsageQuota(item.CustomerQuota),
-		})
-	}
-	return response
-}
-
 func resellerUsageItemsResponse(items []model.ResellerUsageItem, includeEarnings bool) []resellerUsageItemResponse {
 	response := make([]resellerUsageItemResponse, 0, len(items))
 	for _, item := range items {
@@ -299,6 +237,7 @@ func resellerUsageItemsResponse(items []model.ResellerUsageItem, includeEarnings
 			RequestCount:         strconv.FormatInt(item.RequestCount, 10),
 			PromptTokens:         strconv.FormatInt(item.PromptTokens, 10),
 			CompletionTokens:     strconv.FormatInt(item.CompletionTokens, 10),
+			CachedTokens:         strconv.FormatInt(item.CachedTokens, 10),
 			TotalTokens:          strconv.FormatInt(item.TotalTokens, 10),
 			CustomerQuota:        strconv.FormatInt(item.CustomerQuota, 10),
 			CustomerQuotaDisplay: formatResellerUsageQuota(item.CustomerQuota),
@@ -427,7 +366,8 @@ func optionalSafeQueryText(c *gin.Context, name string) (*string, bool) {
 	return &value, true
 }
 
-// resellerUsageEarnings reports the frozen usage-price spread, not cash profit or a payable balance.
+// resellerUsageEarnings reports the frozen usage-price spread between retail customer
+// deductions and real-time reseller wholesale deductions.
 func resellerUsageEarnings(customerQuota int64, wholesaleQuota int64, allowed bool) *resellerUsageEarningsResponse {
 	if !allowed {
 		return nil
@@ -466,8 +406,6 @@ func handleResellerUsageError(c *gin.Context, err error) {
 		middleware.AbortResellerRequest(c, http.StatusNotFound, middleware.ResellerErrorNotFound, "reseller not found")
 	case errors.Is(err, model.ErrResellerCustomerNotFound):
 		middleware.AbortResellerRequest(c, http.StatusNotFound, middleware.ResellerErrorNotFound, "reseller customer not found")
-	case errors.Is(err, model.ErrResellerForbidden):
-		middleware.AbortResellerRequest(c, http.StatusNotFound, middleware.ResellerErrorNotFound, "reseller subagent not found")
 	default:
 		logger.LogError(c.Request.Context(), "reseller usage database error: "+err.Error())
 		middleware.AbortResellerRequest(c, http.StatusInternalServerError, middleware.ResellerErrorInternal, "internal error")

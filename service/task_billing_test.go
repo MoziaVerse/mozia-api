@@ -71,6 +71,11 @@ func TestMain(m *testing.M) {
 		&model.ResellerCustomer{},
 		&model.ResellerPriceRule{},
 		&model.ResellerRequestSettlement{},
+		&model.ResellerAccount{},
+		&model.ResellerAccountLedger{},
+		&model.ResellerPricePlan{},
+		&model.ResellerPricePlanItem{},
+		&model.ResellerUsageDaily{},
 	); err != nil {
 		panic("failed to migrate: " + err.Error())
 	}
@@ -100,11 +105,18 @@ func truncate(t *testing.T) {
 		model.DB.Exec("DELETE FROM system_task_locks")
 		model.DB.Exec("DELETE FROM system_tasks")
 		model.DB.Exec("DELETE FROM user_ssos")
+		model.DB.Exec("DELETE FROM reseller_usage_dailies")
+		model.DB.Exec("DELETE FROM reseller_price_plan_items")
+		model.DB.Exec("DELETE FROM reseller_price_plans")
+		model.DB.Exec("DELETE FROM reseller_account_ledgers")
+		model.DB.Exec("DELETE FROM reseller_accounts")
 		model.DB.Exec("DELETE FROM reseller_request_settlements")
 		model.DB.Exec("DELETE FROM reseller_price_rules")
 		model.DB.Exec("DELETE FROM reseller_customers")
 		model.DB.Exec("DELETE FROM resellers")
+		model.InvalidateResellerRuntimeCache()
 	})
+	model.InvalidateResellerRuntimeCache()
 }
 
 func seedUser(t *testing.T, id int, quota int) {

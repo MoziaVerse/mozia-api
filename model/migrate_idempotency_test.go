@@ -89,6 +89,11 @@ func expectedMainMigrationModels() []any {
 		&ResellerAssignmentConflict{},
 		&ResellerPriceRule{},
 		&ResellerRequestSettlement{},
+		&ResellerAccount{},
+		&ResellerAccountLedger{},
+		&ResellerPricePlan{},
+		&ResellerPricePlanItem{},
+		&ResellerUsageDaily{},
 		&ChannelCostPricing{},
 		&MoziaPriceBook{},
 		&MoziaPriceBookItem{},
@@ -152,6 +157,45 @@ func TestMigrateDBIdempotencyAndTableCoverage(t *testing.T) {
 	alterStatements := append([]string(nil), recorder.statements...)
 	recorder.mu.Unlock()
 	assert.Empty(t, alterStatements, "second-boot migration must not emit unexpected ALTER TABLE statements")
+
+	// Verify SQLite in-place upgrade from legacy single-column unique indexes + MigrateMoziaResellerV2 idempotency.
+	upgradePath := filepath.Join(t.TempDir(), "migrate-sqlite-upgrade.db")
+	upDB, err := gorm.Open(sqlite.Open(upgradePath), &gorm.Config{
+		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
+	})
+	require.NoError(t, err)
+	sqlUp, err := upDB.DB()
+	require.NoError(t, err)
+	defer sqlUp.Close()
+
+	require.NoError(t, upDB.Exec("CREATE TABLE `user_ssos` (`id` integer PRIMARY KEY AUTOINCREMENT, `sso_sub` varchar(255) NOT NULL, `user_id` integer NOT NULL)").Error)
+	require.NoError(t, upDB.Exec("CREATE UNIQUE INDEX `idx_user_ssos_sso_sub` ON `user_ssos`(`sso_sub`)").Error)
+	require.NoError(t, upDB.Exec("CREATE TABLE `reseller_customers` (`id` integer PRIMARY KEY AUTOINCREMENT, `reseller_id` integer NOT NULL, `subject` varchar(255) NOT NULL, `status` varchar(16) NOT NULL, `subagent_member_id` integer, `subagent_assigned_at` integer NOT NULL DEFAULT 0, `created_at` integer, `updated_at` integer)").Error)
+	require.NoError(t, upDB.Exec("CREATE UNIQUE INDEX `idx_reseller_customers_subject` ON `reseller_customers`(`subject`)").Error)
+	require.NoError(t, upDB.AutoMigrate(&User{}, &MoziaWalletBalance{}, &Reseller{}, &ResellerMember{}, &ResellerRequestSettlement{}, &Option{}))
+	u1 := User{Username: "sq_up_u1", Password: "p", AffCode: "SQUP1", Status: common.UserStatusEnabled, Quota: 50000}
+	require.NoError(t, upDB.Create(&u1).Error)
+	require.NoError(t, upDB.Create(&MoziaWalletBalance{UserId: u1.Id, Source: MoziaWalletSourcePaid, Balance: 50000}).Error)
+	r1 := Reseller{Name: "SQLite R1", Status: ResellerStatusActive}
+	r2 := Reseller{Name: "SQLite R2", Status: ResellerStatusActive}
+	require.NoError(t, upDB.Create(&r1).Error)
+	require.NoError(t, upDB.Create(&r2).Error)
+	require.NoError(t, upDB.Exec("INSERT INTO `user_ssos` (`sso_sub`, `user_id`) VALUES (?, ?)", "sq-shared-sub", u1.Id).Error)
+	require.NoError(t, upDB.Exec("INSERT INTO `reseller_customers` (`reseller_id`, `subject`, `status`) VALUES (?, ?, ?)", r1.Id, "sq-shared-sub", ResellerCustomerStatusActive).Error)
+
+	DB = upDB
+	LOG_DB = upDB
+	require.NoError(t, migrateDB())
+	require.NoError(t, MigrateMoziaResellerV2())
+	require.NoError(t, MigrateMoziaResellerV2())
+
+	sso0, err := GetOrCreateSSOUserForTenant(0, "sq-shared-sub")
+	require.NoError(t, err)
+	sso2, err := GetOrCreateSSOUserForTenant(r2.Id, "sq-shared-sub")
+	require.NoError(t, err)
+	assert.NotEqual(t, u1.Id, sso0.UserId)
+	assert.NotEqual(t, u1.Id, sso2.UserId)
+	assert.NotEqual(t, sso0.UserId, sso2.UserId)
 }
 
 func TestExternalDatabaseMigrationAndUpgrade(t *testing.T) {
@@ -333,6 +377,85 @@ func TestExternalDatabaseMigrationAndUpgrade(t *testing.T) {
 		require.NoError(t, err)
 		resolved := ResolveMoziaCustomerPricing(walletUser.Id, "deepseek-v3", "deepseek-v3")
 		assert.InDelta(t, 0.5, resolved.OfficialFactor, 1e-9)
+
+		// Verify Phase 2.1 Dual-Ledger ResellerAccount, ResellerPricePlan, multi-tenant UserSSO,
+		// and ResellerUsageDaily (both seed INSERT and OnConflict/UPDATE paths) on real DB dialect.
+		r3db := Reseller{Name: "3DB Wholesale Agency", Status: ResellerStatusActive}
+		require.NoError(t, DB.Create(&r3db).Error)
+		discount75 := int64(750_000)
+		credit500 := int64(500)
+		_, err = UpdateResellerAccountPolicy(UpdateResellerAccountPolicyParams{
+			ResellerId:                          r3db.Id,
+			DefaultWholesaleOfficialDiscountPPM: &discount75,
+			CreditLimitQuota:                    &credit500,
+			Operator:                            "3db-test",
+		})
+		require.NoError(t, err)
+		_, _, appliedTopup, err := AdjustResellerWholesaleBalance(ResellerAccountAdjustParams{
+			ResellerId:     r3db.Id,
+			DeltaQuota:     1000,
+			IdempotencyKey: "3db-reseller-topup-1",
+			Operator:       "3db-test",
+		})
+		require.NoError(t, err)
+		assert.True(t, appliedTopup)
+
+		officialSSO, err := GetOrCreateSSOUserForTenant(0, "3db-shared-oidc-sub")
+		require.NoError(t, err)
+		tenantSSO, err := GetOrCreateSSOUserForTenant(r3db.Id, "3db-shared-oidc-sub")
+		require.NoError(t, err)
+		assert.NotEqual(t, officialSSO.UserId, tenantSSO.UserId)
+
+		var cust3db ResellerCustomer
+		require.NoError(t, DB.Where("reseller_id = ? AND subject = ?", r3db.Id, "3db-shared-oidc-sub").First(&cust3db).Error)
+		plan3db, err := CreateResellerPricePlan(SaveResellerPricePlanParams{
+			ResellerId:    r3db.Id,
+			Code:          "markup_3db",
+			Name:          "3DB Cost Plus",
+			DefaultMode:   ResellerPriceModeWholesaleMarkup,
+			DefaultFactor: "1.2",
+		})
+		require.NoError(t, err)
+		_, err = AssignResellerCustomerPricePlan(r3db.Id, cust3db.Id, plan3db.Id, false)
+		require.NoError(t, err)
+
+		for idx, reqID := range []string{"req-3db-reseller-1", "req-3db-reseller-2"} {
+			_, _, prepErr := PrepareResellerRequestSettlement(&ResellerRequestSettlement{
+				RequestId:               reqID,
+				ResellerId:              r3db.Id,
+				CustomerId:              cust3db.Id,
+				UserId:                  tenantSSO.UserId,
+				PricePlanId:             plan3db.Id,
+				ModelName:               "deepseek-v3",
+				WholesaleMultiplierPPM:  750_000,
+				RetailMultiplierPPM:     900_000,
+				EstimatedBaseQuota:      400,
+				EstimatedWholesaleQuota: 300,
+				EstimatedCustomerQuota:  360,
+			})
+			require.NoError(t, prepErr)
+			require.NoError(t, BeginResellerSettlementWithDetails(reqID, 400, 360, 300, "", ResellerSettlementDetails{
+				PromptTokens:     int64(100 * (idx + 1)),
+				CompletionTokens: int64(50 * (idx + 1)),
+				TotalTokens:      int64(150 * (idx + 1)),
+				FundingSource:    "wallet",
+			}))
+			require.NoError(t, CompleteResellerSettlement(reqID))
+		}
+		acctAfter2, err := GetResellerAccountView(r3db.Id)
+		require.NoError(t, err)
+		assert.Equal(t, int64(400), acctAfter2.WholesaleBalanceQuota)
+		assert.Equal(t, int64(0), acctAfter2.ReservedWholesaleQuota)
+		assert.Equal(t, int64(600), acctAfter2.TotalConsumedQuota)
+
+		usage3db, err := ListResellerUsage(r3db.Id, nil, nil, nil, nil)
+		require.NoError(t, err)
+		assert.Equal(t, int64(2), usage3db.Summary.RequestCount)
+		assert.Equal(t, int64(300), usage3db.Summary.PromptTokens)
+		assert.Equal(t, int64(150), usage3db.Summary.CompletionTokens)
+		assert.Equal(t, int64(450), usage3db.Summary.TotalTokens)
+		assert.Equal(t, int64(720), usage3db.Summary.CustomerQuota)
+		assert.Equal(t, int64(600), usage3db.Summary.WholesaleQuota)
 	})
 
 	if upgradeDSN != "" {
@@ -450,7 +573,53 @@ func TestExternalDatabaseMigrationAndUpgrade(t *testing.T) {
 					")").Error)
 			}
 
-			require.NoError(t, seedDB.AutoMigrate(&MoziaWalletBalance{}, &Task{}, &Reseller{}, &ResellerDomain{}, &Channel{}, &Option{}))
+			// Seed pre-V2 user_ssos and reseller_customers with legacy single-column UNIQUE constraints
+			// plus a legacy subagent member and JSON-only settled ResellerRequestSettlement.
+			if dbType == common.DatabaseTypePostgreSQL {
+				require.NoError(t, seedDB.Exec(`CREATE TABLE user_ssos (
+					id BIGSERIAL PRIMARY KEY,
+					sso_sub VARCHAR(255) NOT NULL UNIQUE,
+					user_id BIGINT NOT NULL
+				)`).Error)
+				require.NoError(t, seedDB.Exec(`CREATE TABLE reseller_customers (
+					id BIGSERIAL PRIMARY KEY,
+					reseller_id BIGINT NOT NULL,
+					subject VARCHAR(255) NOT NULL UNIQUE,
+					matrix_name VARCHAR(255) NOT NULL DEFAULT '',
+					phone VARCHAR(50) NOT NULL DEFAULT '',
+					profile_synced_at BIGINT NOT NULL DEFAULT 0,
+					remark VARCHAR(255) NOT NULL DEFAULT '',
+					use_reseller_payment BOOLEAN,
+					subagent_member_id BIGINT,
+					subagent_assigned_at BIGINT NOT NULL DEFAULT 0,
+					status VARCHAR(16) NOT NULL,
+					created_at BIGINT,
+					updated_at BIGINT
+				)`).Error)
+			} else {
+				require.NoError(t, seedDB.Exec("CREATE TABLE `user_ssos` ("+
+					"`id` BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,"+
+					"`sso_sub` VARCHAR(255) NOT NULL UNIQUE,"+
+					"`user_id` BIGINT NOT NULL"+
+					")").Error)
+				require.NoError(t, seedDB.Exec("CREATE TABLE `reseller_customers` ("+
+					"`id` BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,"+
+					"`reseller_id` BIGINT NOT NULL,"+
+					"`subject` VARCHAR(255) NOT NULL UNIQUE,"+
+					"`matrix_name` VARCHAR(255) NOT NULL DEFAULT '',"+
+					"`phone` VARCHAR(50) NOT NULL DEFAULT '',"+
+					"`profile_synced_at` BIGINT NOT NULL DEFAULT 0,"+
+					"`remark` VARCHAR(255) NOT NULL DEFAULT '',"+
+					"`use_reseller_payment` TINYINT(1),"+
+					"`subagent_member_id` BIGINT,"+
+					"`subagent_assigned_at` BIGINT NOT NULL DEFAULT 0,"+
+					"`status` VARCHAR(16) NOT NULL,"+
+					"`created_at` BIGINT,"+
+					"`updated_at` BIGINT"+
+					")").Error)
+			}
+
+			require.NoError(t, seedDB.AutoMigrate(&MoziaWalletBalance{}, &Task{}, &Reseller{}, &ResellerDomain{}, &ResellerMember{}, &ResellerPriceRule{}, &ResellerRequestSettlement{}, &Channel{}, &Option{}))
 			require.NoError(t, seedDB.Create(&Option{
 				Key: billing_setting.OfficialPricingOptionKey,
 				Value: `{
@@ -497,6 +666,41 @@ func TestExternalDatabaseMigrationAndUpgrade(t *testing.T) {
 			require.NoError(t, seedDB.Exec(
 				"INSERT INTO mozia_wallet_reservations (request_id, user_id, model_name, status, pre_consumed_quota, actual_quota, gift_quota, paid_quota, legacy_quota, consume_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 				"req-legacy-1", 1, "minimax/minimax-h3-t2va", MoziaWalletReservationReserved, 14000, 0, 0, 10000, 4000, MoziaQuotaPolicyConsumePaidFirst,
+			).Error)
+
+			seededReseller := Reseller{Name: "Upgrade Agency", Status: ResellerStatusActive}
+			require.NoError(t, seedDB.Create(&seededReseller).Error)
+			seededReseller2 := Reseller{Name: "Upgrade Agency Two", Status: ResellerStatusActive}
+			require.NoError(t, seedDB.Create(&seededReseller2).Error)
+			seededSubagent := ResellerMember{
+				ResellerId: seededReseller.Id,
+				Subject:    "legacy-subagent-sub",
+				Name:       "Legacy Subagent",
+				Role:       ResellerRoleSubagent,
+				Status:     ResellerMemberStatusActive,
+			}
+			require.NoError(t, seedDB.Create(&seededSubagent).Error)
+			require.NoError(t, seedDB.Exec(
+				"INSERT INTO user_ssos (sso_sub, user_id) VALUES (?, ?)",
+				"legacy-shared-oidc-sub", 1,
+			).Error)
+			require.NoError(t, seedDB.Exec(
+				"INSERT INTO reseller_customers (reseller_id, subject, subagent_member_id, subagent_assigned_at, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+				seededReseller.Id, "legacy-shared-oidc-sub", seededSubagent.Id, 1700000000, ResellerCustomerStatusActive, 1700000000, 1700000000,
+			).Error)
+			require.NoError(t, seedDB.Create(&ResellerPriceRule{
+				ResellerId:    seededReseller.Id,
+				Kind:          ResellerPriceRuleKindRetail,
+				ModelName:     "kimi-k2.5",
+				Version:       1,
+				MultiplierPPM: 1_150_000,
+				Enabled:       true,
+				EffectiveAt:   1700000000,
+				CreatedBy:     "legacy-owner",
+			}).Error)
+			require.NoError(t, seedDB.Exec(
+				"INSERT INTO reseller_request_settlements (request_id, reseller_id, customer_id, user_id, model_name, wholesale_rule_id, wholesale_rule_version, wholesale_multiplier_ppm, retail_rule_id, retail_rule_version, retail_multiplier_ppm, estimated_base_quota, estimated_customer_quota, estimated_wholesale_quota, actual_base_quota, actual_customer_quota, actual_wholesale_quota, usage_json, status, created_at, updated_at, settled_at, refunded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				"reseller-legacy-settled-1", seededReseller.Id, 1, 1, "kimi-k2.5", 0, 0, 800_000, 1, 1, 1_150_000, 1000, 1150, 800, 1000, 1150, 800, `{"prompt_tokens":120,"completion_tokens":80,"total_tokens":200}`, ResellerSettlementStatusSettled, 1700000100, 1700000105, 1700000105, 0,
 			).Error)
 
 			require.NoError(t, InitDB())
@@ -592,6 +796,42 @@ func TestExternalDatabaseMigrationAndUpgrade(t *testing.T) {
 			assert.InDelta(t, 0.8, unboundResolved.OfficialFactor, 1e-6)
 			user1Resolved := ResolveMoziaCustomerPricing(1, "kimi-k2.5", "kimi-k2.5")
 			assert.InDelta(t, 0.6, user1Resolved.OfficialFactor, 1e-6)
+
+			// Verify Phase 2.1 Reseller V2 migration, double-run idempotency, subagent retirement,
+			// transitional wholesale credit seeding, daily rollup backfill, and multi-tenant uniqueness.
+			require.NoError(t, MigrateMoziaResellerV2())
+			require.NoError(t, MigrateMoziaResellerV2())
+
+			var retiredSubagent ResellerMember
+			require.NoError(t, DB.First(&retiredSubagent, seededSubagent.Id).Error)
+			assert.Equal(t, "disabled", retiredSubagent.Status)
+
+			var upgradedCustomer ResellerCustomer
+			require.NoError(t, DB.Where("reseller_id = ? AND subject = ?", seededReseller.Id, "legacy-shared-oidc-sub").First(&upgradedCustomer).Error)
+			assert.Equal(t, 1, upgradedCustomer.UserId)
+			assert.Nil(t, upgradedCustomer.SubagentMemberId)
+
+			acctView, err := GetResellerAccountView(seededReseller.Id)
+			require.NoError(t, err)
+			assert.GreaterOrEqual(t, acctView.CreditLimitQuota, int64(145000), "transitional credit line must cover existing customer wallet balance")
+
+			usageReport, err := ListResellerUsage(seededReseller.Id, nil, nil, nil, nil)
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), usageReport.Summary.RequestCount)
+			assert.Equal(t, int64(120), usageReport.Summary.PromptTokens)
+			assert.Equal(t, int64(80), usageReport.Summary.CompletionTokens)
+			assert.Equal(t, int64(200), usageReport.Summary.TotalTokens)
+			assert.Equal(t, int64(1150), usageReport.Summary.CustomerQuota)
+			assert.Equal(t, int64(800), usageReport.Summary.WholesaleQuota)
+
+			// Same OIDC subject can now register an isolated account on both official (reseller_id=0) and another reseller!
+			officialTenantSSO, err := GetOrCreateSSOUserForTenant(0, "legacy-shared-oidc-sub")
+			require.NoError(t, err)
+			secondTenantSSO, err := GetOrCreateSSOUserForTenant(seededReseller2.Id, "legacy-shared-oidc-sub")
+			require.NoError(t, err)
+			assert.NotEqual(t, 1, officialTenantSSO.UserId)
+			assert.NotEqual(t, 1, secondTenantSSO.UserId)
+			assert.NotEqual(t, officialTenantSSO.UserId, secondTenantSSO.UserId)
 
 			// Verify second-boot idempotency after upgrade
 			recorder := &sqlDDLRecorder{}

@@ -17,10 +17,9 @@ import (
 const resellerContextBodyLimit = 4 << 10
 
 var resellerRolePermissions = map[string][]string{
-	model.ResellerRoleOwner:    {"reseller:read", "reseller:write", "reseller:pricing:read", "reseller:pricing:write", "reseller:invitations:read", "reseller:invitations:write"},
-	model.ResellerRoleAdmin:    {"reseller:read", "reseller:write", "reseller:pricing:read", "reseller:pricing:write", "reseller:invitations:read", "reseller:invitations:write"},
-	model.ResellerRoleViewer:   {"reseller:read", "reseller:pricing:read", "reseller:invitations:read"},
-	model.ResellerRoleSubagent: {"reseller:customers:read", "reseller:usage:read"},
+	model.ResellerRoleOwner:  {"reseller:read", "reseller:write", "reseller:pricing:read", "reseller:pricing:write", "reseller:invitations:read", "reseller:invitations:write", "reseller:account:read", "reseller:customers:grant"},
+	model.ResellerRoleAdmin:  {"reseller:read", "reseller:write", "reseller:pricing:read", "reseller:pricing:write", "reseller:invitations:read", "reseller:invitations:write", "reseller:account:read", "reseller:customers:grant"},
+	model.ResellerRoleViewer: {"reseller:read", "reseller:pricing:read", "reseller:invitations:read", "reseller:account:read"},
 }
 
 func resellerPermissions(resellerContext *model.ResellerContext) ([]string, bool) {
@@ -29,16 +28,7 @@ func resellerPermissions(resellerContext *model.ResellerContext) ([]string, bool
 		return nil, false
 	}
 	permissions := append([]string(nil), base...)
-	if resellerContext.Role == model.ResellerRoleSubagent && resellerContext.CanManagePricing {
-		permissions = append(permissions, "reseller:pricing:read", "reseller:pricing:write")
-	}
-	if resellerContext.Role == model.ResellerRoleSubagent && resellerContext.CanCreateInvitations {
-		permissions = append(permissions, "reseller:invitations:read", "reseller:invitations:write")
-	}
-	if resellerContext.Role == model.ResellerRoleSubagent && resellerContext.CanManageCustomerAccess {
-		permissions = append(permissions, "reseller:customer_access:write")
-	}
-	if resellerContext.PaymentConfigEnabled && (resellerManagementWriteAllowed(resellerContext.Role) || resellerContext.Role == model.ResellerRoleSubagent && resellerContext.CanManageCustomerPayment) {
+	if resellerContext.PaymentConfigEnabled && resellerManagementWriteAllowed(resellerContext.Role) {
 		permissions = append(permissions, "reseller:customer_payment:write")
 	}
 	return permissions, true

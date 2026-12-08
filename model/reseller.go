@@ -123,15 +123,17 @@ type ResellerMember struct {
 
 type ResellerCustomer struct {
 	Id                 int    `json:"id" gorm:"primaryKey;autoIncrement"`
-	ResellerId         int    `json:"reseller_id" gorm:"not null;index"`
-	Subject            string `json:"subject" gorm:"type:varchar(255);not null;uniqueIndex"`
+	ResellerId         int    `json:"reseller_id" gorm:"not null;index;uniqueIndex:uq_reseller_customers_reseller_subject,priority:1"`
+	Subject            string `json:"subject" gorm:"type:varchar(255);not null;index:idx_reseller_customers_sub;uniqueIndex:uq_reseller_customers_reseller_subject,priority:2"`
+	UserId             int    `json:"user_id" gorm:"not null;default:0;index"`
+	PricePlanId        int64  `json:"price_plan_id" gorm:"type:bigint;not null;default:0;index"`
 	MatrixName         string `json:"matrix_name" gorm:"type:varchar(255);not null;default:''"`
 	Phone              string `json:"phone" gorm:"type:varchar(50);not null;default:''"`
 	ProfileSyncedAt    int64  `json:"profile_synced_at" gorm:"not null;default:0;index"`
 	Remark             string `json:"-" gorm:"type:varchar(255);not null;default:''"`
 	UseResellerPayment *bool  `json:"-" gorm:"column:use_reseller_payment"`
-	SubagentMemberId   *int   `json:"subagent_member_id,omitempty" gorm:"index"`
-	SubagentAssignedAt int64  `json:"subagent_assigned_at" gorm:"not null;default:0;index"`
+	SubagentMemberId   *int   `json:"-" gorm:"index"`
+	SubagentAssignedAt int64  `json:"-" gorm:"not null;default:0;index"`
 	Status             string `json:"status" gorm:"type:varchar(16);not null;index"`
 	CreatedAt          int64  `json:"created_at" gorm:"autoCreateTime;column:created_at"`
 	UpdatedAt          int64  `json:"updated_at" gorm:"autoUpdateTime;column:updated_at"`
@@ -192,6 +194,19 @@ type ResellerAdminRecord struct {
 	OwnerGiftBalance           float64          `json:"owner_gift_balance" gorm:"-"`
 	OwnerPaidBalance           float64          `json:"owner_paid_balance" gorm:"-"`
 	OwnerRequestCount          int              `json:"owner_request_count"`
+	CommercialMode             string           `json:"commercial_mode" gorm:"column:commercial_mode"`
+	DefaultWholesaleDiscountPP int64            `json:"-" gorm:"column:default_wholesale_official_discount_ppm"`
+	DefaultWholesaleDiscount   string           `json:"default_wholesale_official_discount" gorm:"-"`
+	WholesaleBalanceQuota      int64            `json:"wholesale_balance_quota" gorm:"column:wholesale_balance_quota"`
+	WholesaleBalance           float64          `json:"wholesale_balance" gorm:"-"`
+	ReservedWholesaleQuota     int64            `json:"reserved_wholesale_quota" gorm:"column:reserved_wholesale_quota"`
+	ReservedWholesaleBalance   float64          `json:"reserved_wholesale_balance" gorm:"-"`
+	CreditLimitQuota           int64            `json:"credit_limit_quota" gorm:"column:credit_limit_quota"`
+	CreditLimit                float64          `json:"credit_limit" gorm:"-"`
+	AvailableWholesaleQuota    int64            `json:"available_wholesale_quota" gorm:"-"`
+	AvailableWholesaleBalance  float64          `json:"available_wholesale_balance" gorm:"-"`
+	TotalRechargedQuota        int64            `json:"total_recharged_quota" gorm:"column:total_recharged_quota"`
+	TotalConsumedQuota         int64            `json:"total_consumed_quota" gorm:"column:total_consumed_quota"`
 	BalanceDisplayType         string           `json:"balance_display_type" gorm:"-"`
 	BalanceCurrencySymbol      string           `json:"balance_currency_symbol" gorm:"-"`
 	MemberCount                int              `json:"member_count"`
@@ -319,6 +334,8 @@ type ResellerCustomerRecord struct {
 	Status                string  `json:"status"`
 	JoinedAt              int64   `json:"joined_at"`
 	UserId                int     `json:"user_id"`
+	PricePlanId           int64   `json:"price_plan_id"`
+	PricePlanName         string  `json:"price_plan_name"`
 	Username              string  `json:"username"`
 	DisplayName           string  `json:"display_name"`
 	MatrixName            string  `json:"matrix_name"`
@@ -326,9 +343,6 @@ type ResellerCustomerRecord struct {
 	ProfileSyncedAt       int64   `json:"profile_synced_at"`
 	OverseasModelAccess   bool    `json:"overseas_model_access"`
 	UseResellerPayment    bool    `json:"use_reseller_payment"`
-	SubagentMemberId      *int    `json:"subagent_member_id,omitempty"`
-	SubagentName          string  `json:"subagent_name"`
-	SubagentAssignedAt    int64   `json:"subagent_assigned_at"`
 	Remark                *string `json:"remark,omitempty"`
 	BalanceQuota          int     `json:"-"`
 	GiftBalanceQuota      int     `json:"-"`
@@ -354,7 +368,6 @@ type ResellerCustomerProfileBackfillPage struct {
 type ResellerInvitationRecord struct {
 	Id                int     `json:"id"`
 	CreatedBySubject  string  `json:"created_by_subject"`
-	SubagentMemberId  *int    `json:"subagent_member_id,omitempty"`
 	ExpiresAt         int64   `json:"expires_at"`
 	RevokedAt         *int64  `json:"revoked_at"`
 	ConsumedAt        *int64  `json:"consumed_at"`
@@ -468,13 +481,14 @@ func ValidResellerSubject(subject string) bool {
 }
 
 func ResolveResellerContext(subject string, host string) (*ResellerContext, error) {
+	allowedRoles := []string{ResellerRoleOwner, ResellerRoleAdmin, ResellerRoleViewer}
 	query := DB.Table("reseller_members AS rm").
 		Joins("JOIN resellers AS r ON r.id = rm.reseller_id AND r.status = ?", ResellerStatusActive).
-		Where("rm.subject = ? AND rm.status = ?", subject, ResellerMemberStatusActive)
+		Where("rm.subject = ? AND rm.status = ? AND rm.role IN ?", subject, ResellerMemberStatusActive, allowedRoles)
 	if host == configuredResellerSharedHost() {
 		var contexts []ResellerContext
 		err := query.
-			Select("rm.id AS member_id, r.id AS reseller_id, r.name AS reseller_name, r.bank_transfer_enabled AS payment_config_enabled, rm.subject, rm.role, rm.can_manage_pricing, rm.can_create_invitations, rm.can_manage_customer_access, rm.can_manage_customer_payment").
+			Select("rm.id AS member_id, r.id AS reseller_id, r.name AS reseller_name, r.bank_transfer_enabled AS payment_config_enabled, rm.subject, rm.role").
 			Limit(2).
 			Scan(&contexts).Error
 		if err != nil {
@@ -489,7 +503,7 @@ func ResolveResellerContext(subject string, host string) (*ResellerContext, erro
 
 	var context ResellerContext
 	err := query.
-		Select("rm.id AS member_id, r.id AS reseller_id, r.name AS reseller_name, r.bank_transfer_enabled AS payment_config_enabled, rm.subject, rd.host, rm.role, rm.can_manage_pricing, rm.can_create_invitations, rm.can_manage_customer_access, rm.can_manage_customer_payment").
+		Select("rm.id AS member_id, r.id AS reseller_id, r.name AS reseller_name, r.bank_transfer_enabled AS payment_config_enabled, rm.subject, rd.host, rm.role").
 		Joins("JOIN reseller_domains AS rd ON rd.reseller_id = r.id AND rd.host = ? AND rd.verified = ? AND rd.status = ?", host, true, ResellerDomainStatusActive).
 		Take(&context).Error
 	if err != nil {
@@ -539,104 +553,13 @@ func ListResellerMemberRecords(resellerId int) ([]ResellerMemberRecord, error) {
 	var records []ResellerMemberRecord
 	err := DB.Table("reseller_members AS rm").
 		Select("rm.id, rm.subject, rm.name, rm.role, rm.status, rm.can_manage_pricing, rm.can_create_invitations, rm.can_manage_customer_access, rm.can_manage_customer_payment").
-		Where("rm.reseller_id = ?", resellerId).
+		Where("rm.reseller_id = ? AND rm.role <> ?", resellerId, ResellerRoleSubagent).
 		Order("rm.id ASC").
 		Scan(&records).Error
 	if err != nil {
 		return nil, err
 	}
 	return records, nil
-}
-
-func GetResellerSubagentMemberRecord(resellerId int, memberId int) (*ResellerMemberRecord, error) {
-	var record ResellerMemberRecord
-	err := DB.Table("reseller_members AS rm").
-		Select("rm.id, rm.subject, rm.name, rm.role, rm.status, rm.can_manage_pricing, rm.can_create_invitations, rm.can_manage_customer_access, rm.can_manage_customer_payment").
-		Where("rm.id = ? AND rm.reseller_id = ? AND rm.role = ?", memberId, resellerId, ResellerRoleSubagent).
-		Take(&record).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, ErrResellerForbidden
-	}
-	return &record, err
-}
-
-func UpdateResellerSubagentCapabilities(resellerId int, memberId int, canManagePricing bool, canCreateInvitations bool, canManageCustomerAccess bool, canManageCustomerPayment bool) (*ResellerMemberRecord, error) {
-	result := DB.Model(&ResellerMember{}).
-		Where("id = ? AND reseller_id = ? AND role = ?", memberId, resellerId, ResellerRoleSubagent).
-		Updates(map[string]any{
-			"can_manage_pricing":          canManagePricing,
-			"can_create_invitations":      canCreateInvitations,
-			"can_manage_customer_access":  canManageCustomerAccess,
-			"can_manage_customer_payment": canManageCustomerPayment,
-		})
-	if result.Error != nil {
-		return nil, result.Error
-	}
-	return GetResellerSubagentMemberRecord(resellerId, memberId)
-}
-
-func CreateResellerSubagentMember(resellerId int, customerId int, name string) (*ResellerMemberRecord, error) {
-	if customerId <= 0 || name == "" || !validResellerCustomerText(name, 128) {
-		return nil, ErrInvalidResellerName
-	}
-	var customer ResellerCustomer
-	if err := DB.Where("id = ? AND reseller_id = ? AND status = ?", customerId, resellerId, ResellerCustomerStatusActive).Take(&customer).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrResellerCustomerNotFound
-		}
-		return nil, err
-	}
-	if customer.SubagentMemberId != nil {
-		return nil, ErrResellerCustomerConflict
-	}
-	member := ResellerMember{ResellerId: resellerId, Subject: customer.Subject, Name: name, Role: ResellerRoleSubagent, Status: ResellerMemberStatusActive}
-	if err := DB.Create(&member).Error; err != nil {
-		if isResellerUniqueConstraintError(err) {
-			return nil, ErrResellerConflict
-		}
-		return nil, err
-	}
-	return &ResellerMemberRecord{Id: member.Id, Subject: member.Subject, Name: member.Name, Role: member.Role, Status: member.Status}, nil
-}
-
-func AssignResellerCustomerSubagent(resellerId int, customerId int, memberId *int) (*ResellerCustomerRecord, error) {
-	assignedAt := int64(0)
-	if memberId != nil {
-		var member ResellerMember
-		if err := DB.Where("id = ? AND reseller_id = ? AND role = ? AND status = ?", *memberId, resellerId, ResellerRoleSubagent, ResellerMemberStatusActive).Take(&member).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil, ErrResellerForbidden
-			}
-			return nil, err
-		}
-		var customer ResellerCustomer
-		if err := DB.Select("id", "subject").Where("id = ? AND reseller_id = ?", customerId, resellerId).Take(&customer).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil, ErrResellerCustomerNotFound
-			}
-			return nil, err
-		}
-		var administratorCount int64
-		if err := DB.Model(&ResellerMember{}).
-			Where("reseller_id = ? AND role = ? AND subject = ?", resellerId, ResellerRoleSubagent, customer.Subject).
-			Count(&administratorCount).Error; err != nil {
-			return nil, err
-		}
-		if administratorCount > 0 {
-			return nil, ErrResellerCustomerConflict
-		}
-		assignedAt = common.GetTimestamp()
-	}
-	update := DB.Model(&ResellerCustomer{}).
-		Where("id = ? AND reseller_id = ?", customerId, resellerId).
-		Updates(map[string]any{"subagent_member_id": memberId, "subagent_assigned_at": assignedAt})
-	if update.Error != nil {
-		return nil, update.Error
-	}
-	if update.RowsAffected == 0 {
-		return nil, ErrResellerCustomerNotFound
-	}
-	return GetResellerCustomerRecord(resellerId, customerId, true)
 }
 
 func ListResellerCustomerRecords(resellerId int, includeRemark bool) ([]ResellerCustomerRecord, error) {
@@ -648,21 +571,7 @@ func ListResellerCustomerRecords(resellerId int, includeRemark bool) ([]Reseller
 	if err != nil {
 		return nil, err
 	}
-	for i := range records {
-		setResellerCustomerBalanceDisplay(&records[i])
-	}
-	return records, nil
-}
-
-func ListResellerSubagentCustomerRecords(resellerId int, memberId int) ([]ResellerCustomerRecord, error) {
-	records := make([]ResellerCustomerRecord, 0)
-	err := resellerCustomerRecordsQuery(DB, true).
-		Where("customers.reseller_id = ? AND customers.subagent_member_id = ?", resellerId, memberId).
-		Order("customers.id ASC").
-		Scan(&records).Error
-	if err != nil {
-		return nil, err
-	}
+	populateResellerCustomerPlanNames(resellerId, records)
 	for i := range records {
 		setResellerCustomerBalanceDisplay(&records[i])
 	}
@@ -681,24 +590,36 @@ func GetResellerCustomerRecord(resellerId int, customerId int, includeRemark boo
 	if result.RowsAffected == 0 {
 		return nil, ErrResellerCustomerNotFound
 	}
+	slice := []ResellerCustomerRecord{record}
+	populateResellerCustomerPlanNames(resellerId, slice)
+	record = slice[0]
 	setResellerCustomerBalanceDisplay(&record)
 	return &record, nil
 }
 
-func GetResellerSubagentCustomerRecord(resellerId int, memberId int, customerId int) (*ResellerCustomerRecord, error) {
-	var record ResellerCustomerRecord
-	result := resellerCustomerRecordsQuery(DB, true).
-		Where("customers.id = ? AND customers.reseller_id = ? AND customers.subagent_member_id = ?", customerId, resellerId, memberId).
-		Limit(1).
-		Scan(&record)
-	if result.Error != nil {
-		return nil, result.Error
+func populateResellerCustomerPlanNames(resellerId int, records []ResellerCustomerRecord) {
+	if len(records) == 0 || DB == nil || !DB.Migrator().HasTable(&ResellerPricePlan{}) {
+		return
 	}
-	if result.RowsAffected == 0 {
-		return nil, ErrResellerCustomerNotFound
+	var plans []ResellerPricePlan
+	if err := DB.Select("id", "name", "is_default").Where("reseller_id = ?", resellerId).Find(&plans).Error; err != nil {
+		return
 	}
-	setResellerCustomerBalanceDisplay(&record)
-	return &record, nil
+	namesByID := make(map[int64]string, len(plans))
+	defaultName := ""
+	for _, p := range plans {
+		namesByID[p.Id] = p.Name
+		if p.IsDefault {
+			defaultName = p.Name
+		}
+	}
+	for i := range records {
+		if records[i].PricePlanId > 0 {
+			records[i].PricePlanName = namesByID[records[i].PricePlanId]
+		} else {
+			records[i].PricePlanName = defaultName
+		}
+	}
 }
 
 func UpdateResellerCustomerRecordStatus(resellerId int, customerId int, status string, includeRemark bool) (*ResellerCustomerRecord, error) {
@@ -711,6 +632,7 @@ func UpdateResellerCustomerRecordStatus(resellerId int, customerId int, status s
 	if update.Error != nil {
 		return nil, update.Error
 	}
+	TriggerResellerRuntimeSync()
 	record, err := GetResellerCustomerRecord(resellerId, customerId, includeRemark)
 	if err != nil {
 		return nil, err
@@ -718,26 +640,21 @@ func UpdateResellerCustomerRecordStatus(resellerId int, customerId int, status s
 	return record, nil
 }
 
-func UpdateResellerCustomerRecordRemark(resellerId int, customerId int, remark string, subagentMemberId *int) (*ResellerCustomerRecord, error) {
+func UpdateResellerCustomerRecordRemark(resellerId int, customerId int, remark string) (*ResellerCustomerRecord, error) {
 	remark = strings.TrimSpace(remark)
 	if !validResellerCustomerText(remark, 255) {
 		return nil, ErrInvalidResellerCustomerRemark
 	}
-	query := DB.Model(&ResellerCustomer{}).Where("id = ? AND reseller_id = ?", customerId, resellerId)
-	if subagentMemberId != nil {
-		query = query.Where("subagent_member_id = ?", *subagentMemberId)
-	}
-	update := query.Update("remark", remark)
+	update := DB.Model(&ResellerCustomer{}).
+		Where("id = ? AND reseller_id = ?", customerId, resellerId).
+		Update("remark", remark)
 	if update.Error != nil {
 		return nil, update.Error
-	}
-	if subagentMemberId != nil {
-		return GetResellerSubagentCustomerRecord(resellerId, *subagentMemberId, customerId)
 	}
 	return GetResellerCustomerRecord(resellerId, customerId, true)
 }
 
-func UpdateResellerCustomerOverseasModelAccess(resellerId int, customerId int, allowed bool, includeRemark bool, subagentMemberId *int) (*ResellerCustomerRecord, error) {
+func UpdateResellerCustomerOverseasModelAccess(resellerId int, customerId int, allowed bool, includeRemark bool) (*ResellerCustomerRecord, error) {
 	targetGroup := resellerCustomerDefaultGroup
 	if allowed {
 		targetGroup = resellerCustomerExtGroup
@@ -748,12 +665,9 @@ func UpdateResellerCustomerOverseasModelAccess(resellerId int, customerId int, a
 		var linked struct {
 			UserId int `gorm:"column:user_id"`
 		}
-		query := resellerCustomerLinkedUserQuery(tx).
-			Where("customers.id = ? AND customers.reseller_id = ?", customerId, resellerId)
-		if subagentMemberId != nil {
-			query = query.Where("customers.subagent_member_id = ?", *subagentMemberId)
-		}
-		result := query.
+		result := resellerCustomerLinkedUserQuery(tx).
+			Select("COALESCE(customer_direct_user.id, customer_sso_user.id, customer_oidc_user.id, 0) AS user_id").
+			Where("customers.id = ? AND customers.reseller_id = ?", customerId, resellerId).
 			Limit(1).
 			Scan(&linked)
 		if result.Error != nil {
@@ -788,23 +702,15 @@ func UpdateResellerCustomerOverseasModelAccess(resellerId int, customerId int, a
 	if common.RedisEnabled && common.RDB != nil {
 		_ = RefreshUserGroupCache(userId)
 	}
-	if subagentMemberId != nil {
-		return GetResellerSubagentCustomerRecord(resellerId, *subagentMemberId, customerId)
-	}
 	return GetResellerCustomerRecord(resellerId, customerId, includeRemark)
 }
 
-func UpdateResellerCustomerPaymentPreference(resellerId int, customerId int, enabled bool, includeRemark bool, subagentMemberId *int) (*ResellerCustomerRecord, error) {
-	query := DB.Model(&ResellerCustomer{}).Where("id = ? AND reseller_id = ?", customerId, resellerId)
-	if subagentMemberId != nil {
-		query = query.Where("subagent_member_id = ?", *subagentMemberId)
-	}
-	update := query.Update("use_reseller_payment", enabled)
+func UpdateResellerCustomerPaymentPreference(resellerId int, customerId int, enabled bool, includeRemark bool) (*ResellerCustomerRecord, error) {
+	update := DB.Model(&ResellerCustomer{}).
+		Where("id = ? AND reseller_id = ?", customerId, resellerId).
+		Update("use_reseller_payment", enabled)
 	if update.Error != nil {
 		return nil, update.Error
-	}
-	if subagentMemberId != nil {
-		return GetResellerSubagentCustomerRecord(resellerId, *subagentMemberId, customerId)
 	}
 	return GetResellerCustomerRecord(resellerId, customerId, includeRemark)
 }
@@ -845,13 +751,9 @@ func ListPendingResellerCustomerProfiles(afterId int, limit int) (*ResellerCusto
 	return &ResellerCustomerProfileBackfillPage{Items: items, NextAfterId: nextAfterId}, nil
 }
 
-func ListResellerInvitationRecords(resellerId int, subagentMemberId *int) ([]ResellerInvitationRecord, error) {
+func ListResellerInvitationRecords(resellerId int) ([]ResellerInvitationRecord, error) {
 	var invitations []ResellerInvitation
-	query := DB.Where("reseller_id = ?", resellerId)
-	if subagentMemberId != nil {
-		query = query.Where("subagent_member_id = ?", *subagentMemberId)
-	}
-	err := query.Order("id DESC").Find(&invitations).Error
+	err := DB.Where("reseller_id = ?", resellerId).Order("id DESC").Find(&invitations).Error
 	if err != nil {
 		return nil, err
 	}
@@ -863,11 +765,11 @@ func ListResellerInvitationRecords(resellerId int, subagentMemberId *int) ([]Res
 	return records, nil
 }
 
-func CreateResellerInvitationRecord(resellerId int, createdBySubject string, subagentMemberId *int, expiresInHours int) (*ResellerInvitationCreateRecord, error) {
+func CreateResellerInvitationRecord(resellerId int, createdBySubject string, expiresInHours int) (*ResellerInvitationCreateRecord, error) {
 	if !ValidResellerSubject(createdBySubject) {
 		return nil, ErrInvalidResellerSubject
 	}
-	if expiresInHours < 1 || expiresInHours > 168 || subagentMemberId != nil && *subagentMemberId < 1 {
+	if expiresInHours < 1 || expiresInHours > 168 {
 		return nil, ErrInvalidResellerInvitation
 	}
 	tokenBytes := make([]byte, 24)
@@ -879,7 +781,6 @@ func CreateResellerInvitationRecord(resellerId int, createdBySubject string, sub
 		ResellerId:       resellerId,
 		TokenHash:        resellerInvitationTokenHash(token),
 		CreatedBySubject: createdBySubject,
-		SubagentMemberId: subagentMemberId,
 		ExpiresAt:        common.GetTimestamp() + int64(expiresInHours*3600),
 	}
 	if err := DB.Create(&invitation).Error; err != nil {
@@ -894,11 +795,11 @@ func CreateResellerInvitationRecord(resellerId int, createdBySubject string, sub
 	}, nil
 }
 
-func RevokeResellerInvitationRecord(resellerId int, invitationId int, subagentMemberId *int) (*ResellerInvitationRecord, error) {
+func RevokeResellerInvitationRecord(resellerId int, invitationId int) (*ResellerInvitationRecord, error) {
 	now := common.GetTimestamp()
 	var record *ResellerInvitationRecord
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		invitation, err := getResellerInvitationByID(tx, resellerId, invitationId, subagentMemberId)
+		invitation, err := getResellerInvitationByID(tx, resellerId, invitationId)
 		if err != nil {
 			return err
 		}
@@ -918,7 +819,7 @@ func RevokeResellerInvitationRecord(resellerId int, invitationId int, subagentMe
 			return update.Error
 		}
 		if update.RowsAffected == 0 {
-			current, err := getResellerInvitationByID(tx, resellerId, invitationId, subagentMemberId)
+			current, err := getResellerInvitationByID(tx, resellerId, invitationId)
 			if err != nil {
 				return err
 			}
@@ -934,7 +835,8 @@ func RevokeResellerInvitationRecord(resellerId int, invitationId int, subagentMe
 	return record, nil
 }
 
-func ConsumeResellerInvitationRecord(token string, subject string, matrixName string, phone string) (*ResellerInvitationConsumeRecord, error) {
+func ConsumeResellerInvitationRecord(token string, subject string, matrixName string, phone string, tenantIsolatedOpt ...bool) (*ResellerInvitationConsumeRecord, error) {
+	tenantIsolated := len(tenantIsolatedOpt) > 0 && tenantIsolatedOpt[0]
 	matrixName = strings.TrimSpace(matrixName)
 	phone = strings.TrimSpace(phone)
 	if token == "" || len(token) > 255 || strings.TrimSpace(token) != token || !ValidResellerSubject(subject) || !validResellerCustomerText(matrixName, 255) || !validResellerCustomerText(phone, 50) {
@@ -965,15 +867,19 @@ func ConsumeResellerInvitationRecord(token string, subject string, matrixName st
 		if reseller.Status != ResellerStatusActive {
 			return ErrResellerNotFound
 		}
-		if invitation.SubagentMemberId != nil {
-			var member ResellerMember
-			if err := tx.Where("id = ? AND reseller_id = ? AND role = ? AND status = ? AND can_create_invitations = ?", *invitation.SubagentMemberId, invitation.ResellerId, ResellerRoleSubagent, ResellerMemberStatusActive, true).
-				Take(&member).Error; err != nil {
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					return ErrResellerInvitationRevoked
-				}
+
+		var existingCount int64
+		if tenantIsolated {
+			if err := tx.Model(&ResellerCustomer{}).Where("reseller_id = ? AND subject = ?", invitation.ResellerId, subject).Count(&existingCount).Error; err != nil {
 				return err
 			}
+		} else {
+			if err := tx.Model(&ResellerCustomer{}).Where("subject = ?", subject).Count(&existingCount).Error; err != nil {
+				return err
+			}
+		}
+		if existingCount > 0 {
+			return ErrResellerCustomerConflict
 		}
 
 		update := tx.Model(&ResellerInvitation{}).
@@ -993,18 +899,22 @@ func ConsumeResellerInvitationRecord(token string, subject string, matrixName st
 			return resellerInvitationStateError(current, now)
 		}
 
-		subagentAssignedAt := int64(0)
-		if invitation.SubagentMemberId != nil {
-			subagentAssignedAt = now
+		linkedUserId := 0
+		if tenantIsolated && tx.Migrator().HasTable(&User{}) && tx.Migrator().HasTable(&UserSSO{}) {
+			_, user, _, uErr := ensureTenantSSOUserTx(tx, invitation.ResellerId, subject)
+			if uErr != nil {
+				return uErr
+			}
+			linkedUserId = user.Id
 		}
+
 		customer := ResellerCustomer{
 			ResellerId:         invitation.ResellerId,
 			Subject:            subject,
+			UserId:             linkedUserId,
 			MatrixName:         matrixName,
 			Phone:              phone,
 			ProfileSyncedAt:    now,
-			SubagentMemberId:   invitation.SubagentMemberId,
-			SubagentAssignedAt: subagentAssignedAt,
 			Status:             ResellerCustomerStatusActive,
 			UseResellerPayment: new(bool),
 		}
@@ -1019,11 +929,10 @@ func ConsumeResellerInvitationRecord(token string, subject string, matrixName st
 			Customer: ResellerCustomerRecord{
 				Id:                 customer.Id,
 				Subject:            customer.Subject,
+				UserId:             customer.UserId,
 				MatrixName:         customer.MatrixName,
 				Phone:              customer.Phone,
 				ProfileSyncedAt:    customer.ProfileSyncedAt,
-				SubagentMemberId:   customer.SubagentMemberId,
-				SubagentAssignedAt: customer.SubagentAssignedAt,
 				Status:             customer.Status,
 				JoinedAt:           customer.CreatedAt,
 				UseResellerPayment: false,
@@ -1036,6 +945,7 @@ func ConsumeResellerInvitationRecord(token string, subject string, matrixName st
 	if err != nil {
 		return nil, err
 	}
+	TriggerResellerRuntimeSync()
 	return response, nil
 }
 
@@ -1047,6 +957,7 @@ func UnbindResellerCustomerRecord(resellerId int, customerId int) error {
 	if result.RowsAffected == 0 {
 		return ErrResellerCustomerNotFound
 	}
+	TriggerResellerRuntimeSync()
 	return nil
 }
 
@@ -1094,9 +1005,12 @@ func BatchAssignResellerCustomerRecords(resellerId int, inputs []ResellerCustome
 	}, nil
 }
 
-// RegisterResellerCustomerByHost is called only when Matrix creates a new business
-// user. The host is server-observed, and existing ownership is never transferred.
-func RegisterResellerCustomerByHost(host string, subject string, matrixName string, phone string) (*ResellerRegistrationRecord, error) {
+// RegisterResellerCustomerByHost is called when Matrix creates a business user on a
+// server-observed Host. When tenantIsolatedOpt is true (V2 multi-tenant Matrix), it
+// provisions an isolated tenant customer & gateway user for (reseller.Id, subject)
+// even if the same subject exists on Official or another reseller portal.
+func RegisterResellerCustomerByHost(host string, subject string, matrixName string, phone string, tenantIsolatedOpt ...bool) (*ResellerRegistrationRecord, error) {
+	tenantIsolated := len(tenantIsolatedOpt) > 0 && tenantIsolatedOpt[0]
 	host, err := NormalizeResellerHost(host)
 	if err != nil {
 		return nil, err
@@ -1113,14 +1027,55 @@ func RegisterResellerCustomerByHost(host string, subject string, matrixName stri
 		}
 		return nil, err
 	}
+	if tenantIsolated {
+		err := DB.Transaction(func(tx *gorm.DB) error {
+			var existing ResellerCustomer
+			if err := tx.Where("reseller_id = ? AND subject = ?", reseller.Id, subject).Take(&existing).Error; err == nil {
+				if existing.UserId == 0 && tx.Migrator().HasTable(&User{}) && tx.Migrator().HasTable(&UserSSO{}) {
+					_, user, _, uErr := ensureTenantSSOUserTx(tx, reseller.Id, subject)
+					if uErr != nil {
+						return uErr
+					}
+					return tx.Model(&existing).Update("user_id", user.Id).Error
+				}
+				return nil
+			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+
+			linkedUserId := 0
+			if tx.Migrator().HasTable(&User{}) && tx.Migrator().HasTable(&UserSSO{}) {
+				_, user, _, uErr := ensureTenantSSOUserTx(tx, reseller.Id, subject)
+				if uErr != nil {
+					return uErr
+				}
+				linkedUserId = user.Id
+			}
+			customer := ResellerCustomer{
+				ResellerId:         reseller.Id,
+				Subject:            subject,
+				UserId:             linkedUserId,
+				MatrixName:         matrixName,
+				Phone:              phone,
+				ProfileSyncedAt:    common.GetTimestamp(),
+				Status:             ResellerCustomerStatusActive,
+				UseResellerPayment: new(bool),
+			}
+			return tx.Create(&customer).Error
+		})
+		if err != nil && !isResellerUniqueConstraintError(err) {
+			return nil, err
+		}
+		TriggerResellerRuntimeSync()
+		return &ResellerRegistrationRecord{ResellerId: reseller.Id, ResellerName: reseller.Name}, nil
+	}
+
 	assignment, err := BatchAssignResellerCustomerRecords(reseller.Id, []ResellerCustomerBatchAssignInput{{Subject: subject, MatrixName: matrixName, Phone: phone}})
 	if err != nil {
 		return nil, err
 	}
 	currentResellerId := *assignment.Results[0].CurrentResellerId
 	if currentResellerId != reseller.Id {
-		// Return the authoritative existing owner so Matrix also keeps its local
-		// invoice/customer-type projection consistent, including suspended customers.
 		reseller = Reseller{}
 		if err := DB.Select("id", "name").Where("id = ?", currentResellerId).Take(&reseller).Error; err != nil {
 			return nil, err
@@ -1132,40 +1087,66 @@ func RegisterResellerCustomerByHost(host string, subject string, matrixName stri
 func batchAssignResellerCustomerRecord(resellerId int, subject string, matrixName string, phone string) (*ResellerCustomerBatchAssignResult, error) {
 	now := common.GetTimestamp()
 	result := ResellerCustomerBatchAssignResult{Subject: subject}
-	customer := ResellerCustomer{
-		ResellerId:         resellerId,
-		Subject:            subject,
-		MatrixName:         matrixName,
-		Phone:              phone,
-		ProfileSyncedAt:    now,
-		Status:             ResellerCustomerStatusActive,
-		UseResellerPayment: new(bool),
-	}
-	if err := DB.Create(&customer).Error; err == nil {
+	var assigned bool
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var existing ResellerCustomer
+		err := tx.Select("id", "reseller_id").Where("subject = ?", subject).Order("id ASC").First(&existing).Error
+		if err == nil {
+			customerId := existing.Id
+			currentResellerId := existing.ResellerId
+			result.CustomerId = &customerId
+			result.CurrentResellerId = &currentResellerId
+			if existing.ResellerId == resellerId {
+				result.Status = ResellerCustomerBatchAssignStatusAlreadyInTarget
+			} else {
+				result.Status = ResellerCustomerBatchAssignStatusOwnedByOtherReseller
+			}
+			return nil
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		customer := ResellerCustomer{
+			ResellerId:         resellerId,
+			Subject:            subject,
+			MatrixName:         matrixName,
+			Phone:              phone,
+			ProfileSyncedAt:    now,
+			Status:             ResellerCustomerStatusActive,
+			UseResellerPayment: new(bool),
+		}
+		if err := tx.Create(&customer).Error; err != nil {
+			return err
+		}
 		customerId := customer.Id
 		currentResellerId := resellerId
 		result.Status = ResellerCustomerBatchAssignStatusAssigned
 		result.CustomerId = &customerId
 		result.CurrentResellerId = &currentResellerId
-		return &result, nil
-	} else if !isResellerUniqueConstraintError(err) {
+		assigned = true
+		return nil
+	})
+	if err != nil {
+		if isResellerUniqueConstraintError(err) {
+			var existing ResellerCustomer
+			if qErr := DB.Select("id", "reseller_id").Where("subject = ?", subject).Order("id ASC").First(&existing).Error; qErr == nil {
+				customerId := existing.Id
+				currentResellerId := existing.ResellerId
+				result.CustomerId = &customerId
+				result.CurrentResellerId = &currentResellerId
+				if existing.ResellerId == resellerId {
+					result.Status = ResellerCustomerBatchAssignStatusAlreadyInTarget
+				} else {
+					result.Status = ResellerCustomerBatchAssignStatusOwnedByOtherReseller
+				}
+				return &result, nil
+			}
+		}
 		return nil, err
 	}
-
-	var existing ResellerCustomer
-	if err := DB.Select("id", "reseller_id").Where("subject = ?", subject).Take(&existing).Error; err != nil {
-		return nil, err
+	if assigned {
+		TriggerResellerRuntimeSync()
 	}
-
-	customerId := existing.Id
-	currentResellerId := existing.ResellerId
-	result.CustomerId = &customerId
-	result.CurrentResellerId = &currentResellerId
-	if existing.ResellerId == resellerId {
-		result.Status = ResellerCustomerBatchAssignStatusAlreadyInTarget
-		return &result, nil
-	}
-	result.Status = ResellerCustomerBatchAssignStatusOwnedByOtherReseller
 	return &result, nil
 }
 
@@ -1205,6 +1186,16 @@ func CreateResellerAdminRecord(name string, host string, ownerSubject string) (*
 		}).Error; err != nil {
 			return err
 		}
+		if tx.Migrator().HasTable(&ResellerAccount{}) {
+			if _, err := ensureResellerAccountTx(tx, reseller.Id, ResellerDefaultMultiplierPPM); err != nil {
+				return err
+			}
+		}
+		if tx.Migrator().HasTable(&ResellerPricePlan{}) {
+			if _, err := ensureResellerDefaultPricePlanTx(tx, reseller.Id); err != nil {
+				return err
+			}
+		}
 		result := resellerAdminRecordsQuery(tx).Where("r.id = ?", reseller.Id).Limit(1).Scan(&record)
 		if result.Error != nil {
 			return result.Error
@@ -1220,6 +1211,7 @@ func CreateResellerAdminRecord(name string, host string, ownerSubject string) (*
 		}
 		return nil, err
 	}
+	TriggerResellerRuntimeSync()
 	setResellerAdminBalanceDisplay(&record)
 	return &record, nil
 }
@@ -1232,6 +1224,7 @@ func UpdateResellerAdminStatus(id int, status string) (*ResellerAdminRecord, err
 	if update.Error != nil {
 		return nil, update.Error
 	}
+	TriggerResellerRuntimeSync()
 	return GetResellerAdminRecord(id)
 }
 
@@ -1496,15 +1489,26 @@ func GetResellerAdminRecord(id int) (*ResellerAdminRecord, error) {
 }
 
 func resellerAdminRecordsQuery(db *gorm.DB) *gorm.DB {
-	return db.Table("resellers AS r").
-		Select("r.id, r.name, r.brand_name, r.logo, r.favicon, r.icp_filing_number, r.public_security_filing_number, r.value_added_telecom_license, r.copyright_text, r.documentation_mode, r.documentation_url, r.api_base_url, r.feature_apps_disabled, r.feature_skills_disabled, r.feature_verification_disabled, r.feature_qoder_disabled, r.model_access, r.status, r.bank_transfer_enabled, r.bank_account_name, r.bank_account_number, r.bank_name, rd.host, COALESCE(r.matrix_host, '') AS matrix_host, owner.subject AS owner_subject, COALESCE(owner_sso_user.id, owner_oidc_user.id, 0) AS owner_user_id, COALESCE(owner_sso_user.username, owner_oidc_user.username, '') AS owner_username, COALESCE(owner_sso_user.display_name, owner_oidc_user.display_name, '') AS owner_display_name, COALESCE(owner_sso_user.quota, owner_oidc_user.quota, 0) AS owner_balance_quota, COALESCE((SELECT SUM(owner_gift.balance) FROM mozia_wallet_balances AS owner_gift WHERE owner_gift.user_id = COALESCE(owner_sso_user.id, owner_oidc_user.id, 0) AND owner_gift.source = 'gift'), 0) AS owner_gift_balance_quota, COALESCE((SELECT SUM(owner_paid.balance) FROM mozia_wallet_balances AS owner_paid WHERE owner_paid.user_id = COALESCE(owner_sso_user.id, owner_oidc_user.id, 0) AND owner_paid.source = 'paid'), 0) AS owner_paid_balance_quota, COALESCE(owner_sso_user.request_count, owner_oidc_user.request_count, 0) AS owner_request_count, COUNT(DISTINCT members.id) AS member_count").
+	selectFields := "r.id, r.name, r.brand_name, r.logo, r.favicon, r.icp_filing_number, r.public_security_filing_number, r.value_added_telecom_license, r.copyright_text, r.documentation_mode, r.documentation_url, r.api_base_url, r.feature_apps_disabled, r.feature_skills_disabled, r.feature_verification_disabled, r.feature_qoder_disabled, r.model_access, r.status, r.bank_transfer_enabled, r.bank_account_name, r.bank_account_number, r.bank_name, rd.host, COALESCE(r.matrix_host, '') AS matrix_host, owner.subject AS owner_subject, COALESCE(owner_sso_user.id, owner_oidc_user.id, 0) AS owner_user_id, COALESCE(owner_sso_user.username, owner_oidc_user.username, '') AS owner_username, COALESCE(owner_sso_user.display_name, owner_oidc_user.display_name, '') AS owner_display_name, COALESCE(owner_sso_user.quota, owner_oidc_user.quota, 0) AS owner_balance_quota, COALESCE((SELECT SUM(owner_gift.balance) FROM mozia_wallet_balances AS owner_gift WHERE owner_gift.user_id = COALESCE(owner_sso_user.id, owner_oidc_user.id, 0) AND owner_gift.source = 'gift'), 0) AS owner_gift_balance_quota, COALESCE((SELECT SUM(owner_paid.balance) FROM mozia_wallet_balances AS owner_paid WHERE owner_paid.user_id = COALESCE(owner_sso_user.id, owner_oidc_user.id, 0) AND owner_paid.source = 'paid'), 0) AS owner_paid_balance_quota, COALESCE(owner_sso_user.request_count, owner_oidc_user.request_count, 0) AS owner_request_count, COUNT(DISTINCT members.id) AS member_count"
+	groupFields := "r.id, r.name, r.brand_name, r.logo, r.favicon, r.icp_filing_number, r.public_security_filing_number, r.value_added_telecom_license, r.copyright_text, r.documentation_mode, r.documentation_url, r.api_base_url, r.feature_apps_disabled, r.feature_skills_disabled, r.feature_verification_disabled, r.feature_qoder_disabled, r.model_access, r.status, r.matrix_host, r.bank_transfer_enabled, r.bank_account_name, r.bank_account_number, r.bank_name, rd.host, owner.subject, owner_sso_user.id, owner_sso_user.username, owner_sso_user.display_name, owner_sso_user.quota, owner_sso_user.request_count, owner_oidc_user.id, owner_oidc_user.username, owner_oidc_user.display_name, owner_oidc_user.quota, owner_oidc_user.request_count"
+	hasAccounts := db.Migrator().HasTable(&ResellerAccount{})
+	if hasAccounts {
+		selectFields += ", COALESCE(ra.commercial_mode, 'wholesale') AS commercial_mode, COALESCE(ra.default_wholesale_official_discount_ppm, 1000000) AS default_wholesale_official_discount_ppm, COALESCE(ra.wholesale_balance_quota, 0) AS wholesale_balance_quota, COALESCE(ra.reserved_wholesale_quota, 0) AS reserved_wholesale_quota, COALESCE(ra.credit_limit_quota, 0) AS credit_limit_quota, COALESCE(ra.total_recharged_quota, 0) AS total_recharged_quota, COALESCE(ra.total_consumed_quota, 0) AS total_consumed_quota"
+		groupFields += ", ra.commercial_mode, ra.default_wholesale_official_discount_ppm, ra.wholesale_balance_quota, ra.reserved_wholesale_quota, ra.credit_limit_quota, ra.total_recharged_quota, ra.total_consumed_quota"
+	} else {
+		selectFields += ", 'wholesale' AS commercial_mode, 1000000 AS default_wholesale_official_discount_ppm, 0 AS wholesale_balance_quota, 0 AS reserved_wholesale_quota, 0 AS credit_limit_quota, 0 AS total_recharged_quota, 0 AS total_consumed_quota"
+	}
+	query := db.Table("resellers AS r").
+		Select(selectFields).
 		Joins("LEFT JOIN reseller_domains AS rd ON rd.reseller_id = r.id AND rd.verified = ? AND rd.status = ?", true, ResellerDomainStatusActive).
 		Joins("LEFT JOIN reseller_members AS owner ON owner.reseller_id = r.id AND owner.role = ? AND owner.status = ?", ResellerRoleOwner, ResellerMemberStatusActive).
-		Joins("LEFT JOIN user_ssos AS owner_sso ON owner_sso.sso_sub = owner.subject").
-		Joins("LEFT JOIN users AS owner_sso_user ON owner_sso_user.id = owner_sso.user_id AND owner_sso_user.deleted_at IS NULL").
+		Joins("LEFT JOIN users AS owner_sso_user ON owner_sso_user.id = (SELECT MIN(us.user_id) FROM user_ssos AS us WHERE us.sso_sub = owner.subject AND us.reseller_id = 0) AND owner_sso_user.deleted_at IS NULL").
 		Joins("LEFT JOIN users AS owner_oidc_user ON owner_oidc_user.id = (SELECT MIN(owner_candidate.id) FROM users AS owner_candidate WHERE owner_candidate.oidc_id = owner.subject AND owner_candidate.deleted_at IS NULL)").
-		Joins("LEFT JOIN reseller_members AS members ON members.reseller_id = r.id AND members.status = ?", ResellerMemberStatusActive).
-		Group("r.id, r.name, r.brand_name, r.logo, r.favicon, r.icp_filing_number, r.public_security_filing_number, r.value_added_telecom_license, r.copyright_text, r.documentation_mode, r.documentation_url, r.api_base_url, r.feature_apps_disabled, r.feature_skills_disabled, r.feature_verification_disabled, r.feature_qoder_disabled, r.model_access, r.status, r.matrix_host, r.bank_transfer_enabled, r.bank_account_name, r.bank_account_number, r.bank_name, rd.host, owner.subject, owner_sso_user.id, owner_sso_user.username, owner_sso_user.display_name, owner_sso_user.quota, owner_sso_user.request_count, owner_oidc_user.id, owner_oidc_user.username, owner_oidc_user.display_name, owner_oidc_user.quota, owner_oidc_user.request_count")
+		Joins("LEFT JOIN reseller_members AS members ON members.reseller_id = r.id AND members.status = ? AND members.role <> ?", ResellerMemberStatusActive, ResellerRoleSubagent)
+	if hasAccounts {
+		query = query.Joins("LEFT JOIN reseller_accounts AS ra ON ra.reseller_id = r.id")
+	}
+	return query.Group(groupFields)
 }
 
 func resellerCustomerRecordsQuery(db *gorm.DB, includeRemark bool) *gorm.DB {
@@ -1512,7 +1516,8 @@ func resellerCustomerRecordsQuery(db *gorm.DB, includeRemark bool) *gorm.DB {
 	if trueValue == "" {
 		trueValue, falseValue = "1", "0"
 	}
-	fields := "customers.id, customers.subject, customers.status, customers.created_at AS joined_at, customers.matrix_name, customers.phone, customers.profile_synced_at, customers.subagent_member_id, COALESCE(subagent.name, '') AS subagent_name, customers.subagent_assigned_at, COALESCE(customers.use_reseller_payment, " + falseValue + ") AS use_reseller_payment, COALESCE(customer_sso_user.id, customer_oidc_user.id, 0) AS user_id, COALESCE(customer_sso_user.username, customer_oidc_user.username, '') AS username, COALESCE(customer_sso_user.display_name, customer_oidc_user.display_name, '') AS display_name, CASE WHEN COALESCE(" + resellerUserGroupColumn("customer_sso_user") + ", " + resellerUserGroupColumn("customer_oidc_user") + ", '" + resellerCustomerDefaultGroup + "') = '" + resellerCustomerExtGroup + "' THEN " + trueValue + " ELSE " + falseValue + " END AS overseas_model_access, COALESCE(customer_sso_user.quota, customer_oidc_user.quota, 0) AS balance_quota, COALESCE((SELECT SUM(customer_gift.balance) FROM mozia_wallet_balances AS customer_gift WHERE customer_gift.user_id = COALESCE(customer_sso_user.id, customer_oidc_user.id, 0) AND customer_gift.source = 'gift'), 0) AS gift_balance_quota, COALESCE((SELECT SUM(customer_paid.balance) FROM mozia_wallet_balances AS customer_paid WHERE customer_paid.user_id = COALESCE(customer_sso_user.id, customer_oidc_user.id, 0) AND customer_paid.source = 'paid'), 0) AS paid_balance_quota, COALESCE(customer_sso_user.request_count, customer_oidc_user.request_count, 0) AS request_count"
+	resolvedUserID := "COALESCE(customer_direct_user.id, customer_sso_user.id, customer_oidc_user.id, 0)"
+	fields := "customers.id, customers.subject, customers.status, customers.created_at AS joined_at, customers.price_plan_id, customers.matrix_name, customers.phone, customers.profile_synced_at, COALESCE(customers.use_reseller_payment, " + falseValue + ") AS use_reseller_payment, " + resolvedUserID + " AS user_id, COALESCE(customer_direct_user.username, customer_sso_user.username, customer_oidc_user.username, '') AS username, COALESCE(customer_direct_user.display_name, customer_sso_user.display_name, customer_oidc_user.display_name, '') AS display_name, CASE WHEN COALESCE(" + resellerUserGroupColumn("customer_direct_user") + ", " + resellerUserGroupColumn("customer_sso_user") + ", " + resellerUserGroupColumn("customer_oidc_user") + ", '" + resellerCustomerDefaultGroup + "') = '" + resellerCustomerExtGroup + "' THEN " + trueValue + " ELSE " + falseValue + " END AS overseas_model_access, COALESCE(customer_direct_user.quota, customer_sso_user.quota, customer_oidc_user.quota, 0) AS balance_quota, COALESCE((SELECT SUM(customer_gift.balance) FROM mozia_wallet_balances AS customer_gift WHERE customer_gift.user_id = " + resolvedUserID + " AND customer_gift.source = 'gift'), 0) AS gift_balance_quota, COALESCE((SELECT SUM(customer_paid.balance) FROM mozia_wallet_balances AS customer_paid WHERE customer_paid.user_id = " + resolvedUserID + " AND customer_paid.source = 'paid'), 0) AS paid_balance_quota, COALESCE(customer_direct_user.request_count, customer_sso_user.request_count, customer_oidc_user.request_count, 0) AS request_count"
 	if includeRemark {
 		fields += ", customers.remark"
 	}
@@ -1521,10 +1526,9 @@ func resellerCustomerRecordsQuery(db *gorm.DB, includeRemark bool) *gorm.DB {
 
 func resellerCustomerLinkedUserQuery(db *gorm.DB) *gorm.DB {
 	return db.Table("reseller_customers AS customers").
-		Joins("LEFT JOIN reseller_members AS subagent ON subagent.id = customers.subagent_member_id AND subagent.reseller_id = customers.reseller_id").
-		Joins("LEFT JOIN user_ssos AS customer_sso ON customer_sso.sso_sub = customers.subject").
-		Joins("LEFT JOIN users AS customer_sso_user ON customer_sso_user.id = customer_sso.user_id AND customer_sso_user.deleted_at IS NULL").
-		Joins("LEFT JOIN users AS customer_oidc_user ON customer_oidc_user.id = (SELECT MIN(customer_candidate.id) FROM users AS customer_candidate WHERE customer_candidate.oidc_id = customers.subject AND customer_candidate.deleted_at IS NULL)")
+		Joins("LEFT JOIN users AS customer_direct_user ON customer_direct_user.id = customers.user_id AND customer_direct_user.deleted_at IS NULL").
+		Joins("LEFT JOIN users AS customer_sso_user ON customers.user_id = 0 AND customer_sso_user.id = (SELECT COALESCE(MAX(CASE WHEN us.reseller_id = customers.reseller_id THEN us.user_id END), MIN(CASE WHEN us.reseller_id = 0 THEN us.user_id END)) FROM user_ssos AS us WHERE us.sso_sub = customers.subject) AND customer_sso_user.deleted_at IS NULL").
+		Joins("LEFT JOIN users AS customer_oidc_user ON customers.user_id = 0 AND customer_oidc_user.id = (SELECT MIN(customer_candidate.id) FROM users AS customer_candidate WHERE customer_candidate.oidc_id = customers.subject AND customer_candidate.deleted_at IS NULL)")
 }
 
 func resellerUserGroupColumn(alias string) string {
@@ -1548,6 +1552,10 @@ func validResellerCustomerText(value string, maxRunes int) bool {
 }
 
 func resellerBalanceAmount(quota int) float64 {
+	return resellerBalanceAmount64(int64(quota))
+}
+
+func resellerBalanceAmount64(quota int64) float64 {
 	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
 		return float64(quota)
 	}
@@ -1557,10 +1565,30 @@ func resellerBalanceAmount(quota int) float64 {
 	return float64(quota) / common.QuotaPerUnit * operation_setting.GetUsdToCurrencyRate(operation_setting.USDExchangeRate)
 }
 
+func resellerDisplayType() string {
+	return operation_setting.GetQuotaDisplayType()
+}
+
+func resellerCurrencySymbol() string {
+	return operation_setting.GetCurrencySymbol()
+}
+
 func setResellerAdminBalanceDisplay(record *ResellerAdminRecord) {
 	if record.Host == "" {
 		record.Host = configuredResellerSharedHost()
 	}
+	if record.CommercialMode == "" {
+		record.CommercialMode = ResellerCommercialModeWholesale
+	}
+	if record.DefaultWholesaleDiscountPP <= 0 {
+		record.DefaultWholesaleDiscountPP = ResellerDefaultMultiplierPPM
+	}
+	record.DefaultWholesaleDiscount = FormatResellerMultiplier(record.DefaultWholesaleDiscountPP)
+	record.AvailableWholesaleQuota = record.WholesaleBalanceQuota + record.CreditLimitQuota - record.ReservedWholesaleQuota
+	record.WholesaleBalance = resellerBalanceAmount64(record.WholesaleBalanceQuota)
+	record.ReservedWholesaleBalance = resellerBalanceAmount64(record.ReservedWholesaleQuota)
+	record.CreditLimit = resellerBalanceAmount64(record.CreditLimitQuota)
+	record.AvailableWholesaleBalance = resellerBalanceAmount64(record.AvailableWholesaleQuota)
 	record.OwnerBalance = resellerBalanceAmount(record.OwnerBalanceQuota)
 	record.OwnerGiftBalance = resellerBalanceAmount(record.OwnerGiftBalanceQuota)
 	record.OwnerPaidBalance = resellerBalanceAmount(record.OwnerPaidBalanceQuota)
@@ -1625,7 +1653,6 @@ func resellerInvitationRecordFromModel(invitation ResellerInvitation, now int64)
 	return ResellerInvitationRecord{
 		Id:                invitation.Id,
 		CreatedBySubject:  invitation.CreatedBySubject,
-		SubagentMemberId:  invitation.SubagentMemberId,
 		ExpiresAt:         invitation.ExpiresAt,
 		RevokedAt:         invitation.RevokedAt,
 		ConsumedAt:        invitation.ConsumedAt,
@@ -1653,13 +1680,9 @@ func resellerInvitationStateError(invitation *ResellerInvitation, now int64) err
 	}
 }
 
-func getResellerInvitationByID(tx *gorm.DB, resellerId int, invitationId int, subagentMemberId *int) (*ResellerInvitation, error) {
+func getResellerInvitationByID(tx *gorm.DB, resellerId int, invitationId int) (*ResellerInvitation, error) {
 	var invitation ResellerInvitation
-	query := tx.Where("id = ? AND reseller_id = ?", invitationId, resellerId)
-	if subagentMemberId != nil {
-		query = query.Where("subagent_member_id = ?", *subagentMemberId)
-	}
-	if err := query.Take(&invitation).Error; err != nil {
+	if err := tx.Where("id = ? AND reseller_id = ?", invitationId, resellerId).Take(&invitation).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrResellerInvitationNotFound
 		}

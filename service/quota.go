@@ -203,6 +203,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	if tieredOk {
 		quota = tieredQuota
 	}
+	CaptureResellerBillingUsage(relayInfo, usage)
 	customerQuota, customerQuotaErr := CustomerQuotaForBase(relayInfo, quota)
 	if customerQuotaErr != nil {
 		logger.LogError(ctx, "error calculating reseller customer quota: "+customerQuotaErr.Error())
@@ -239,7 +240,6 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, quota)
 	}
 
-	CaptureResellerBillingUsage(relayInfo, usage)
 	if err := SettleBilling(ctx, relayInfo, quota); err != nil {
 		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
 		metrics.RecordBillingError("settle", "db_or_internal_error")
@@ -350,6 +350,7 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 	if tieredOk {
 		quota = tieredQuota
 	}
+	CaptureResellerBillingUsage(relayInfo, usage)
 	customerQuota, customerQuotaErr := CustomerQuotaForBase(relayInfo, quota)
 	if customerQuotaErr != nil {
 		logger.LogError(ctx, "error calculating reseller customer quota: "+customerQuotaErr.Error())
@@ -386,7 +387,6 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, quota)
 	}
 
-	CaptureResellerBillingUsage(relayInfo, usage)
 	if err := SettleBilling(ctx, relayInfo, quota); err != nil {
 		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
 		metrics.RecordBillingError("settle", "db_or_internal_error")

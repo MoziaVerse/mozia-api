@@ -94,6 +94,7 @@ func UpdateResellerModelAccess(id int, policy ResellerModelAccess) (*ResellerMod
 	if err := DB.Model(&reseller).Update("model_access", policy).Error; err != nil {
 		return nil, err
 	}
+	TriggerResellerRuntimeSync()
 	return &policy, nil
 }
 
@@ -103,16 +104,39 @@ func GetUserResellerModelAccess(userId int) (ResellerModelAccess, error) {
 	if userId <= 0 {
 		return policy, nil
 	}
+	snap, err := GetResellerRuntimeSnapshot()
+	if err != nil {
+		return policy, err
+	}
+	if snap != nil {
+		matches := snap.CustomersByUser[userId]
+		if len(matches) > 1 {
+			return policy, ErrResellerBillingIdentityConflict
+		}
+		if len(matches) == 1 {
+			match := matches[0]
+			tenant := snap.TenantsByID[match.ResellerId]
+			if tenant == nil {
+				return policy, nil
+			}
+			if tenant.Reseller.ModelAccess.Restricted && (match.CustomerStatus != ResellerCustomerStatusActive || match.ResellerStatus != ResellerStatusActive) {
+				return ResellerModelAccess{Restricted: true, Models: []string{}}, nil
+			}
+			return tenant.Reseller.ModelAccess, nil
+		}
+		if !snap.hasUnlinkedCustomers {
+			return policy, nil
+		}
+	}
 	var records []struct {
 		ModelAccess    ResellerModelAccess `gorm:"type:text"`
 		CustomerStatus string
 		ResellerStatus string
 	}
-	// ponytail: read the authority on each request; add shared cache invalidation only if measured load warrants it.
-	err := DB.Table("reseller_customers AS rc").
+	err = DB.Table("reseller_customers AS rc").
 		Select("r.model_access, rc.status AS customer_status, r.status AS reseller_status").
 		Joins("JOIN resellers AS r ON r.id = rc.reseller_id").
-		Where("rc.subject IN (SELECT sso_sub FROM user_ssos WHERE user_id = ?) OR rc.subject IN (SELECT oidc_id FROM users WHERE id = ? AND oidc_id <> '')", userId, userId).
+		Where("rc.user_id = ? OR (rc.user_id = 0 AND rc.subject IN (SELECT sso_sub FROM user_ssos WHERE user_id = ? AND reseller_id IN (0, rc.reseller_id))) OR (rc.user_id = 0 AND rc.subject IN (SELECT oidc_id FROM users WHERE id = ? AND oidc_id <> ''))", userId, userId, userId).
 		Limit(2).Scan(&records).Error
 	if err != nil {
 		if sqlDB, dbErr := DB.DB(); dbErr == nil && sqlDB.Ping() == nil && !DB.Migrator().HasTable(&ResellerCustomer{}) {

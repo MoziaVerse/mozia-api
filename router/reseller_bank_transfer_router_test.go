@@ -24,14 +24,9 @@ func TestResellerBankTransferContract(t *testing.T) {
 	subagent := model.ResellerMember{ResellerId: reseller.Id, Subject: "bank-subagent", Role: model.ResellerRoleSubagent, Status: model.ResellerMemberStatusActive, CanManageCustomerPayment: true}
 	require.NoError(t, db.Create(&subagent).Error)
 
+	// Subagent role is retired and cannot resolve a reseller management context.
 	contextRecorder := request(http.MethodPost, "/api/internal/v1/reseller/context", `{"subject":"bank-subagent","host":"bank.example.com"}`, "matrix-reseller-test-token", "bank-subagent-context-disabled_123", nil)
-	contextResponse := decodeM2Envelope(t, contextRecorder)
-	var contextData resellerM2Profile
-	require.NoError(t, common.Unmarshal(contextResponse.RawData, &contextData))
-	assert.NotContains(t, contextData.Permissions, "reseller:customer_payment:write")
-
-	capabilities := request(http.MethodPatch, fmt.Sprintf("/api/internal/v1/reseller/management/members/subagents/%d/capabilities", subagent.Id), `{"can_manage_pricing":false,"can_create_invitations":false,"can_manage_customer_access":false,"can_manage_customer_payment":true}`, "matrix-reseller-management-test-token", "bank-subagent-capability-disabled_123", headers("bank-owner"))
-	require.Equal(t, http.StatusForbidden, capabilities.Code)
+	require.Equal(t, http.StatusNotFound, contextRecorder.Code)
 
 	for _, subject := range []string{"bank-owner", "bank-admin", "bank-viewer"} {
 		recorder := request(http.MethodPut, "/api/internal/v1/reseller/management/payment/bank-transfer", `{"account_name":"A","account_number":"1","bank_name":"B"}`, "matrix-reseller-management-test-token", "bank-disabled_123", headers(subject))

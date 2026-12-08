@@ -14,6 +14,8 @@ import (
 type Redemption struct {
 	Id           int            `json:"id"`
 	UserId       int            `json:"user_id"`
+	ResellerId   int            `json:"reseller_id" gorm:"type:int;not null;default:0;index"`
+	WalletSource string         `json:"wallet_source" gorm:"type:varchar(32);not null;default:''"`
 	Key          string         `json:"key" gorm:"type:char(32);uniqueIndex"`
 	Status       int            `json:"status" gorm:"default:1"`
 	Name         string         `json:"name" gorm:"index"`
@@ -38,15 +40,15 @@ func GetAllRedemptions(startIdx int, num int) (redemptions []*Redemption, total 
 		}
 	}()
 
-	// 获取总数
-	err = tx.Model(&Redemption{}).Count(&total).Error
+	// 获取总数（平台兑换码列表仅展示 reseller_id = 0 的直营兑换码）
+	err = tx.Model(&Redemption{}).Where("reseller_id = 0").Count(&total).Error
 	if err != nil {
 		tx.Rollback()
 		return nil, 0, err
 	}
 
 	// 获取分页数据
-	err = tx.Order("id desc").Limit(num).Offset(startIdx).Find(&redemptions).Error
+	err = tx.Where("reseller_id = 0").Order("id desc").Limit(num).Offset(startIdx).Find(&redemptions).Error
 	if err != nil {
 		tx.Rollback()
 		return nil, 0, err
@@ -71,7 +73,7 @@ func SearchRedemptions(keyword string, status string, startIdx int, num int) (re
 		}
 	}()
 
-	query := tx.Model(&Redemption{})
+	query := tx.Model(&Redemption{}).Where("reseller_id = 0")
 
 	if keyword != "" {
 		if id, err := strconv.Atoi(keyword); err == nil {
@@ -159,6 +161,13 @@ func Redeem(key string, userId int) (quota int, err error) {
 		if redemption.ExpiredTime != 0 && redemption.ExpiredTime < common.GetTimestamp() {
 			return errors.New("redemption code expired")
 		}
+		userResellerId, tenantErr := resolveUserTenantResellerIdTx(tx, userId)
+		if tenantErr != nil {
+			return tenantErr
+		}
+		if redemption.ResellerId != userResellerId {
+			return errors.New("redemption code tenant mismatch")
+		}
 		// Compare-and-swap on status: only the transaction that flips
 		// enabled -> used may credit quota, so a concurrent redeem of the
 		// same code loses here even without a row lock (e.g. on SQLite).
@@ -175,12 +184,16 @@ func Redeem(key string, userId int) (quota int, err error) {
 		if result.RowsAffected == 0 {
 			return errors.New("redemption code already used")
 		}
+		walletSource := MoziaWalletSourcePaid
+		if redemption.WalletSource == MoziaWalletSourceGift {
+			walletSource = MoziaWalletSourceGift
+		}
 		if err := creditTopUpQuota(tx, userId, redemption.Quota, nil); err != nil {
 			return err
 		}
 		_, err = grantMoziaWalletQuotaTx(tx, MoziaWalletGrantInput{
 			UserId:        userId,
-			Source:        MoziaWalletSourcePaid,
+			Source:        walletSource,
 			Amount:        redemption.Quota,
 			EventType:     MoziaWalletEventRedeem,
 			ReferenceType: "redemption",
@@ -247,7 +260,7 @@ func DeleteRedemptionById(id int) (err error) {
 
 func DeleteInvalidRedemptions() (int64, error) {
 	now := common.GetTimestamp()
-	result := DB.Where("status IN ? OR (status = ? AND expired_time != 0 AND expired_time < ?)", []int{common.RedemptionCodeStatusUsed, common.RedemptionCodeStatusDisabled}, common.RedemptionCodeStatusEnabled, now).Delete(&Redemption{})
+	result := DB.Where("reseller_id = 0 AND (status IN ? OR (status = ? AND expired_time != 0 AND expired_time < ?))", []int{common.RedemptionCodeStatusUsed, common.RedemptionCodeStatusDisabled}, common.RedemptionCodeStatusEnabled, now).Delete(&Redemption{})
 	return result.RowsAffected, result.Error
 }
 

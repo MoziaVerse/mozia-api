@@ -107,6 +107,7 @@ func ClaimHduResellerIdentity(subject string, matrixName string, phone string) (
 	}
 
 	var record *ResellerVerifiedIdentityClaimRecord
+	var mutated bool
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var route ResellerIdentityRoute
 		if err := tx.Where("provider_key = ? AND status = ?", ResellerIdentityProviderHduCAS, ResellerIdentityRouteStatusActive).Take(&route).Error; err != nil {
@@ -126,25 +127,30 @@ func ClaimHduResellerIdentity(subject string, matrixName string, phone string) (
 		}
 
 		now := common.GetTimestamp()
-		customer := ResellerCustomer{
-			ResellerId:      route.ResellerId,
-			Subject:         subject,
-			MatrixName:      matrixName,
-			Phone:           phone,
-			ProfileSyncedAt: now,
-			Status:          ResellerCustomerStatusActive,
-		}
-		created := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&customer)
-		if created.Error != nil {
-			return created.Error
-		}
-		if created.RowsAffected == 1 {
-			record = &ResellerVerifiedIdentityClaimRecord{Status: ResellerVerifiedIdentityClaimAssigned, ResellerId: &route.ResellerId, CustomerId: &customer.Id}
-			return nil
-		}
-
 		var existing ResellerCustomer
-		if err := tx.Select("id", "reseller_id").Where("subject = ?", subject).Take(&existing).Error; err != nil {
+		err := tx.Select("id", "reseller_id").Where("subject = ?", subject).Order("id ASC").First(&existing).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			customer := ResellerCustomer{
+				ResellerId:      route.ResellerId,
+				Subject:         subject,
+				MatrixName:      matrixName,
+				Phone:           phone,
+				ProfileSyncedAt: now,
+				Status:          ResellerCustomerStatusActive,
+			}
+			if cErr := tx.Create(&customer).Error; cErr != nil {
+				if !isResellerUniqueConstraintError(cErr) {
+					return cErr
+				}
+				if fErr := tx.Select("id", "reseller_id").Where("subject = ?", subject).Order("id ASC").First(&existing).Error; fErr != nil {
+					return fErr
+				}
+			} else {
+				mutated = true
+				record = &ResellerVerifiedIdentityClaimRecord{Status: ResellerVerifiedIdentityClaimAssigned, ResellerId: &route.ResellerId, CustomerId: &customer.Id}
+				return nil
+			}
+		} else if err != nil {
 			return err
 		}
 		if existing.ResellerId == route.ResellerId {
@@ -173,6 +179,9 @@ func ClaimHduResellerIdentity(subject string, matrixName string, phone string) (
 		record = &ResellerVerifiedIdentityClaimRecord{Status: ResellerVerifiedIdentityClaimOwnedByOther, ResellerId: &route.ResellerId, CustomerId: &existing.Id, ConflictId: &conflict.Id}
 		return nil
 	})
+	if err == nil && mutated {
+		TriggerResellerRuntimeSync()
+	}
 	return record, err
 }
 
@@ -226,5 +235,8 @@ func ResolveResellerAssignmentConflict(id int, action string, actorSubject strin
 		result = conflict
 		return nil
 	})
+	if err == nil {
+		TriggerResellerRuntimeSync()
+	}
 	return &result, err
 }

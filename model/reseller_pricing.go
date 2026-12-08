@@ -10,7 +10,6 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 const (
@@ -66,39 +65,45 @@ type ResellerPriceRuleRecord struct {
 }
 
 type CreateResellerPriceRuleParams struct {
-	ResellerId               int
-	Kind                     string
-	ModelName                string
-	CustomerId               int
-	MultiplierPPM            int64
-	ExpectedVersion          *int
-	Enabled                  bool
-	EffectiveAt              int64
-	CreatedBy                string
-	RequiredSubagentMemberId *int
+	ResellerId      int
+	Kind            string
+	ModelName       string
+	CustomerId      int
+	MultiplierPPM   int64
+	ExpectedVersion *int
+	Enabled         bool
+	EffectiveAt     int64
+	CreatedBy       string
 }
 
 type ResellerEffectivePrice struct {
 	RuleId        int64
 	RuleVersion   int
+	PricePlanId   int64
+	Mode          string
 	MultiplierPPM int64
+	CustomExpr    string
+	Currency      string
 	Source        string
 }
 
 type ResellerBillingCustomer struct {
-	ResellerId int
-	CustomerId int
-	UserId     int
+	ResellerId  int
+	CustomerId  int
+	UserId      int
+	PricePlanId int64
 }
 
 // ResellerRequestSettlement is the main-database financial snapshot. All rule
-// identifiers and multipliers are frozen before customer funds are reserved.
+// identifiers, price plan references, structured token counters, and multipliers
+// are persisted alongside the wholesale & customer retail quotas.
 type ResellerRequestSettlement struct {
 	Id                      int64  `json:"id" gorm:"primaryKey;autoIncrement"`
 	RequestId               string `json:"request_id" gorm:"type:varchar(64);not null;uniqueIndex"`
-	ResellerId              int    `json:"reseller_id" gorm:"not null;index"`
+	ResellerId              int    `json:"reseller_id" gorm:"not null;index:idx_reseller_settlement_query,priority:1"`
 	CustomerId              int    `json:"customer_id" gorm:"not null;index"`
 	UserId                  int    `json:"user_id" gorm:"not null;index"`
+	PricePlanId             int64  `json:"price_plan_id" gorm:"type:bigint;not null;default:0"`
 	ModelName               string `json:"model_name" gorm:"type:varchar(191);not null;index"`
 	WholesaleRuleId         int64  `json:"wholesale_rule_id" gorm:"type:bigint;not null"`
 	WholesaleRuleVersion    int    `json:"wholesale_rule_version" gorm:"not null"`
@@ -112,12 +117,45 @@ type ResellerRequestSettlement struct {
 	ActualBaseQuota         int64  `json:"actual_base_quota" gorm:"type:bigint;not null"`
 	ActualCustomerQuota     int64  `json:"actual_customer_quota" gorm:"type:bigint;not null"`
 	ActualWholesaleQuota    int64  `json:"actual_wholesale_quota" gorm:"type:bigint;not null"`
+	UpstreamCostQuota       int64  `json:"upstream_cost_quota" gorm:"type:bigint;not null;default:0"`
+	PromptTokens            int64  `json:"prompt_tokens" gorm:"type:bigint;not null;default:0"`
+	CompletionTokens        int64  `json:"completion_tokens" gorm:"type:bigint;not null;default:0"`
+	CachedTokens            int64  `json:"cached_tokens" gorm:"type:bigint;not null;default:0"`
+	TotalTokens             int64  `json:"total_tokens" gorm:"type:bigint;not null;default:0"`
+	FundingSource           string `json:"funding_source,omitempty" gorm:"type:varchar(32);not null;default:''"`
 	UsageJSON               string `json:"usage_json,omitempty" gorm:"type:text;not null"`
-	Status                  string `json:"status" gorm:"type:varchar(16);not null;index"`
-	CreatedAt               int64  `json:"created_at" gorm:"autoCreateTime;column:created_at"`
+	Status                  string `json:"status" gorm:"type:varchar(16);not null;index:idx_reseller_settlement_query,priority:2"`
+	CreatedAt               int64  `json:"created_at" gorm:"autoCreateTime;column:created_at;index:idx_reseller_settlement_query,priority:3"`
 	UpdatedAt               int64  `json:"updated_at" gorm:"autoUpdateTime;column:updated_at"`
 	SettledAt               int64  `json:"settled_at" gorm:"type:bigint;not null"`
 	RefundedAt              int64  `json:"refunded_at" gorm:"type:bigint;not null"`
+}
+
+func (s *ResellerRequestSettlement) BeforeCreate(*gorm.DB) error {
+	if s.PromptTokens == 0 && s.CompletionTokens == 0 && s.TotalTokens == 0 && strings.TrimSpace(s.UsageJSON) != "" {
+		s.PromptTokens, s.CompletionTokens, s.CachedTokens, s.TotalTokens = parseResellerUsageTokenDetails(s.UsageJSON)
+	}
+	return nil
+}
+
+func (s *ResellerRequestSettlement) AfterCreate(tx *gorm.DB) error {
+	if s.Status != ResellerSettlementStatusSettled {
+		return nil
+	}
+	return adjustResellerUsageDailyTx(tx, resellerUsageDailyDelta{
+		ResellerId:        s.ResellerId,
+		CustomerId:        s.CustomerId,
+		ModelName:         s.ModelName,
+		Timestamp:         s.CreatedAt,
+		RequestCountDelta: 1,
+		PromptTokensDelta: s.PromptTokens,
+		CompletionDelta:   s.CompletionTokens,
+		CachedTokensDelta: s.CachedTokens,
+		TotalTokensDelta:  s.TotalTokens,
+		CustomerDelta:     s.ActualCustomerQuota,
+		WholesaleDelta:    s.ActualWholesaleQuota,
+		UpstreamCostDelta: s.UpstreamCostQuota,
+	})
 }
 
 func ParseResellerMultiplier(value string) (int64, error) {
@@ -125,29 +163,28 @@ func ParseResellerMultiplier(value string) (int64, error) {
 	if value == "" || strings.HasPrefix(value, "+") || strings.HasPrefix(value, "-") || strings.Count(value, ".") > 1 {
 		return 0, ErrInvalidResellerPriceRule
 	}
-	parts := strings.SplitN(value, ".", 2)
-	if parts[0] == "" {
+	wholePart, fracPart, hasDot := strings.Cut(value, ".")
+	if wholePart == "" || (hasDot && fracPart == "") {
 		return 0, ErrInvalidResellerPriceRule
 	}
-	for _, part := range parts {
-		for _, character := range part {
-			if character < '0' || character > '9' {
-				return 0, ErrInvalidResellerPriceRule
-			}
+	for _, character := range wholePart {
+		if character < '0' || character > '9' {
+			return 0, ErrInvalidResellerPriceRule
 		}
 	}
-	if len(parts) == 2 && parts[1] == "" {
-		return 0, ErrInvalidResellerPriceRule
+	for _, character := range fracPart {
+		if character < '0' || character > '9' {
+			return 0, ErrInvalidResellerPriceRule
+		}
 	}
 
 	whole := new(big.Int)
-	if _, ok := whole.SetString(parts[0], 10); !ok {
+	if _, ok := whole.SetString(wholePart, 10); !ok {
 		return 0, ErrInvalidResellerPriceRule
 	}
 	ppm := new(big.Int).Mul(whole, big.NewInt(ResellerDefaultMultiplierPPM))
-	if len(parts) == 2 {
-		fraction := parts[1]
-		kept := fraction
+	if hasDot {
+		kept := fracPart
 		if len(kept) > 6 {
 			kept = kept[:6]
 		}
@@ -157,7 +194,7 @@ func ParseResellerMultiplier(value string) (int64, error) {
 			return 0, ErrInvalidResellerPriceRule
 		}
 		ppm.Add(ppm, big.NewInt(fractionPPM))
-		if len(fraction) > 6 && fraction[6] >= '5' {
+		if len(fracPart) > 6 && fracPart[6] >= '5' {
 			ppm.Add(ppm, big.NewInt(1))
 		}
 	}
@@ -222,9 +259,6 @@ func CreateResellerPriceRule(params CreateResellerPriceRuleParams) (*ResellerPri
 	if params.ExpectedVersion != nil && *params.ExpectedVersion < 0 {
 		return nil, ErrInvalidResellerPriceRule
 	}
-	if params.RequiredSubagentMemberId != nil && (params.Kind != ResellerPriceRuleKindRetail || params.CustomerId < 1 || *params.RequiredSubagentMemberId < 1) {
-		return nil, ErrInvalidResellerPriceRule
-	}
 	if params.EffectiveAt <= 0 {
 		params.EffectiveAt = common.GetTimestamp()
 	}
@@ -232,10 +266,7 @@ func CreateResellerPriceRule(params CreateResellerPriceRuleParams) (*ResellerPri
 	var created ResellerPriceRule
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var reseller Reseller
-		// Serialize every pricing write for a reseller. Without this lock, a
-		// concurrent retail decrease and wholesale increase can both validate
-		// against stale counterparts and commit a negative-margin configuration.
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").Where("id = ?", params.ResellerId).Take(&reseller).Error; err != nil {
+		if err := lockForUpdate(tx).Select("id").Where("id = ?", params.ResellerId).Take(&reseller).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrResellerNotFound
 			}
@@ -243,12 +274,8 @@ func CreateResellerPriceRule(params CreateResellerPriceRuleParams) (*ResellerPri
 		}
 		if params.CustomerId > 0 {
 			var count int64
-			customerQuery := tx.Model(&ResellerCustomer{}).
-				Where("id = ? AND reseller_id = ?", params.CustomerId, params.ResellerId)
-			if params.RequiredSubagentMemberId != nil {
-				customerQuery = customerQuery.Where("subagent_member_id = ?", *params.RequiredSubagentMemberId)
-			}
-			if err := customerQuery.
+			if err := tx.Model(&ResellerCustomer{}).
+				Where("id = ? AND reseller_id = ?", params.CustomerId, params.ResellerId).
 				Count(&count).Error; err != nil {
 				return err
 			}
@@ -283,18 +310,53 @@ func CreateResellerPriceRule(params CreateResellerPriceRuleParams) (*ResellerPri
 			EffectiveAt: params.EffectiveAt, CreatedBy: params.CreatedBy,
 		}
 		if err := tx.Create(&created).Error; err != nil {
-			// PostgreSQL aborts the transaction after a unique violation, so do not
-			// issue a diagnostic query here. Classify the driver error directly.
 			if isResellerUniqueConstraintError(err) {
 				return ErrResellerPriceRuleVersionConflict
 			}
 			return err
+		}
+
+		// Keep default retail price plan item synchronized when reseller-level retail rule is written.
+		if params.Kind == ResellerPriceRuleKindRetail && params.CustomerId == 0 && tx.Migrator().HasTable(&ResellerPricePlan{}) && tx.Migrator().HasTable(&ResellerPricePlanItem{}) {
+			var defaultPlan ResellerPricePlan
+			if pErr := tx.Where("reseller_id = ? AND is_default = ?", params.ResellerId, true).First(&defaultPlan).Error; pErr == nil {
+				if params.Enabled {
+					var existingItem ResellerPricePlanItem
+					iErr := tx.Where("price_plan_id = ? AND model_name = ?", defaultPlan.Id, params.ModelName).Take(&existingItem).Error
+					if errors.Is(iErr, gorm.ErrRecordNotFound) {
+						item := ResellerPricePlanItem{
+							PricePlanId: defaultPlan.Id,
+							ResellerId:  params.ResellerId,
+							ModelName:   params.ModelName,
+							Mode:        ResellerPriceModeOfficialDiscount,
+							FactorPPM:   params.MultiplierPPM,
+							Currency:    "CNY",
+						}
+						if err := tx.Create(&item).Error; err != nil {
+							return err
+						}
+					} else if iErr == nil {
+						if err := tx.Model(&existingItem).Updates(map[string]any{
+							"mode":        ResellerPriceModeOfficialDiscount,
+							"factor_ppm":  params.MultiplierPPM,
+							"custom_expr": "",
+						}).Error; err != nil {
+							return err
+						}
+					}
+				} else {
+					if err := tx.Where("price_plan_id = ? AND model_name = ?", defaultPlan.Id, params.ModelName).Delete(&ResellerPricePlanItem{}).Error; err != nil {
+						return err
+					}
+				}
+			}
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
+	TriggerResellerRuntimeSync()
 	return &created, nil
 }
 
@@ -340,33 +402,6 @@ func listResellerPriceRules(resellerId int, customerId *int, at *int64) ([]Resel
 	return latestResellerPriceRuleRecords(rules), nil
 }
 
-func ListResellerSubagentPriceRules(resellerId int, memberId int, customerId *int) ([]ResellerPriceRuleRecord, error) {
-	if resellerId < 1 || memberId < 1 || customerId != nil && *customerId < 1 {
-		return nil, ErrInvalidResellerPriceRule
-	}
-	assignedCustomerIds := make([]int, 0)
-	query := DB.Model(&ResellerCustomer{}).
-		Where("reseller_id = ? AND subagent_member_id = ?", resellerId, memberId)
-	if customerId != nil {
-		query = query.Where("id = ?", *customerId)
-	}
-	if err := query.Pluck("id", &assignedCustomerIds).Error; err != nil {
-		return nil, err
-	}
-	if customerId != nil && len(assignedCustomerIds) == 0 {
-		return nil, ErrResellerCustomerNotFound
-	}
-	retailCustomerIds := append([]int{0}, assignedCustomerIds...)
-	var rules []ResellerPriceRule
-	if err := DB.Where("reseller_id = ? AND (kind = ? OR (kind = ? AND customer_id IN ?))",
-		resellerId, ResellerPriceRuleKindWholesale, ResellerPriceRuleKindRetail, retailCustomerIds).
-		Order("kind ASC").Order("model_name ASC").Order("customer_id ASC").
-		Order("version DESC").Order("id DESC").Find(&rules).Error; err != nil {
-		return nil, err
-	}
-	return latestResellerPriceRuleRecords(rules), nil
-}
-
 func latestResellerPriceRuleRecords(rules []ResellerPriceRule) []ResellerPriceRuleRecord {
 	records := make([]ResellerPriceRuleRecord, 0, len(rules))
 	seen := make(map[string]struct{}, len(rules))
@@ -385,16 +420,45 @@ func ResolveResellerBillingCustomer(userId int) (*ResellerBillingCustomer, error
 	if userId < 1 {
 		return nil, nil
 	}
+	snap, err := GetResellerRuntimeSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	if snap != nil {
+		allMatches := snap.CustomersByUser[userId]
+		activeMatches := make([]resellerCachedCustomer, 0, len(allMatches))
+		for _, m := range allMatches {
+			if m.CustomerStatus == ResellerCustomerStatusActive && m.ResellerStatus == ResellerStatusActive {
+				activeMatches = append(activeMatches, m)
+			}
+		}
+		if len(activeMatches) > 1 {
+			return nil, ErrResellerBillingIdentityConflict
+		}
+		if len(activeMatches) == 1 {
+			m := activeMatches[0]
+			return &ResellerBillingCustomer{
+				ResellerId:  m.ResellerId,
+				CustomerId:  m.CustomerId,
+				UserId:      userId,
+				PricePlanId: m.PricePlanId,
+			}, nil
+		}
+		if !snap.hasUnlinkedCustomers {
+			return nil, nil
+		}
+	}
+
 	var matches []ResellerBillingCustomer
-	err := DB.Table("reseller_customers AS customers").
-		Select("customers.reseller_id, customers.id AS customer_id, user_ssos.user_id").
-		Joins("JOIN user_ssos ON user_ssos.sso_sub = customers.subject AND user_ssos.user_id = ?", userId).
+	err = DB.Table("reseller_customers AS customers").
+		Select("customers.reseller_id, customers.id AS customer_id, ? AS user_id, customers.price_plan_id", userId).
 		Joins("JOIN resellers ON resellers.id = customers.reseller_id AND resellers.status = ?", ResellerStatusActive).
-		Where("customers.status = ?", ResellerCustomerStatusActive).
+		Where("customers.status = ? AND (customers.user_id = ? OR (customers.user_id = 0 AND customers.subject IN (SELECT sso_sub FROM user_ssos WHERE user_id = ? AND reseller_id IN (0, customers.reseller_id))) OR (customers.user_id = 0 AND customers.subject IN (SELECT oidc_id FROM users WHERE id = ? AND oidc_id <> '')))",
+			ResellerCustomerStatusActive, userId, userId, userId).
 		Order("customers.id ASC").Limit(2).Scan(&matches).Error
 	if err != nil {
 		if sqlDB, dbErr := DB.DB(); dbErr == nil && sqlDB.Ping() == nil &&
-			(!DB.Migrator().HasTable(&ResellerCustomer{}) || !DB.Migrator().HasTable(&UserSSO{}) || !DB.Migrator().HasTable(&Reseller{})) {
+			(!DB.Migrator().HasTable(&ResellerCustomer{}) || !DB.Migrator().HasTable(&Reseller{})) {
 			return nil, nil
 		}
 		return nil, err
@@ -405,6 +469,7 @@ func ResolveResellerBillingCustomer(userId int) (*ResellerBillingCustomer, error
 	if len(matches) > 1 {
 		return nil, ErrResellerBillingIdentityConflict
 	}
+	matches[0].UserId = userId
 	return &matches[0], nil
 }
 
@@ -425,11 +490,10 @@ func effectiveResellerPriceRuleOn(db *gorm.DB, resellerId int, kind string, mode
 	return &rule, nil
 }
 
-func effectiveResellerPriceRule(resellerId int, kind string, modelName string, customerId int, now int64) (*ResellerPriceRule, error) {
-	return effectiveResellerPriceRuleOn(DB, resellerId, kind, modelName, customerId, now)
-}
-
 func effectiveResellerMultiplierOn(db *gorm.DB, resellerId int, kind string, modelName string, customerId int, now int64) (int64, error) {
+	if kind == ResellerPriceRuleKindWholesale {
+		return resolveEffectiveWholesaleMultiplierTx(db, resellerId, modelName, now)
+	}
 	rule, err := effectiveResellerPriceRuleOn(db, resellerId, kind, modelName, customerId, now)
 	if err != nil {
 		return 0, err
@@ -456,9 +520,40 @@ func validateResellerPriceMargin(tx *gorm.DB, params CreateResellerPriceRulePara
 	if err != nil {
 		return err
 	}
+	if tx.Migrator().HasTable(&ResellerPricePlan{}) {
+		var defaultPlan ResellerPricePlan
+		if pErr := tx.Where("reseller_id = ? AND is_default = ? AND enabled = ?", params.ResellerId, true, true).First(&defaultPlan).Error; pErr == nil {
+			var planItem ResellerPricePlanItem
+			if tx.Migrator().HasTable(&ResellerPricePlanItem{}) &&
+				tx.Where("price_plan_id = ? AND model_name = ?", defaultPlan.Id, params.ModelName).First(&planItem).Error == nil {
+				switch planItem.Mode {
+				case ResellerPriceModeOfficialDiscount:
+					defaultRetail = planItem.FactorPPM
+				case ResellerPriceModeWholesaleMarkup, ResellerPriceModeCustomExpr:
+					defaultRetail = params.MultiplierPPM
+				}
+			} else if defaultPlan.DefaultMode == ResellerPriceModeWholesaleMarkup {
+				defaultRetail = params.MultiplierPPM
+			} else if defaultPlan.DefaultMode == ResellerPriceModeOfficialDiscount && defaultRetail == ResellerDefaultMultiplierPPM {
+				defaultRetail = defaultPlan.DefaultFactorPPM
+			}
+		}
+		if tx.Migrator().HasTable(&ResellerPricePlanItem{}) {
+			var planItems []ResellerPricePlanItem
+			if err := tx.Where("reseller_id = ? AND model_name = ? AND mode = ?", params.ResellerId, params.ModelName, ResellerPriceModeOfficialDiscount).Find(&planItems).Error; err != nil {
+				return err
+			}
+			for _, item := range planItems {
+				if params.MultiplierPPM > item.FactorPPM {
+					return ErrResellerPriceMarginConflict
+				}
+			}
+		}
+	}
 	if params.MultiplierPPM > defaultRetail {
 		return ErrResellerPriceMarginConflict
 	}
+
 	var customerIds []int
 	if err := tx.Model(&ResellerPriceRule{}).
 		Select("reseller_price_rules.customer_id").
@@ -481,34 +576,283 @@ func validateResellerPriceMargin(tx *gorm.DB, params CreateResellerPriceRulePara
 }
 
 func ResolveResellerWholesalePrice(resellerId int, modelName string, now int64) (ResellerEffectivePrice, error) {
-	rule, err := effectiveResellerPriceRule(resellerId, ResellerPriceRuleKindWholesale, modelName, 0, now)
+	modelName = strings.TrimSpace(modelName)
+	if now >= common.GetTimestamp()-2 {
+		if snap, err := GetResellerRuntimeSnapshot(); err == nil && snap != nil {
+			if tenant := snap.TenantsByID[resellerId]; tenant != nil {
+				if rule, ok := tenant.WholesaleRulesByModel[modelName]; ok && rule.EffectiveAt <= now {
+					return ResellerEffectivePrice{
+						RuleId:        rule.Id,
+						RuleVersion:   rule.Version,
+						Mode:          ResellerPriceModeOfficialDiscount,
+						MultiplierPPM: rule.MultiplierPPM,
+						Source:        "rule",
+					}, nil
+				}
+				return ResellerEffectivePrice{
+					Mode:          ResellerPriceModeOfficialDiscount,
+					MultiplierPPM: tenant.DefaultWholesaleDiscountPPM,
+					Source:        "default",
+				}, nil
+			}
+		}
+	}
+
+	rule, err := effectiveResellerPriceRuleOn(DB, resellerId, ResellerPriceRuleKindWholesale, modelName, 0, now)
 	if err != nil {
 		return ResellerEffectivePrice{}, err
 	}
-	if rule == nil {
-		return ResellerEffectivePrice{MultiplierPPM: ResellerDefaultMultiplierPPM, Source: "default"}, nil
+	if rule != nil {
+		return ResellerEffectivePrice{
+			RuleId:        rule.Id,
+			RuleVersion:   rule.Version,
+			Mode:          ResellerPriceModeOfficialDiscount,
+			MultiplierPPM: rule.MultiplierPPM,
+			Source:        "rule",
+		}, nil
 	}
-	return ResellerEffectivePrice{RuleId: rule.Id, RuleVersion: rule.Version, MultiplierPPM: rule.MultiplierPPM, Source: "rule"}, nil
+	defaultPPM, err := resolveEffectiveWholesaleMultiplierTx(DB, resellerId, modelName, now)
+	if err != nil {
+		return ResellerEffectivePrice{}, err
+	}
+	return ResellerEffectivePrice{
+		Mode:          ResellerPriceModeOfficialDiscount,
+		MultiplierPPM: defaultPPM,
+		Source:        "default",
+	}, nil
 }
 
 func ResolveResellerRetailPrice(resellerId int, customerId int, modelName string, now int64) (ResellerEffectivePrice, error) {
-	if customerId > 0 {
-		rule, err := effectiveResellerPriceRule(resellerId, ResellerPriceRuleKindRetail, modelName, customerId, now)
-		if err != nil {
-			return ResellerEffectivePrice{}, err
-		}
-		if rule != nil {
-			return ResellerEffectivePrice{RuleId: rule.Id, RuleVersion: rule.Version, MultiplierPPM: rule.MultiplierPPM, Source: "customer"}, nil
-		}
-	}
-	rule, err := effectiveResellerPriceRule(resellerId, ResellerPriceRuleKindRetail, modelName, 0, now)
+	return ResolveResellerRetailPriceWithPlan(resellerId, customerId, 0, modelName, now)
+}
+
+func ResolveResellerRetailPriceWithPlan(resellerId int, customerId int, pricePlanId int64, modelName string, now int64) (ResellerEffectivePrice, error) {
+	modelName = strings.TrimSpace(modelName)
+	wholesale, err := ResolveResellerWholesalePrice(resellerId, modelName, now)
 	if err != nil {
 		return ResellerEffectivePrice{}, err
 	}
-	if rule == nil {
-		return ResellerEffectivePrice{MultiplierPPM: ResellerDefaultMultiplierPPM, Source: "default"}, nil
+
+	if now >= common.GetTimestamp()-2 {
+		if snap, sErr := GetResellerRuntimeSnapshot(); sErr == nil && snap != nil {
+			if tenant := snap.TenantsByID[resellerId]; tenant != nil {
+				return resolveRetailFromCachedTenant(tenant, snap, customerId, pricePlanId, modelName, now, wholesale.MultiplierPPM)
+			}
+		}
 	}
-	return ResellerEffectivePrice{RuleId: rule.Id, RuleVersion: rule.Version, MultiplierPPM: rule.MultiplierPPM, Source: "reseller"}, nil
+
+	// Fallback DB lookup for historical timestamp queries.
+	if customerId > 0 {
+		rule, rErr := effectiveResellerPriceRuleOn(DB, resellerId, ResellerPriceRuleKindRetail, modelName, customerId, now)
+		if rErr != nil {
+			return ResellerEffectivePrice{}, rErr
+		}
+		if rule != nil {
+			return ResellerEffectivePrice{
+				RuleId:        rule.Id,
+				RuleVersion:   rule.Version,
+				Mode:          ResellerPriceModeOfficialDiscount,
+				MultiplierPPM: rule.MultiplierPPM,
+				Source:        "customer",
+			}, nil
+		}
+		if pricePlanId == 0 && DB.Migrator().HasTable(&ResellerCustomer{}) {
+			var cust ResellerCustomer
+			if cErr := DB.Select("price_plan_id").Where("id = ? AND reseller_id = ?", customerId, resellerId).Take(&cust).Error; cErr == nil {
+				pricePlanId = cust.PricePlanId
+			}
+		}
+	}
+
+	if pricePlanId > 0 && DB.Migrator().HasTable(&ResellerPricePlan{}) {
+		var plan ResellerPricePlan
+		if pErr := DB.Where("id = ? AND reseller_id = ? AND enabled = ?", pricePlanId, resellerId, true).Take(&plan).Error; pErr == nil {
+			return resolveRetailFromPlanDB(plan, modelName, wholesale.MultiplierPPM)
+		}
+	}
+
+	rule, err := effectiveResellerPriceRuleOn(DB, resellerId, ResellerPriceRuleKindRetail, modelName, 0, now)
+	if err != nil {
+		return ResellerEffectivePrice{}, err
+	}
+	if rule != nil {
+		return ResellerEffectivePrice{
+			RuleId:        rule.Id,
+			RuleVersion:   rule.Version,
+			Mode:          ResellerPriceModeOfficialDiscount,
+			MultiplierPPM: rule.MultiplierPPM,
+			Source:        "reseller",
+		}, nil
+	}
+
+	if DB.Migrator().HasTable(&ResellerPricePlan{}) {
+		var defaultPlan ResellerPricePlan
+		if pErr := DB.Where("reseller_id = ? AND is_default = ? AND enabled = ?", resellerId, true, true).First(&defaultPlan).Error; pErr == nil {
+			resolved, rErr := resolveRetailFromPlanDB(defaultPlan, modelName, wholesale.MultiplierPPM)
+			if rErr != nil {
+				return ResellerEffectivePrice{}, rErr
+			}
+			if resolved.Mode == ResellerPriceModeCustomExpr || resolved.MultiplierPPM != ResellerDefaultMultiplierPPM {
+				if resolved.Source == "plan_default" {
+					resolved.Source = "reseller"
+				}
+				return resolved, nil
+			}
+		}
+	}
+
+	return ResellerEffectivePrice{
+		Mode:          ResellerPriceModeOfficialDiscount,
+		MultiplierPPM: ResellerDefaultMultiplierPPM,
+		Source:        "default",
+	}, nil
+}
+
+func resolveRetailFromCachedTenant(tenant *resellerCachedTenant, snap *ResellerRuntimeSnapshot, customerId int, pricePlanId int64, modelName string, now int64, wholesalePPM int64) (ResellerEffectivePrice, error) {
+	if customerId > 0 {
+		if byModel := tenant.CustomerRetailRulesByCustMod[customerId]; len(byModel) > 0 {
+			if rule, ok := byModel[modelName]; ok && rule.EffectiveAt <= now {
+				return ResellerEffectivePrice{
+					RuleId:        rule.Id,
+					RuleVersion:   rule.Version,
+					Mode:          ResellerPriceModeOfficialDiscount,
+					MultiplierPPM: rule.MultiplierPPM,
+					Source:        "customer",
+				}, nil
+			}
+		}
+		if pricePlanId == 0 {
+			for _, rows := range snap.CustomersByUser {
+				for _, c := range rows {
+					if c.CustomerId == customerId && c.ResellerId == tenant.Reseller.Id {
+						pricePlanId = c.PricePlanId
+						break
+					}
+				}
+				if pricePlanId > 0 {
+					break
+				}
+			}
+			if pricePlanId == 0 && DB != nil && DB.Migrator().HasTable(&ResellerCustomer{}) {
+				var cust ResellerCustomer
+				if err := DB.Select("price_plan_id").Where("id = ? AND reseller_id = ?", customerId, tenant.Reseller.Id).Take(&cust).Error; err == nil {
+					pricePlanId = cust.PricePlanId
+				}
+			}
+		}
+	}
+
+	if pricePlanId > 0 {
+		if planEntry := tenant.PlansByID[pricePlanId]; planEntry != nil {
+			return resolveRetailFromCachedPlan(planEntry, modelName, wholesalePPM, false)
+		}
+	}
+
+	// Check explicit reseller-level retail rule (customer_id = 0) before implicit default plan fallback so RuleId/RuleVersion stay populated.
+	if rule, ok := tenant.DefaultRetailRulesByModel[modelName]; ok && rule.EffectiveAt <= now {
+		if tenant.DefaultRetailPlan != nil {
+			if item, hasItem := tenant.DefaultRetailPlan.ItemsByModel[modelName]; hasItem && item.Mode != ResellerPriceModeOfficialDiscount {
+				return resolveRetailFromCachedPlan(tenant.DefaultRetailPlan, modelName, wholesalePPM, true)
+			}
+		}
+		return ResellerEffectivePrice{
+			RuleId:        rule.Id,
+			RuleVersion:   rule.Version,
+			Mode:          ResellerPriceModeOfficialDiscount,
+			MultiplierPPM: rule.MultiplierPPM,
+			Source:        "reseller",
+		}, nil
+	}
+
+	if tenant.DefaultRetailPlan != nil {
+		resolved, err := resolveRetailFromCachedPlan(tenant.DefaultRetailPlan, modelName, wholesalePPM, true)
+		if err != nil {
+			return ResellerEffectivePrice{}, err
+		}
+		if resolved.Mode == ResellerPriceModeCustomExpr || resolved.MultiplierPPM != ResellerDefaultMultiplierPPM || resolved.Source == "plan_item" {
+			return resolved, nil
+		}
+	}
+
+	return ResellerEffectivePrice{
+		Mode:          ResellerPriceModeOfficialDiscount,
+		MultiplierPPM: ResellerDefaultMultiplierPPM,
+		Source:        "default",
+	}, nil
+}
+
+func resolveRetailFromCachedPlan(planEntry *resellerCachedPlan, modelName string, wholesalePPM int64, isImplicitDefault bool) (ResellerEffectivePrice, error) {
+	if item, ok := planEntry.ItemsByModel[modelName]; ok {
+		return evaluatePlanItemEffectivePrice(planEntry.Plan.Id, item, wholesalePPM)
+	}
+	return evaluatePlanDefaultEffectivePrice(planEntry.Plan, wholesalePPM, isImplicitDefault)
+}
+
+func resolveRetailFromPlanDB(plan ResellerPricePlan, modelName string, wholesalePPM int64) (ResellerEffectivePrice, error) {
+	if DB.Migrator().HasTable(&ResellerPricePlanItem{}) {
+		var item ResellerPricePlanItem
+		if err := DB.Where("price_plan_id = ? AND model_name = ?", plan.Id, modelName).Take(&item).Error; err == nil {
+			return evaluatePlanItemEffectivePrice(plan.Id, item, wholesalePPM)
+		}
+	}
+	return evaluatePlanDefaultEffectivePrice(plan, wholesalePPM, plan.IsDefault)
+}
+
+func evaluatePlanItemEffectivePrice(planId int64, item ResellerPricePlanItem, wholesalePPM int64) (ResellerEffectivePrice, error) {
+	switch item.Mode {
+	case ResellerPriceModeCustomExpr:
+		return ResellerEffectivePrice{
+			PricePlanId:   planId,
+			Mode:          ResellerPriceModeCustomExpr,
+			MultiplierPPM: ResellerDefaultMultiplierPPM,
+			CustomExpr:    item.CustomExpr,
+			Currency:      item.Currency,
+			Source:        "plan_item",
+		}, nil
+	case ResellerPriceModeWholesaleMarkup:
+		effPPM, err := ApplyResellerMultiplier(wholesalePPM, item.FactorPPM)
+		if err != nil {
+			return ResellerEffectivePrice{}, err
+		}
+		return ResellerEffectivePrice{
+			PricePlanId:   planId,
+			Mode:          ResellerPriceModeWholesaleMarkup,
+			MultiplierPPM: effPPM,
+			Source:        "plan_item",
+		}, nil
+	default:
+		return ResellerEffectivePrice{
+			PricePlanId:   planId,
+			Mode:          ResellerPriceModeOfficialDiscount,
+			MultiplierPPM: item.FactorPPM,
+			Source:        "plan_item",
+		}, nil
+	}
+}
+
+func evaluatePlanDefaultEffectivePrice(plan ResellerPricePlan, wholesalePPM int64, isImplicitDefault bool) (ResellerEffectivePrice, error) {
+	source := "plan_default"
+	if isImplicitDefault {
+		source = "reseller"
+	}
+	if plan.DefaultMode == ResellerPriceModeWholesaleMarkup {
+		effPPM, err := ApplyResellerMultiplier(wholesalePPM, plan.DefaultFactorPPM)
+		if err != nil {
+			return ResellerEffectivePrice{}, err
+		}
+		return ResellerEffectivePrice{
+			PricePlanId:   plan.Id,
+			Mode:          ResellerPriceModeWholesaleMarkup,
+			MultiplierPPM: effPPM,
+			Source:        source,
+		}, nil
+	}
+	return ResellerEffectivePrice{
+		PricePlanId:   plan.Id,
+		Mode:          ResellerPriceModeOfficialDiscount,
+		MultiplierPPM: plan.DefaultFactorPPM,
+		Source:        source,
+	}, nil
 }
 
 // ProjectResellerCustomerPricing returns a customer-price projection without
@@ -522,43 +866,23 @@ func ProjectResellerCustomerPricing(userId int, pricing []Pricing) ([]Pricing, b
 	if len(pricing) == 0 {
 		return []Pricing{}, true, nil
 	}
-	modelNames := make([]string, 0, len(pricing))
-	for _, item := range pricing {
-		modelNames = append(modelNames, item.ModelName)
-	}
-	var rules []ResellerPriceRule
-	err = DB.Where("reseller_id = ? AND kind = ? AND model_name IN ? AND customer_id IN ? AND effective_at <= ?",
-		customer.ResellerId, ResellerPriceRuleKindRetail, modelNames, []int{0, customer.CustomerId}, common.GetTimestamp()).
-		Order("model_name ASC").Order("customer_id DESC").Order("version DESC").Order("id DESC").Find(&rules).Error
-	if err != nil {
-		return nil, false, err
-	}
-	type scopeKey struct {
-		modelName  string
-		customerId int
-	}
-	latest := make(map[scopeKey]*ResellerPriceRule, len(rules))
-	for i := range rules {
-		key := scopeKey{modelName: rules[i].ModelName, customerId: rules[i].CustomerId}
-		if _, seen := latest[key]; seen {
-			continue
-		}
-		if rules[i].Enabled {
-			latest[key] = &rules[i]
-		} else {
-			latest[key] = nil
-		}
-	}
 
+	now := common.GetTimestamp()
 	projected := make([]Pricing, len(pricing))
 	copy(projected, pricing)
 	for i := range projected {
-		multiplierPPM := ResellerDefaultMultiplierPPM
-		if rule := latest[scopeKey{modelName: projected[i].ModelName, customerId: customer.CustomerId}]; rule != nil {
-			multiplierPPM = rule.MultiplierPPM
-		} else if rule := latest[scopeKey{modelName: projected[i].ModelName, customerId: 0}]; rule != nil {
-			multiplierPPM = rule.MultiplierPPM
+		retail, rErr := ResolveResellerRetailPriceWithPlan(customer.ResellerId, customer.CustomerId, customer.PricePlanId, projected[i].ModelName, now)
+		if rErr != nil {
+			return nil, false, rErr
 		}
+		if retail.Mode == ResellerPriceModeCustomExpr && retail.CustomExpr != "" {
+			projected[i].customerPriceMultiplier = 1
+			projected[i].BillingMode = "tiered_expr"
+			projected[i].BillingExpr = retail.CustomExpr
+			projected[i].customExprCurrency = retail.Currency
+			continue
+		}
+		multiplierPPM := retail.MultiplierPPM
 		multiplier := float64(multiplierPPM) / float64(ResellerDefaultMultiplierPPM)
 		if projected[i].customerPriceMultiplier <= 0 {
 			projected[i].customerPriceMultiplier = 1
@@ -585,18 +909,16 @@ func projectResellerBillingExpression(expression string, multiplierPPM int64) st
 	}
 	versionPrefix := ""
 	bodyAndRules := expression
-	if strings.HasPrefix(bodyAndRules, "v1:") {
+	if rest, ok := strings.CutPrefix(bodyAndRules, "v1:"); ok {
 		versionPrefix = "v1:"
-		bodyAndRules = strings.TrimPrefix(bodyAndRules, versionPrefix)
+		bodyAndRules = rest
 	}
-	parts := strings.SplitN(bodyAndRules, "|||", 2)
-	projected := versionPrefix + "(" + parts[0] + ") * " + FormatResellerMultiplier(multiplierPPM)
-	if len(parts) == 2 {
-		projected += "|||" + parts[1]
+	mainPart, rulesPart, hasRules := strings.Cut(bodyAndRules, "|||")
+	projected := versionPrefix + "(" + mainPart + ") * " + FormatResellerMultiplier(multiplierPPM)
+	if hasRules {
+		projected += "|||" + rulesPart
 	}
-	// Rules are stored only after validation, so this is defensive. Returning an
-	// empty expression is safer than leaking the platform base expression.
-	mainExpression := strings.SplitN(projected, "|||", 2)[0]
+	mainExpression, _, _ := strings.Cut(projected, "|||")
 	if _, err := billingexpr.CompileFromCache(mainExpression); err != nil {
 		return ""
 	}
@@ -608,18 +930,29 @@ func PrepareResellerRequestSettlement(settlement *ResellerRequestSettlement) (*R
 		settlement.ResellerId < 1 || settlement.CustomerId < 1 || settlement.UserId < 1 ||
 		strings.TrimSpace(settlement.ModelName) == "" || len(settlement.ModelName) > 191 ||
 		settlement.WholesaleMultiplierPPM <= 0 || settlement.RetailMultiplierPPM <= 0 ||
-		settlement.RetailMultiplierPPM < settlement.WholesaleMultiplierPPM ||
+		(settlement.PricePlanId == 0 && settlement.RetailMultiplierPPM < settlement.WholesaleMultiplierPPM) ||
 		settlement.EstimatedBaseQuota < 0 || settlement.EstimatedCustomerQuota < 0 || settlement.EstimatedWholesaleQuota < 0 ||
 		settlement.EstimatedCustomerQuota < settlement.EstimatedWholesaleQuota {
 		return nil, false, ErrResellerSettlementConflict
 	}
+
 	settlement.Status = ResellerSettlementStatusReserved
-	if err := DB.Create(settlement).Error; err == nil {
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if _, rErr := reserveResellerWholesaleQuotaTx(tx, settlement.ResellerId, settlement.EstimatedWholesaleQuota); rErr != nil {
+			return rErr
+		}
+		return tx.Create(settlement).Error
+	})
+	if err == nil {
 		return settlement, true, nil
 	}
+	if errors.Is(err, ErrResellerWholesaleBalanceInsufficient) {
+		return nil, false, err
+	}
+
 	existing, getErr := GetResellerRequestSettlement(settlement.RequestId)
 	if getErr != nil {
-		return nil, false, getErr
+		return nil, false, err
 	}
 	if existing.ResellerId != settlement.ResellerId || existing.CustomerId != settlement.CustomerId ||
 		existing.UserId != settlement.UserId || existing.ModelName != settlement.ModelName ||
@@ -645,20 +978,66 @@ func GetResellerRequestSettlement(requestId string) (*ResellerRequestSettlement,
 }
 
 func MarkResellerSettlementFailed(requestId string) error {
-	result := DB.Model(&ResellerRequestSettlement{}).
-		Where("request_id = ? AND status = ?", requestId, ResellerSettlementStatusReserved).
-		Update("status", ResellerSettlementStatusFailed)
-	return result.Error
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var existing ResellerRequestSettlement
+		if err := lockForUpdate(tx).Where("request_id = ?", requestId).Take(&existing).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		if existing.Status != ResellerSettlementStatusReserved {
+			return nil
+		}
+		res := tx.Model(&ResellerRequestSettlement{}).
+			Where("id = ? AND status = ?", existing.Id, ResellerSettlementStatusReserved).
+			Update("status", ResellerSettlementStatusFailed)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected > 0 {
+			return releaseResellerWholesaleReservationTx(tx, existing.ResellerId, existing.EstimatedWholesaleQuota)
+		}
+		return nil
+	})
+}
+
+type ResellerSettlementDetails struct {
+	PromptTokens     int64
+	CompletionTokens int64
+	CachedTokens     int64
+	TotalTokens      int64
+	FundingSource    string
 }
 
 func BeginResellerSettlement(requestId string, actualBaseQuota int64, actualCustomerQuota int64, actualWholesaleQuota int64, usageJSON string) error {
+	promptTokens, completionTokens, cachedTokens, totalTokens := parseResellerUsageTokenDetails(usageJSON)
+	return BeginResellerSettlementWithDetails(requestId, actualBaseQuota, actualCustomerQuota, actualWholesaleQuota, usageJSON, ResellerSettlementDetails{
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
+		CachedTokens:     cachedTokens,
+		TotalTokens:      totalTokens,
+	})
+}
+
+func BeginResellerSettlementWithDetails(requestId string, actualBaseQuota int64, actualCustomerQuota int64, actualWholesaleQuota int64, usageJSON string, details ResellerSettlementDetails) error {
 	if actualBaseQuota < 0 || actualCustomerQuota < 0 || actualWholesaleQuota < 0 || actualCustomerQuota < actualWholesaleQuota {
 		return ErrResellerSettlementConflict
 	}
+	if details.PromptTokens == 0 && details.CompletionTokens == 0 && details.TotalTokens == 0 && usageJSON != "" {
+		details.PromptTokens, details.CompletionTokens, details.CachedTokens, details.TotalTokens = parseResellerUsageTokenDetails(usageJSON)
+	}
 	updates := map[string]any{
-		"actual_base_quota": actualBaseQuota, "actual_customer_quota": actualCustomerQuota,
-		"actual_wholesale_quota": actualWholesaleQuota, "usage_json": usageJSON,
-		"status": ResellerSettlementStatusSettling,
+		"actual_base_quota":      actualBaseQuota,
+		"actual_customer_quota":  actualCustomerQuota,
+		"actual_wholesale_quota": actualWholesaleQuota,
+		"prompt_tokens":          details.PromptTokens,
+		"completion_tokens":      details.CompletionTokens,
+		"cached_tokens":          details.CachedTokens,
+		"total_tokens":           details.TotalTokens,
+		"funding_source":         strings.TrimSpace(details.FundingSource),
+		"usage_json":             usageJSON,
+		"status":                 ResellerSettlementStatusSettling,
 	}
 	result := DB.Model(&ResellerRequestSettlement{}).
 		Where("request_id = ? AND status = ?", requestId, ResellerSettlementStatusReserved).
@@ -683,83 +1062,197 @@ func BeginResellerSettlement(requestId string, actualBaseQuota int64, actualCust
 
 func CompleteResellerSettlement(requestId string) error {
 	now := common.GetTimestamp()
-	result := DB.Model(&ResellerRequestSettlement{}).
-		Where("request_id = ? AND status = ?", requestId, ResellerSettlementStatusSettling).
-		Updates(map[string]any{"status": ResellerSettlementStatusSettled, "settled_at": now})
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected > 0 {
-		return nil
-	}
-	existing, err := GetResellerRequestSettlement(requestId)
-	if err != nil {
-		return err
-	}
-	if existing.Status == ResellerSettlementStatusSettled {
-		return nil
-	}
-	return ErrResellerSettlementConflict
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var existing ResellerRequestSettlement
+		if err := lockForUpdate(tx).Where("request_id = ?", requestId).Take(&existing).Error; err != nil {
+			return err
+		}
+		if existing.Status == ResellerSettlementStatusSettled {
+			return nil
+		}
+		if existing.Status != ResellerSettlementStatusSettling {
+			return ErrResellerSettlementConflict
+		}
+		res := tx.Model(&ResellerRequestSettlement{}).
+			Where("id = ? AND status = ?", existing.Id, ResellerSettlementStatusSettling).
+			Updates(map[string]any{"status": ResellerSettlementStatusSettled, "settled_at": now})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return nil
+		}
+		if err := settleResellerWholesaleQuotaTx(tx, existing.ResellerId, existing.EstimatedWholesaleQuota, existing.ActualWholesaleQuota, existing.RequestId); err != nil {
+			return err
+		}
+		return adjustResellerUsageDailyTx(tx, resellerUsageDailyDelta{
+			ResellerId:        existing.ResellerId,
+			CustomerId:        existing.CustomerId,
+			ModelName:         existing.ModelName,
+			Timestamp:         existing.CreatedAt,
+			RequestCountDelta: 1,
+			PromptTokensDelta: existing.PromptTokens,
+			CompletionDelta:   existing.CompletionTokens,
+			CachedTokensDelta: existing.CachedTokens,
+			TotalTokensDelta:  existing.TotalTokens,
+			CustomerDelta:     existing.ActualCustomerQuota,
+			WholesaleDelta:    existing.ActualWholesaleQuota,
+			UpstreamCostDelta: existing.UpstreamCostQuota,
+		})
+	})
 }
 
 // UpdateSettledResellerSettlementActual applies an asynchronous task's later
-// actual usage using the multipliers frozen on the original request snapshot.
+// actual usage using the multipliers frozen on the original request snapshot,
+// atomically reconciling the reseller wholesale pool and daily aggregate.
 func UpdateSettledResellerSettlementActual(requestId string, actualBaseQuota int64, actualCustomerQuota int64, actualWholesaleQuota int64, usageJSON string) error {
 	if actualBaseQuota < 0 || actualCustomerQuota < 0 || actualWholesaleQuota < 0 || actualCustomerQuota < actualWholesaleQuota {
 		return ErrResellerSettlementConflict
 	}
-	updates := map[string]any{
-		"actual_base_quota": actualBaseQuota, "actual_customer_quota": actualCustomerQuota,
-		"actual_wholesale_quota": actualWholesaleQuota,
-	}
-	if usageJSON != "" {
-		updates["usage_json"] = usageJSON
-	}
-	result := DB.Model(&ResellerRequestSettlement{}).
-		Where("request_id = ? AND status = ?", requestId, ResellerSettlementStatusSettled).
-		Updates(updates)
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected > 0 {
-		return nil
-	}
-	existing, err := GetResellerRequestSettlement(requestId)
-	if err != nil {
-		return err
-	}
-	if existing.Status == ResellerSettlementStatusSettled && existing.ActualBaseQuota == actualBaseQuota &&
-		existing.ActualCustomerQuota == actualCustomerQuota && existing.ActualWholesaleQuota == actualWholesaleQuota &&
-		(usageJSON == "" || existing.UsageJSON == usageJSON) {
-		return nil
-	}
-	return ErrResellerSettlementConflict
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var existing ResellerRequestSettlement
+		if err := lockForUpdate(tx).Where("request_id = ?", requestId).Take(&existing).Error; err != nil {
+			return err
+		}
+		if existing.Status != ResellerSettlementStatusSettled {
+			return ErrResellerSettlementConflict
+		}
+		if existing.ActualBaseQuota == actualBaseQuota &&
+			existing.ActualCustomerQuota == actualCustomerQuota &&
+			existing.ActualWholesaleQuota == actualWholesaleQuota &&
+			(usageJSON == "" || existing.UsageJSON == usageJSON) {
+			return nil
+		}
+
+		newPrompt := existing.PromptTokens
+		newCompletion := existing.CompletionTokens
+		newCached := existing.CachedTokens
+		newTotal := existing.TotalTokens
+		updates := map[string]any{
+			"actual_base_quota":      actualBaseQuota,
+			"actual_customer_quota":  actualCustomerQuota,
+			"actual_wholesale_quota": actualWholesaleQuota,
+		}
+		if usageJSON != "" {
+			updates["usage_json"] = usageJSON
+			newPrompt, newCompletion, newCached, newTotal = parseResellerUsageTokenDetails(usageJSON)
+			updates["prompt_tokens"] = newPrompt
+			updates["completion_tokens"] = newCompletion
+			updates["cached_tokens"] = newCached
+			updates["total_tokens"] = newTotal
+		}
+
+		res := tx.Model(&ResellerRequestSettlement{}).
+			Where("id = ? AND status = ?", existing.Id, ResellerSettlementStatusSettled).
+			Updates(updates)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return ErrResellerSettlementConflict
+		}
+
+		wholesaleDelta := actualWholesaleQuota - existing.ActualWholesaleQuota
+		if err := adjustSettledResellerWholesaleQuotaTx(tx, existing.ResellerId, wholesaleDelta, ResellerAccountLedgerTypeTaskSettleDelta, "async_task", existing.RequestId); err != nil {
+			return err
+		}
+		return adjustResellerUsageDailyTx(tx, resellerUsageDailyDelta{
+			ResellerId:        existing.ResellerId,
+			CustomerId:        existing.CustomerId,
+			ModelName:         existing.ModelName,
+			Timestamp:         existing.CreatedAt,
+			RequestCountDelta: 0,
+			PromptTokensDelta: newPrompt - existing.PromptTokens,
+			CompletionDelta:   newCompletion - existing.CompletionTokens,
+			CachedTokensDelta: newCached - existing.CachedTokens,
+			TotalTokensDelta:  newTotal - existing.TotalTokens,
+			CustomerDelta:     actualCustomerQuota - existing.ActualCustomerQuota,
+			WholesaleDelta:    wholesaleDelta,
+		})
+	})
 }
 
 func RefundResellerSettlement(requestId string) error {
 	now := common.GetTimestamp()
-	result := DB.Model(&ResellerRequestSettlement{}).
-		Where("request_id = ? AND status IN ?", requestId, []string{ResellerSettlementStatusReserved, ResellerSettlementStatusSettling, ResellerSettlementStatusSettled}).
-		Updates(map[string]any{"status": ResellerSettlementStatusRefunded, "refunded_at": now})
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected > 0 {
-		return nil
-	}
-	existing, err := GetResellerRequestSettlement(requestId)
-	if err != nil {
-		return err
-	}
-	if existing.Status == ResellerSettlementStatusRefunded {
-		return nil
-	}
-	return ErrResellerSettlementConflict
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var existing ResellerRequestSettlement
+		if err := lockForUpdate(tx).Where("request_id = ?", requestId).Take(&existing).Error; err != nil {
+			return err
+		}
+		if existing.Status == ResellerSettlementStatusRefunded {
+			return nil
+		}
+		if existing.Status != ResellerSettlementStatusReserved &&
+			existing.Status != ResellerSettlementStatusSettling &&
+			existing.Status != ResellerSettlementStatusSettled {
+			return ErrResellerSettlementConflict
+		}
+
+		priorStatus := existing.Status
+		res := tx.Model(&ResellerRequestSettlement{}).
+			Where("id = ? AND status = ?", existing.Id, priorStatus).
+			Updates(map[string]any{"status": ResellerSettlementStatusRefunded, "refunded_at": now})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return nil
+		}
+
+		if priorStatus == ResellerSettlementStatusSettled {
+			if err := adjustSettledResellerWholesaleQuotaTx(tx, existing.ResellerId, -existing.ActualWholesaleQuota, ResellerAccountLedgerTypeRefund, "async_task_refund", existing.RequestId); err != nil {
+				return err
+			}
+			return adjustResellerUsageDailyTx(tx, resellerUsageDailyDelta{
+				ResellerId:        existing.ResellerId,
+				CustomerId:        existing.CustomerId,
+				ModelName:         existing.ModelName,
+				Timestamp:         existing.CreatedAt,
+				RequestCountDelta: -1,
+				PromptTokensDelta: -existing.PromptTokens,
+				CompletionDelta:   -existing.CompletionTokens,
+				CachedTokensDelta: -existing.CachedTokens,
+				TotalTokensDelta:  -existing.TotalTokens,
+				CustomerDelta:     -existing.ActualCustomerQuota,
+				WholesaleDelta:    -existing.ActualWholesaleQuota,
+				UpstreamCostDelta: -existing.UpstreamCostQuota,
+			})
+		}
+		return releaseResellerWholesaleReservationTx(tx, existing.ResellerId, existing.EstimatedWholesaleQuota)
+	})
 }
 
 func RestoreResellerSettlementAfterRefundFailure(requestId string) error {
-	result := DB.Model(&ResellerRequestSettlement{}).
-		Where("request_id = ? AND status = ?", requestId, ResellerSettlementStatusRefunded).
-		Updates(map[string]any{"status": ResellerSettlementStatusSettled, "refunded_at": int64(0)})
-	return result.Error
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var existing ResellerRequestSettlement
+		if err := lockForUpdate(tx).Where("request_id = ?", requestId).Take(&existing).Error; err != nil {
+			return err
+		}
+		if existing.Status != ResellerSettlementStatusRefunded {
+			return nil
+		}
+		res := tx.Model(&ResellerRequestSettlement{}).
+			Where("id = ? AND status = ?", existing.Id, ResellerSettlementStatusRefunded).
+			Updates(map[string]any{"status": ResellerSettlementStatusSettled, "refunded_at": int64(0)})
+		if res.Error != nil || res.RowsAffected == 0 {
+			return res.Error
+		}
+		if err := adjustSettledResellerWholesaleQuotaTx(tx, existing.ResellerId, existing.ActualWholesaleQuota, ResellerAccountLedgerTypeTaskSettleDelta, "refund_rollback", existing.RequestId); err != nil {
+			return err
+		}
+		return adjustResellerUsageDailyTx(tx, resellerUsageDailyDelta{
+			ResellerId:        existing.ResellerId,
+			CustomerId:        existing.CustomerId,
+			ModelName:         existing.ModelName,
+			Timestamp:         existing.CreatedAt,
+			RequestCountDelta: 1,
+			PromptTokensDelta: existing.PromptTokens,
+			CompletionDelta:   existing.CompletionTokens,
+			CachedTokensDelta: existing.CachedTokens,
+			TotalTokensDelta:  existing.TotalTokens,
+			CustomerDelta:     existing.ActualCustomerQuota,
+			WholesaleDelta:    existing.ActualWholesaleQuota,
+			UpstreamCostDelta: existing.UpstreamCostQuota,
+		})
+	})
 }

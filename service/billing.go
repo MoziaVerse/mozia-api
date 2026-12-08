@@ -22,7 +22,13 @@ const (
 	BillingSourceSubscription = "subscription"
 	// 资金在 key 本身（self_funded key）：预扣/结算/退款全部由令牌额度那一步完成
 	BillingSourceToken = "token"
+
+	ErrorCodeInsufficientResellerWholesaleQuota = types.ErrorCode("reseller_wholesale_balance_insufficient")
 )
+
+func isLocalBillingQuotaError(apiErr *types.NewAPIError) bool {
+	return types.IsLocalQuotaError(apiErr) || (apiErr != nil && apiErr.GetErrorCode() == ErrorCodeInsufficientResellerWholesaleQuota)
+}
 
 // PreConsumeBilling 根据用户计费偏好创建 BillingSession 并执行预扣费。
 // 会话存储在 relayInfo.Billing 上，供后续 Settle / Refund 使用。
@@ -68,7 +74,7 @@ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycom
 		failNewResellerBillingSettlement(relayInfo, settlementCreated)
 		RecordQuotaErrorLog(c, relayInfo.UserId, relayInfo.OriginModelName, apiErr)
 		reason := "db_or_internal_error"
-		if types.IsLocalQuotaError(apiErr) {
+		if isLocalBillingQuotaError(apiErr) {
 			reason = "insufficient_quota"
 		}
 		metrics.RecordBillingError("pre_consume", reason)
@@ -81,7 +87,7 @@ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycom
 // RecordQuotaErrorLog records a final local rejection, after billing fallbacks.
 // Channel 0 keeps account quota failures separate from upstream channel failures.
 func RecordQuotaErrorLog(c *gin.Context, userId int, modelName string, apiErr *types.NewAPIError) {
-	if !constant.ErrorLogEnabled || !types.IsLocalQuotaError(apiErr) || !types.IsRecordErrorLog(apiErr) {
+	if !constant.ErrorLogEnabled || !isLocalBillingQuotaError(apiErr) || !types.IsRecordErrorLog(apiErr) {
 		return
 	}
 	other := model.NewLogOther()

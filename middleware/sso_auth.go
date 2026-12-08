@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -12,7 +13,34 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const maxSSOSubLength = 255
+const (
+	maxSSOSubLength       = 255
+	ssoResellerHeaderName = "X-SSO-RESELLER-ID"
+)
+
+func parseSSOResellerHeader(c *gin.Context) (int, bool, bool) {
+	rawValues := c.Request.Header.Values(ssoResellerHeaderName)
+	if len(rawValues) == 0 {
+		return 0, false, true
+	}
+	if len(rawValues) > 1 {
+		return 0, false, false
+	}
+	raw := rawValues[0]
+	if raw == "" || strings.TrimSpace(raw) != raw || len(raw) > 12 {
+		return 0, false, false
+	}
+	for i := range len(raw) {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false, false
+		}
+	}
+	resellerId, err := strconv.Atoi(raw)
+	if err != nil || resellerId < 0 {
+		return 0, false, false
+	}
+	return resellerId, true, true
+}
 
 // SSOAuth authenticates internal Matrix BFF requests to /api/sso/*.
 // Only a Root-owned scoped personal access token (nap_*) carrying the route's
@@ -106,11 +134,53 @@ func SSOAuth() func(c *gin.Context) {
 			return
 		}
 
+		resellerId, explicitTenant, validTenantHeader := parseSSOResellerHeader(c)
+		if !validTenantHeader {
+			setAccessTokenAuditParam(c, "failure_reason", "invalid_sso_reseller_id")
+			c.JSON(http.StatusBadRequest, gin.H{
+				"success": false,
+				"message": "无效或重复的 X-SSO-RESELLER-ID 请求头",
+			})
+			c.Abort()
+			return
+		}
+
 		setAccessTokenContext(c, lookup)
 		setAccessTokenAuditParam(c, "sso_sub", ssoSub)
+		if explicitTenant {
+			setAccessTokenAuditParam(c, "sso_reseller_id", resellerId)
+		}
 
-		userSSO, err := model.GetOrCreateSSOUser(ssoSub)
+		var (
+			userSSO *model.UserSSO
+			err     error
+		)
+		if explicitTenant {
+			userSSO, err = model.GetOrCreateSSOUserForTenant(resellerId, ssoSub)
+		} else {
+			userSSO, err = model.GetOrCreateSSOUser(ssoSub)
+		}
 		if err != nil {
+			if errors.Is(err, model.ErrResellerNotFound) {
+				setAccessTokenAuditParam(c, "failure_reason", "reseller_not_found")
+				c.JSON(http.StatusNotFound, gin.H{
+					"success": false,
+					"code":    "AUTH_TENANT_NOT_FOUND",
+					"message": "代理商租户不存在",
+				})
+				c.Abort()
+				return
+			}
+			if errors.Is(err, model.ErrResellerForbidden) {
+				setAccessTokenAuditParam(c, "failure_reason", "reseller_or_customer_disabled")
+				c.JSON(http.StatusForbidden, gin.H{
+					"success": false,
+					"code":    "AUTH_USER_DISABLED",
+					"message": "租户或客户账户已被停用",
+				})
+				c.Abort()
+				return
+			}
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"success": false,
 				"message": "SSO 用户创建失败: " + err.Error(),
@@ -146,6 +216,7 @@ func SSOAuth() func(c *gin.Context) {
 		c.Set("group", ssoUser.Group)
 		c.Set("user_group", ssoUser.Group)
 		c.Set("sso_sub", userSSO.SSOSub)
+		c.Set("sso_reseller_id", userSSO.ResellerId)
 		c.Set("use_access_token", false)
 		ssoUser.ToBaseUser().WriteContext(c)
 		c.Next()

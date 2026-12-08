@@ -80,7 +80,7 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *t
 	if err == nil {
 		return
 	}
-	if types.IsLocalQuotaError(err) {
+	if isLocalBillingQuotaError(err) {
 		RecordQuotaErrorLog(c, c.GetInt("id"), c.GetString("original_model"), err)
 		return
 	}

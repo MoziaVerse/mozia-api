@@ -25,25 +25,6 @@ type resellerCustomerStatusRequest struct {
 	ResellerId json.RawMessage `json:"reseller_id"`
 }
 
-type resellerSubagentCreateRequest struct {
-	Name       string          `json:"name"`
-	CustomerId int             `json:"customer_id"`
-	ResellerId json.RawMessage `json:"reseller_id"`
-}
-
-type resellerSubagentCapabilitiesRequest struct {
-	CanManagePricing         *bool           `json:"can_manage_pricing"`
-	CanCreateInvitations     *bool           `json:"can_create_invitations"`
-	CanManageCustomerAccess  *bool           `json:"can_manage_customer_access"`
-	CanManageCustomerPayment *bool           `json:"can_manage_customer_payment"`
-	ResellerId               json.RawMessage `json:"reseller_id"`
-}
-
-type resellerCustomerSubagentRequest struct {
-	SubagentMemberId *int            `json:"subagent_member_id"`
-	ResellerId       json.RawMessage `json:"reseller_id"`
-}
-
 type resellerCustomerRemarkRequest struct {
 	Remark     *string         `json:"remark"`
 	ResellerId json.RawMessage `json:"reseller_id"`
@@ -87,11 +68,12 @@ type resellerInvitationCreateRequest struct {
 }
 
 type resellerInvitationConsumeRequest struct {
-	Token      string          `json:"token"`
-	Subject    string          `json:"subject"`
-	MatrixName string          `json:"matrix_name"`
-	Phone      string          `json:"phone"`
-	ResellerId json.RawMessage `json:"reseller_id"`
+	Token          string          `json:"token"`
+	Subject        string          `json:"subject"`
+	MatrixName     string          `json:"matrix_name"`
+	Phone          string          `json:"phone"`
+	TenantIsolated bool            `json:"tenant_isolated"`
+	ResellerId     json.RawMessage `json:"reseller_id"`
 }
 
 type resellerCustomerIdentitySyncRequest struct {
@@ -103,11 +85,12 @@ type resellerCustomerIdentitySyncRequest struct {
 }
 
 type resellerHostRegistrationRequest struct {
-	Host       string          `json:"host"`
-	Subject    string          `json:"subject"`
-	MatrixName string          `json:"matrix_name"`
-	Phone      string          `json:"phone"`
-	ResellerId json.RawMessage `json:"reseller_id"`
+	Host           string          `json:"host"`
+	Subject        string          `json:"subject"`
+	MatrixName     string          `json:"matrix_name"`
+	Phone          string          `json:"phone"`
+	TenantIsolated bool            `json:"tenant_isolated"`
+	ResellerId     json.RawMessage `json:"reseller_id"`
 }
 
 type resellerCustomerBatchAssignRequest struct {
@@ -137,7 +120,7 @@ func GetResellerManagementProfile(c *gin.Context) {
 		middleware.AbortResellerRequest(c, http.StatusInternalServerError, middleware.ResellerErrorInternal, "internal error")
 		return
 	}
-	writeResellerAdminSuccess(c, http.StatusOK, gin.H{
+	payload := gin.H{
 		"reseller_id":                   resellerContext.ResellerId,
 		"reseller_name":                 resellerContext.ResellerName,
 		"host":                          resellerContext.Host,
@@ -152,7 +135,13 @@ func GetResellerManagementProfile(c *gin.Context) {
 		"value_added_telecom_license":   branding.ValueAddedTelecomLicense,
 		"copyright_text":                branding.CopyrightText,
 		"bank_transfer":                 bankTransfer,
-	})
+	}
+	if model.DB != nil && model.DB.Migrator().HasTable(&model.ResellerAccount{}) {
+		if accountView, accErr := model.GetResellerAccountView(resellerContext.ResellerId); accErr == nil {
+			payload["account"] = accountView
+		}
+	}
+	writeResellerAdminSuccess(c, http.StatusOK, payload)
 }
 
 func UpdateResellerManagementBankTransfer(c *gin.Context) {
@@ -279,10 +268,6 @@ func ListResellerManagementMembers(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if resellerContext.Role == model.ResellerRoleSubagent {
-		middleware.AbortResellerRequest(c, http.StatusForbidden, middleware.ResellerErrorForbidden, "reseller members forbidden")
-		return
-	}
 	records, err := model.ListResellerMemberRecords(resellerContext.ResellerId)
 	if err != nil {
 		logger.LogError(c.Request.Context(), "ListResellerMemberRecords database error: "+err.Error())
@@ -292,99 +277,12 @@ func ListResellerManagementMembers(c *gin.Context) {
 	writeResellerAdminSuccess(c, http.StatusOK, records)
 }
 
-func CreateResellerManagementSubagent(c *gin.Context) {
-	resellerContext, ok := resellerManagementContext(c)
-	if !ok {
-		return
-	}
-	if resellerContext.Role != model.ResellerRoleOwner {
-		middleware.AbortResellerRequest(c, http.StatusForbidden, middleware.ResellerErrorForbidden, "reseller owner access required")
-		return
-	}
-	body, ok := resellerRequestBody(c, resellerManagementBodyLimit)
-	if !ok {
-		return
-	}
-	var request resellerSubagentCreateRequest
-	if common.Unmarshal(body, &request) != nil || len(request.ResellerId) != 0 || request.CustomerId <= 0 {
-		middleware.AbortResellerRequest(c, http.StatusBadRequest, middleware.ResellerErrorInvalidRequest, "invalid request")
-		return
-	}
-	record, err := model.CreateResellerSubagentMember(resellerContext.ResellerId, request.CustomerId, request.Name)
-	switch {
-	case err == nil:
-		writeResellerAdminSuccess(c, http.StatusCreated, record)
-	case errors.Is(err, model.ErrInvalidResellerName):
-		middleware.AbortResellerRequest(c, http.StatusBadRequest, middleware.ResellerErrorInvalidRequest, "invalid request")
-	case errors.Is(err, model.ErrResellerCustomerNotFound):
-		middleware.AbortResellerRequest(c, http.StatusNotFound, middleware.ResellerErrorNotFound, "reseller customer not found")
-	case errors.Is(err, model.ErrResellerConflict):
-		middleware.AbortResellerRequest(c, http.StatusConflict, middleware.ResellerErrorConflict, "reseller member already exists")
-	case errors.Is(err, model.ErrResellerCustomerConflict):
-		middleware.AbortResellerRequest(c, http.StatusConflict, middleware.ResellerErrorConflict, "customer is already assigned to a subagent")
-	default:
-		logger.LogError(c.Request.Context(), "CreateResellerSubagentMember database error: "+err.Error())
-		middleware.AbortResellerRequest(c, http.StatusInternalServerError, middleware.ResellerErrorInternal, "internal error")
-	}
-}
-
-func UpdateResellerManagementSubagentCapabilities(c *gin.Context) {
-	resellerContext, ok := resellerManagementContext(c)
-	if !ok {
-		return
-	}
-	if resellerContext.Role != model.ResellerRoleOwner {
-		middleware.AbortResellerRequest(c, http.StatusForbidden, middleware.ResellerErrorForbidden, "reseller owner access required")
-		return
-	}
-	memberId, valid := positivePathID(c)
-	if !valid {
-		return
-	}
-	body, ok := resellerRequestBody(c, resellerManagementBodyLimit)
-	if !ok {
-		return
-	}
-	var request resellerSubagentCapabilitiesRequest
-	if common.Unmarshal(body, &request) != nil || len(request.ResellerId) != 0 || request.CanManagePricing == nil || request.CanCreateInvitations == nil || request.CanManageCustomerAccess == nil || request.CanManageCustomerPayment == nil {
-		middleware.AbortResellerRequest(c, http.StatusBadRequest, middleware.ResellerErrorInvalidRequest, "invalid request")
-		return
-	}
-	if *request.CanManageCustomerPayment && !resellerContext.PaymentConfigEnabled {
-		middleware.AbortResellerRequest(c, http.StatusForbidden, middleware.ResellerErrorForbidden, "custom payment configuration is not enabled")
-		return
-	}
-	record, err := model.UpdateResellerSubagentCapabilities(
-		resellerContext.ResellerId,
-		memberId,
-		*request.CanManagePricing,
-		*request.CanCreateInvitations,
-		*request.CanManageCustomerAccess,
-		*request.CanManageCustomerPayment,
-	)
-	switch {
-	case err == nil:
-		writeResellerAdminSuccess(c, http.StatusOK, record)
-	case errors.Is(err, model.ErrResellerForbidden):
-		middleware.AbortResellerRequest(c, http.StatusNotFound, middleware.ResellerErrorNotFound, "reseller subagent not found")
-	default:
-		logger.LogError(c.Request.Context(), "UpdateResellerSubagentCapabilities database error: "+err.Error())
-		middleware.AbortResellerRequest(c, http.StatusInternalServerError, middleware.ResellerErrorInternal, "internal error")
-	}
-}
-
 func ListResellerManagementCustomers(c *gin.Context) {
 	resellerContext, ok := resellerManagementContext(c)
 	if !ok {
 		return
 	}
-	var records []model.ResellerCustomerRecord
-	var err error
-	if resellerContext.Role == model.ResellerRoleSubagent {
-		records, err = model.ListResellerSubagentCustomerRecords(resellerContext.ResellerId, resellerContext.MemberId)
-	} else {
-		records, err = model.ListResellerCustomerRecords(resellerContext.ResellerId, true)
-	}
+	records, err := model.ListResellerCustomerRecords(resellerContext.ResellerId, true)
 	if err != nil {
 		logger.LogError(c.Request.Context(), "ListResellerCustomerRecords database error: "+err.Error())
 		middleware.AbortResellerRequest(c, http.StatusInternalServerError, middleware.ResellerErrorInternal, "internal error")
@@ -402,13 +300,7 @@ func GetResellerManagementCustomer(c *gin.Context) {
 	if !valid {
 		return
 	}
-	var record *model.ResellerCustomerRecord
-	var err error
-	if resellerContext.Role == model.ResellerRoleSubagent {
-		record, err = model.GetResellerSubagentCustomerRecord(resellerContext.ResellerId, resellerContext.MemberId, customerId)
-	} else {
-		record, err = model.GetResellerCustomerRecord(resellerContext.ResellerId, customerId, true)
-	}
+	record, err := model.GetResellerCustomerRecord(resellerContext.ResellerId, customerId, true)
 	if errors.Is(err, model.ErrResellerCustomerNotFound) {
 		middleware.AbortResellerRequest(c, http.StatusNotFound, middleware.ResellerErrorNotFound, "reseller customer not found")
 		return
@@ -419,48 +311,6 @@ func GetResellerManagementCustomer(c *gin.Context) {
 		return
 	}
 	writeResellerAdminSuccess(c, http.StatusOK, record)
-}
-
-func UpdateResellerManagementCustomerSubagent(c *gin.Context) {
-	resellerContext, ok := resellerManagementContext(c)
-	if !ok {
-		return
-	}
-	if resellerContext.Role != model.ResellerRoleOwner {
-		middleware.AbortResellerRequest(c, http.StatusForbidden, middleware.ResellerErrorForbidden, "reseller owner access required")
-		return
-	}
-	customerId, valid := positivePathID(c)
-	if !valid {
-		return
-	}
-	body, ok := resellerRequestBody(c, resellerManagementBodyLimit)
-	if !ok {
-		return
-	}
-	var request resellerCustomerSubagentRequest
-	if common.Unmarshal(body, &request) != nil || len(request.ResellerId) != 0 || request.SubagentMemberId == nil || *request.SubagentMemberId < 0 {
-		middleware.AbortResellerRequest(c, http.StatusBadRequest, middleware.ResellerErrorInvalidRequest, "invalid request")
-		return
-	}
-	var memberId *int
-	if *request.SubagentMemberId > 0 {
-		memberId = request.SubagentMemberId
-	}
-	record, err := model.AssignResellerCustomerSubagent(resellerContext.ResellerId, customerId, memberId)
-	switch {
-	case err == nil:
-		writeResellerAdminSuccess(c, http.StatusOK, record)
-	case errors.Is(err, model.ErrResellerForbidden):
-		middleware.AbortResellerRequest(c, http.StatusNotFound, middleware.ResellerErrorNotFound, "reseller subagent not found")
-	case errors.Is(err, model.ErrResellerCustomerNotFound):
-		middleware.AbortResellerRequest(c, http.StatusNotFound, middleware.ResellerErrorNotFound, "reseller customer not found")
-	case errors.Is(err, model.ErrResellerCustomerConflict):
-		middleware.AbortResellerRequest(c, http.StatusConflict, middleware.ResellerErrorConflict, "subagent administrator cannot be assigned as a customer")
-	default:
-		logger.LogError(c.Request.Context(), "AssignResellerCustomerSubagent database error: "+err.Error())
-		middleware.AbortResellerRequest(c, http.StatusInternalServerError, middleware.ResellerErrorInternal, "internal error")
-	}
 }
 
 func UpdateResellerManagementCustomerStatus(c *gin.Context) {
@@ -504,7 +354,7 @@ func UpdateResellerManagementCustomerRemark(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if resellerContext.Role != model.ResellerRoleOwner && resellerContext.Role != model.ResellerRoleSubagent {
+	if resellerContext.Role != model.ResellerRoleOwner {
 		middleware.AbortResellerRequest(c, http.StatusForbidden, middleware.ResellerErrorForbidden, "reseller customer remark write forbidden")
 		return
 	}
@@ -521,11 +371,7 @@ func UpdateResellerManagementCustomerRemark(c *gin.Context) {
 		middleware.AbortResellerRequest(c, http.StatusBadRequest, middleware.ResellerErrorInvalidRequest, "invalid request")
 		return
 	}
-	var subagentMemberId *int
-	if resellerContext.Role == model.ResellerRoleSubagent {
-		subagentMemberId = &resellerContext.MemberId
-	}
-	record, err := model.UpdateResellerCustomerRecordRemark(resellerContext.ResellerId, customerId, *request.Remark, subagentMemberId)
+	record, err := model.UpdateResellerCustomerRecordRemark(resellerContext.ResellerId, customerId, *request.Remark)
 	switch {
 	case err == nil:
 		writeResellerAdminSuccess(c, http.StatusOK, record)
@@ -544,7 +390,7 @@ func UpdateResellerManagementCustomerOverseasModelAccess(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !resellerManagementWriteAllowed(resellerContext.Role) && !(resellerContext.Role == model.ResellerRoleSubagent && resellerContext.CanManageCustomerAccess) {
+	if !resellerManagementWriteAllowed(resellerContext.Role) {
 		middleware.AbortResellerRequest(c, http.StatusForbidden, middleware.ResellerErrorForbidden, "reseller write forbidden")
 		return
 	}
@@ -562,11 +408,7 @@ func UpdateResellerManagementCustomerOverseasModelAccess(c *gin.Context) {
 		return
 	}
 
-	var subagentMemberId *int
-	if resellerContext.Role == model.ResellerRoleSubagent {
-		subagentMemberId = &resellerContext.MemberId
-	}
-	record, err := model.UpdateResellerCustomerOverseasModelAccess(resellerContext.ResellerId, customerId, allowed, resellerContext.Role == model.ResellerRoleOwner || subagentMemberId != nil, subagentMemberId)
+	record, err := model.UpdateResellerCustomerOverseasModelAccess(resellerContext.ResellerId, customerId, allowed, resellerContext.Role == model.ResellerRoleOwner)
 	switch {
 	case err == nil:
 		writeResellerAdminSuccess(c, http.StatusOK, record)
@@ -585,7 +427,7 @@ func UpdateResellerManagementCustomerPaymentPreference(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !resellerContext.PaymentConfigEnabled || (!resellerManagementWriteAllowed(resellerContext.Role) && !(resellerContext.Role == model.ResellerRoleSubagent && resellerContext.CanManageCustomerPayment)) {
+	if !resellerContext.PaymentConfigEnabled || !resellerManagementWriteAllowed(resellerContext.Role) {
 		middleware.AbortResellerRequest(c, http.StatusForbidden, middleware.ResellerErrorForbidden, "reseller write forbidden")
 		return
 	}
@@ -603,11 +445,7 @@ func UpdateResellerManagementCustomerPaymentPreference(c *gin.Context) {
 		return
 	}
 
-	var subagentMemberId *int
-	if resellerContext.Role == model.ResellerRoleSubagent {
-		subagentMemberId = &resellerContext.MemberId
-	}
-	record, err := model.UpdateResellerCustomerPaymentPreference(resellerContext.ResellerId, customerId, enabled, resellerContext.Role == model.ResellerRoleOwner || subagentMemberId != nil, subagentMemberId)
+	record, err := model.UpdateResellerCustomerPaymentPreference(resellerContext.ResellerId, customerId, enabled, resellerContext.Role == model.ResellerRoleOwner)
 	switch {
 	case err == nil:
 		writeResellerAdminSuccess(c, http.StatusOK, record)
@@ -624,15 +462,7 @@ func ListResellerManagementInvitations(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if resellerContext.Role == model.ResellerRoleSubagent && !resellerContext.CanCreateInvitations {
-		middleware.AbortResellerRequest(c, http.StatusForbidden, middleware.ResellerErrorForbidden, "reseller invitations forbidden")
-		return
-	}
-	var subagentMemberId *int
-	if resellerContext.Role == model.ResellerRoleSubagent {
-		subagentMemberId = &resellerContext.MemberId
-	}
-	records, err := model.ListResellerInvitationRecords(resellerContext.ResellerId, subagentMemberId)
+	records, err := model.ListResellerInvitationRecords(resellerContext.ResellerId)
 	if err != nil {
 		logger.LogError(c.Request.Context(), "ListResellerInvitationRecords database error: "+err.Error())
 		middleware.AbortResellerRequest(c, http.StatusInternalServerError, middleware.ResellerErrorInternal, "internal error")
@@ -646,7 +476,7 @@ func CreateResellerManagementInvitation(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !resellerManagementWriteAllowed(resellerContext.Role) && !(resellerContext.Role == model.ResellerRoleSubagent && resellerContext.CanCreateInvitations) {
+	if !resellerManagementWriteAllowed(resellerContext.Role) {
 		middleware.AbortResellerRequest(c, http.StatusForbidden, middleware.ResellerErrorForbidden, "reseller write forbidden")
 		return
 	}
@@ -663,11 +493,7 @@ func CreateResellerManagementInvitation(c *gin.Context) {
 	if request.ExpiresInHours != nil {
 		expiresInHours = *request.ExpiresInHours
 	}
-	var subagentMemberId *int
-	if resellerContext.Role == model.ResellerRoleSubagent {
-		subagentMemberId = &resellerContext.MemberId
-	}
-	record, err := model.CreateResellerInvitationRecord(resellerContext.ResellerId, resellerContext.Subject, subagentMemberId, expiresInHours)
+	record, err := model.CreateResellerInvitationRecord(resellerContext.ResellerId, resellerContext.Subject, expiresInHours)
 	switch {
 	case err == nil:
 		writeResellerAdminSuccess(c, http.StatusCreated, record)
@@ -686,7 +512,7 @@ func RevokeResellerManagementInvitation(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !resellerManagementWriteAllowed(resellerContext.Role) && !(resellerContext.Role == model.ResellerRoleSubagent && resellerContext.CanCreateInvitations) {
+	if !resellerManagementWriteAllowed(resellerContext.Role) {
 		middleware.AbortResellerRequest(c, http.StatusForbidden, middleware.ResellerErrorForbidden, "reseller write forbidden")
 		return
 	}
@@ -694,11 +520,7 @@ func RevokeResellerManagementInvitation(c *gin.Context) {
 	if !valid {
 		return
 	}
-	var subagentMemberId *int
-	if resellerContext.Role == model.ResellerRoleSubagent {
-		subagentMemberId = &resellerContext.MemberId
-	}
-	record, err := model.RevokeResellerInvitationRecord(resellerContext.ResellerId, invitationId, subagentMemberId)
+	record, err := model.RevokeResellerInvitationRecord(resellerContext.ResellerId, invitationId)
 	switch {
 	case err == nil:
 		writeResellerAdminSuccess(c, http.StatusOK, record)
@@ -726,7 +548,7 @@ func ConsumeResellerRegistrationInvitation(c *gin.Context) {
 		middleware.AbortResellerRequest(c, http.StatusBadRequest, middleware.ResellerErrorInvalidRequest, "invalid request")
 		return
 	}
-	record, err := model.ConsumeResellerInvitationRecord(request.Token, request.Subject, request.MatrixName, request.Phone)
+	record, err := model.ConsumeResellerInvitationRecord(request.Token, request.Subject, request.MatrixName, request.Phone, request.TenantIsolated)
 	switch {
 	case err == nil:
 		writeResellerAdminSuccess(c, http.StatusCreated, record)
@@ -760,7 +582,7 @@ func RegisterResellerCustomerByHost(c *gin.Context) {
 		middleware.AbortResellerRequest(c, http.StatusBadRequest, middleware.ResellerErrorInvalidRequest, "invalid request")
 		return
 	}
-	record, err := model.RegisterResellerCustomerByHost(request.Host, request.Subject, request.MatrixName, request.Phone)
+	record, err := model.RegisterResellerCustomerByHost(request.Host, request.Subject, request.MatrixName, request.Phone, request.TenantIsolated)
 	switch {
 	case err == nil:
 		writeResellerAdminSuccess(c, http.StatusOK, record)

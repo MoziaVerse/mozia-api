@@ -63,7 +63,8 @@ func GetResellerPlatformPricing(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if _, err := model.GetResellerAdminRecord(resellerId); err != nil {
+	adminRecord, err := model.GetResellerAdminRecord(resellerId)
+	if err != nil {
 		handleResellerPricingError(c, err)
 		return
 	}
@@ -80,9 +81,10 @@ func GetResellerPlatformPricing(c *gin.Context) {
 	}
 	models := resellerPricingModels()
 	writeResellerAdminSuccess(c, http.StatusOK, gin.H{
-		"models":             models,
-		"official_discounts": resellerPricingOfficialDiscounts(models),
-		"rules":              wholesale,
+		"models":                              models,
+		"official_discounts":                  resellerPricingOfficialDiscounts(models),
+		"default_wholesale_official_discount": adminRecord.DefaultWholesaleDiscount,
+		"rules":                               wholesale,
 	})
 }
 
@@ -95,7 +97,7 @@ func CreateResellerPlatformWholesalePrice(c *gin.Context) {
 	if !ok {
 		return
 	}
-	rule, err := createResellerPriceRule(resellerId, model.ResellerPriceRuleKindWholesale, request, "platform", nil)
+	rule, err := createResellerPriceRule(resellerId, model.ResellerPriceRuleKindWholesale, request, "platform")
 	if err != nil {
 		handleResellerPricingError(c, err)
 		return
@@ -165,7 +167,7 @@ func CreateResellerPlatformCustomerRetailPrice(c *gin.Context) {
 		return
 	}
 	request.CustomerId = &customerId
-	rule, err := createResellerPriceRule(resellerId, model.ResellerPriceRuleKindRetail, request, actor, nil)
+	rule, err := createResellerPriceRule(resellerId, model.ResellerPriceRuleKindRetail, request, actor)
 	if err != nil {
 		handleResellerPricingError(c, err)
 		return
@@ -218,31 +220,32 @@ func GetResellerManagementPricing(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if resellerContext.Role == model.ResellerRoleSubagent && !resellerContext.CanManagePricing {
-		middleware.AbortResellerRequest(c, http.StatusForbidden, middleware.ResellerErrorForbidden, "reseller pricing forbidden")
-		return
-	}
 	customerId, ok := optionalPositiveQueryID(c, "customer_id")
 	if !ok {
 		return
 	}
-	var records []model.ResellerPriceRuleRecord
-	var err error
-	if resellerContext.Role == model.ResellerRoleSubagent {
-		records, err = model.ListResellerSubagentPriceRules(resellerContext.ResellerId, resellerContext.MemberId, customerId)
-	} else {
-		records, err = model.ListResellerPriceRules(resellerContext.ResellerId, customerId)
-	}
+	records, err := model.ListResellerPriceRules(resellerContext.ResellerId, customerId)
 	if err != nil {
 		handleResellerPricingError(c, err)
 		return
 	}
 	models := resellerPricingModels()
-	writeResellerAdminSuccess(c, http.StatusOK, gin.H{
+	payload := gin.H{
 		"models":             models,
 		"official_discounts": resellerPricingOfficialDiscounts(models),
 		"rules":              records,
-	})
+	}
+	if model.DB != nil && model.DB.Migrator().HasTable(&model.ResellerAccount{}) {
+		if acc, accErr := model.GetResellerAccountView(resellerContext.ResellerId); accErr == nil {
+			payload["default_wholesale_official_discount"] = acc.DefaultWholesaleOfficialDiscount
+		}
+	}
+	if model.DB != nil && model.DB.Migrator().HasTable(&model.ResellerPricePlan{}) {
+		if plans, pErr := model.ListResellerPricePlans(resellerContext.ResellerId); pErr == nil {
+			payload["price_plans"] = plans
+		}
+	}
+	writeResellerAdminSuccess(c, http.StatusOK, payload)
 }
 
 func resellerPricingModels() []string {
@@ -270,7 +273,7 @@ func CreateResellerManagementRetailPrice(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !resellerManagementWriteAllowed(resellerContext.Role) && !(resellerContext.Role == model.ResellerRoleSubagent && resellerContext.CanManagePricing) {
+	if !resellerManagementWriteAllowed(resellerContext.Role) {
 		middleware.AbortResellerRequest(c, http.StatusForbidden, middleware.ResellerErrorForbidden, "reseller pricing write forbidden")
 		return
 	}
@@ -278,15 +281,7 @@ func CreateResellerManagementRetailPrice(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var requiredSubagentMemberId *int
-	if resellerContext.Role == model.ResellerRoleSubagent {
-		if request.CustomerId == nil {
-			middleware.AbortResellerRequest(c, http.StatusBadRequest, middleware.ResellerErrorInvalidRequest, "subagent pricing requires customer_id")
-			return
-		}
-		requiredSubagentMemberId = &resellerContext.MemberId
-	}
-	rule, err := createResellerPriceRule(resellerContext.ResellerId, model.ResellerPriceRuleKindRetail, request, resellerContext.Subject, requiredSubagentMemberId)
+	rule, err := createResellerPriceRule(resellerContext.ResellerId, model.ResellerPriceRuleKindRetail, request, resellerContext.Subject)
 	if err != nil {
 		handleResellerPricingError(c, err)
 		return
@@ -299,31 +294,24 @@ func PreviewResellerManagementPricing(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if resellerContext.Role == model.ResellerRoleSubagent && !resellerContext.CanManagePricing {
-		middleware.AbortResellerRequest(c, http.StatusForbidden, middleware.ResellerErrorForbidden, "reseller pricing forbidden")
-		return
-	}
 	request, baseQuota, ok := resellerPricingPreviewBody(c, true)
 	if !ok {
 		return
 	}
 	customerId := 0
+	var pricePlanId int64
 	if request.CustomerId != nil {
 		customerId = *request.CustomerId
-		var err error
-		if resellerContext.Role == model.ResellerRoleSubagent {
-			_, err = model.GetResellerSubagentCustomerRecord(resellerContext.ResellerId, resellerContext.MemberId, customerId)
-		} else {
-			_, err = model.GetResellerCustomerRecord(resellerContext.ResellerId, customerId, false)
-		}
+		cust, err := model.GetResellerCustomerRecord(resellerContext.ResellerId, customerId, false)
 		if err != nil {
 			handleResellerPricingError(c, err)
 			return
 		}
+		pricePlanId = cust.PricePlanId
 	}
 	modelName := strings.TrimSpace(request.Model)
 	now := common.GetTimestamp()
-	retail, err := model.ResolveResellerRetailPrice(resellerContext.ResellerId, customerId, modelName, now)
+	retail, err := model.ResolveResellerRetailPriceWithPlan(resellerContext.ResellerId, customerId, pricePlanId, modelName, now)
 	if err != nil {
 		handleResellerPricingError(c, err)
 		return
@@ -339,11 +327,12 @@ func PreviewResellerManagementPricing(c *gin.Context) {
 			handleResellerPricingError(c, err)
 			return
 		}
+		retail.Mode = model.ResellerPriceModeOfficialDiscount
 		retail.RuleId = 0
 		retail.RuleVersion = 0
 		retail.Source = "override"
 	}
-	if retail.MultiplierPPM < wholesale.MultiplierPPM {
+	if retail.Mode != model.ResellerPriceModeCustomExpr && retail.MultiplierPPM < wholesale.MultiplierPPM {
 		handleResellerPricingError(c, model.ErrResellerPriceMarginConflict)
 		return
 	}
@@ -356,6 +345,9 @@ func PreviewResellerManagementPricing(c *gin.Context) {
 	if err != nil {
 		handleResellerPricingError(c, err)
 		return
+	}
+	if retailQuota < wholesaleQuota {
+		retailQuota = wholesaleQuota
 	}
 	writeResellerAdminSuccess(c, http.StatusOK, resellerManagementPreviewResponse{
 		Model: modelName, BaseQuota: strconv.FormatInt(baseQuota, 10), CustomerId: request.CustomerId,
@@ -380,7 +372,7 @@ func resellerPriceRuleBody(c *gin.Context, allowCustomer bool) (resellerPriceRul
 	return request, true
 }
 
-func createResellerPriceRule(resellerId int, kind string, request resellerPriceRuleRequest, createdBy string, requiredSubagentMemberId *int) (*model.ResellerPriceRule, error) {
+func createResellerPriceRule(resellerId int, kind string, request resellerPriceRuleRequest, createdBy string) (*model.ResellerPriceRule, error) {
 	if !common.StringsContains(resellerPricingModels(), strings.TrimSpace(request.Model)) {
 		return nil, model.ErrResellerPricingModelUnavailable
 	}
@@ -396,7 +388,6 @@ func createResellerPriceRule(resellerId int, kind string, request resellerPriceR
 		ResellerId: resellerId, Kind: kind, ModelName: request.Model, CustomerId: customerId,
 		MultiplierPPM: multiplierPPM, ExpectedVersion: request.ExpectedVersion,
 		Enabled: true, EffectiveAt: common.GetTimestamp(), CreatedBy: createdBy,
-		RequiredSubagentMemberId: requiredSubagentMemberId,
 	})
 }
 

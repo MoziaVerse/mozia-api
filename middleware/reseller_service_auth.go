@@ -32,6 +32,8 @@ const (
 	ResellerErrorInvitationExpired   = "reseller_invitation_expired"
 	ResellerErrorInvitationRevoked   = "reseller_invitation_revoked"
 	ResellerErrorInvitationConsumed  = "reseller_invitation_consumed"
+	ResellerErrorInsufficientBalance = "reseller_insufficient_balance"
+	ResellerErrorPricePlanInUse      = "reseller_price_plan_in_use"
 	ResellerErrorInternal            = "reseller_internal_error"
 
 	resellerContextKey        = "reseller_context"

@@ -2,8 +2,7 @@ package model
 
 import (
 	"math"
-	"sort"
-	"strconv"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,46 +12,40 @@ import (
 )
 
 type ResellerUsageItem struct {
-	CustomerId       int    `json:"customer_id"`
-	Model            string `json:"model"`
-	RequestCount     int64  `json:"request_count"`
-	PromptTokens     int64  `json:"prompt_tokens"`
-	CompletionTokens int64  `json:"completion_tokens"`
-	TotalTokens      int64  `json:"total_tokens"`
-	CustomerQuota    int64  `json:"customer_quota"`
-	WholesaleQuota   int64  `json:"-"`
+	CustomerId        int    `json:"customer_id"`
+	Model             string `json:"model"`
+	RequestCount      int64  `json:"request_count"`
+	PromptTokens      int64  `json:"prompt_tokens"`
+	CompletionTokens  int64  `json:"completion_tokens"`
+	CachedTokens      int64  `json:"cached_tokens"`
+	TotalTokens       int64  `json:"total_tokens"`
+	CustomerQuota     int64  `json:"customer_quota"`
+	WholesaleQuota    int64  `json:"-"`
+	UpstreamCostQuota int64  `json:"-"`
 }
 
 type ResellerUsageSummary struct {
-	RequestCount     int64 `json:"request_count"`
-	PromptTokens     int64 `json:"prompt_tokens"`
-	CompletionTokens int64 `json:"completion_tokens"`
-	TotalTokens      int64 `json:"total_tokens"`
-	CustomerQuota    int64 `json:"customer_quota"`
-	WholesaleQuota   int64 `json:"-"`
-	ModelCount       int   `json:"model_count"`
+	RequestCount      int64 `json:"request_count"`
+	PromptTokens      int64 `json:"prompt_tokens"`
+	CompletionTokens  int64 `json:"completion_tokens"`
+	CachedTokens      int64 `json:"cached_tokens"`
+	TotalTokens       int64 `json:"total_tokens"`
+	CustomerQuota     int64 `json:"customer_quota"`
+	WholesaleQuota    int64 `json:"-"`
+	UpstreamCostQuota int64 `json:"-"`
+	ModelCount        int   `json:"model_count"`
 }
 
 type ResellerUsageResult struct {
-	Summary       ResellerUsageSummary         `json:"summary"`
-	Items         []ResellerUsageItem          `json:"items"`
-	DailySpend    []ResellerDailyUsageSpend    `json:"daily_spend"`
-	SubagentSpend []ResellerSubagentUsageSpend `json:"subagent_spend"`
+	Summary    ResellerUsageSummary      `json:"summary"`
+	Items      []ResellerUsageItem       `json:"items"`
+	DailySpend []ResellerDailyUsageSpend `json:"daily_spend"`
 }
 
 type ResellerDailyUsageSpend struct {
-	Date          string `json:"date"`
-	CustomerQuota int64  `json:"customer_quota"`
-}
-
-type ResellerSubagentUsageSpend struct {
-	SubagentMemberId int   `json:"subagent_member_id"`
-	RequestCount     int64 `json:"request_count"`
-	PromptTokens     int64 `json:"prompt_tokens"`
-	CompletionTokens int64 `json:"completion_tokens"`
-	TotalTokens      int64 `json:"total_tokens"`
-	CustomerQuota    int64 `json:"customer_quota"`
-	WholesaleQuota   int64 `json:"-"`
+	Date           string `json:"date"`
+	CustomerQuota  int64  `json:"customer_quota"`
+	WholesaleQuota int64  `json:"-"`
 }
 
 type ResellerTaskItem struct {
@@ -75,20 +68,12 @@ type ResellerTaskPage struct {
 	Items    []ResellerTaskItem `json:"items"`
 }
 
-type resellerUsageSettlementRow struct {
-	CustomerId           int
-	SubagentMemberId     int
-	ModelName            string
-	ActualCustomerQuota  int64
-	ActualWholesaleQuota int64
-	UsageJSON            string
-	CreatedAt            int64
-}
-
 type resellerTaskUsageJSON struct {
 	Kind             string `json:"kind"`
 	PromptTokens     int64  `json:"prompt_tokens"`
 	CompletionTokens int64  `json:"completion_tokens"`
+	CachedTokens     int64  `json:"cached_tokens"`
+	CacheTokens      int64  `json:"cache_tokens"`
 	InputTokens      int64  `json:"input_tokens"`
 	OutputTokens     int64  `json:"output_tokens"`
 	TotalTokens      int64  `json:"total_tokens"`
@@ -108,121 +93,210 @@ type resellerTaskRow struct {
 	Properties Properties
 }
 
-func ListResellerUsage(resellerId int, customerId *int, startTimestamp *int64, endTimestamp *int64, modelName *string, subagentMemberId *int) (*ResellerUsageResult, error) {
-	// ponytail: parse usage JSON in Go for SQLite/MySQL parity; add normalized token columns if full-history scans become costly.
-	rows := make([]resellerUsageSettlementRow, 0)
-	query := DB.Model(&ResellerRequestSettlement{}).
-		Select("reseller_request_settlements.customer_id, CASE WHEN usage_customer.subagent_member_id IS NOT NULL AND reseller_request_settlements.created_at >= usage_customer.subagent_assigned_at THEN usage_customer.subagent_member_id ELSE 0 END AS subagent_member_id, reseller_request_settlements.model_name, reseller_request_settlements.actual_customer_quota, reseller_request_settlements.actual_wholesale_quota, reseller_request_settlements.usage_json, reseller_request_settlements.created_at").
-		Joins("LEFT JOIN reseller_customers AS usage_customer ON usage_customer.id = reseller_request_settlements.customer_id AND usage_customer.reseller_id = reseller_request_settlements.reseller_id").
-		Where("reseller_request_settlements.reseller_id = ? AND reseller_request_settlements.status = ?", resellerId, ResellerSettlementStatusSettled)
-	if subagentMemberId != nil {
-		query = query.Where("usage_customer.subagent_member_id = ? AND reseller_request_settlements.created_at >= usage_customer.subagent_assigned_at", *subagentMemberId)
+type resellerAggregatedItemRow struct {
+	CustomerId        int
+	ModelName         string
+	RequestCount      int64
+	PromptTokens      int64
+	CompletionTokens  int64
+	CachedTokens      int64
+	TotalTokens       int64
+	CustomerQuota     int64
+	WholesaleQuota    int64
+	UpstreamCostQuota int64
+}
+
+func isUTCDayAlignedRange(startTimestamp *int64, endTimestamp *int64) (string, string, bool) {
+	if startTimestamp == nil && endTimestamp == nil {
+		return "", "", true
 	}
-	if customerId != nil {
-		query = query.Where("reseller_request_settlements.customer_id = ?", *customerId)
+	if startTimestamp == nil || endTimestamp == nil || *startTimestamp < 0 || *endTimestamp < *startTimestamp {
+		return "", "", false
 	}
-	if startTimestamp != nil && endTimestamp != nil {
-		query = query.Where("reseller_request_settlements.created_at >= ? AND reseller_request_settlements.created_at <= ?", *startTimestamp, *endTimestamp)
+	if *startTimestamp%86400 != 0 || (*endTimestamp+1)%86400 != 0 {
+		return "", "", false
 	}
-	if modelName != nil {
-		query = query.Where("reseller_request_settlements.model_name = ?", *modelName)
-	}
-	if err := query.Order("reseller_request_settlements.customer_id ASC").Order("reseller_request_settlements.model_name ASC").Order("reseller_request_settlements.id ASC").Find(&rows).Error; err != nil {
-		return nil, err
+	startDate := time.Unix(*startTimestamp, 0).UTC().Format("2006-01-02")
+	endDate := time.Unix(*endTimestamp, 0).UTC().Format("2006-01-02")
+	return startDate, endDate, true
+}
+
+// ListResellerUsage queries pre-aggregated daily usage rows (or SQL GROUP BY on
+// structured integer columns for sub-day second-precision filters), never loading
+// individual request rows or usage_json into Go memory.
+func ListResellerUsage(resellerId int, customerId *int, startTimestamp *int64, endTimestamp *int64, modelName *string) (*ResellerUsageResult, error) {
+	result := &ResellerUsageResult{
+		Items:      make([]ResellerUsageItem, 0),
+		DailySpend: make([]ResellerDailyUsageSpend, 0),
 	}
 
-	result := &ResellerUsageResult{
-		Items:         make([]ResellerUsageItem, 0),
-		DailySpend:    make([]ResellerDailyUsageSpend, 0),
-		SubagentSpend: make([]ResellerSubagentUsageSpend, 0),
+	startDate, endDate, dayAligned := isUTCDayAlignedRange(startTimestamp, endTimestamp)
+	if dayAligned && DB.Migrator().HasTable(&ResellerUsageDaily{}) {
+		return listResellerUsageFromDailyTable(resellerId, customerId, startDate, endDate, modelName)
 	}
-	if len(rows) == 0 {
+	return listResellerUsageFromStructuredColumns(resellerId, customerId, startTimestamp, endTimestamp, modelName, result)
+}
+
+func listResellerUsageFromDailyTable(resellerId int, customerId *int, startDate string, endDate string, modelName *string) (*ResellerUsageResult, error) {
+	result := &ResellerUsageResult{
+		Items:      make([]ResellerUsageItem, 0),
+		DailySpend: make([]ResellerDailyUsageSpend, 0),
+	}
+
+	baseScope := func() *gorm.DB {
+		q := DB.Model(&ResellerUsageDaily{}).Where("reseller_id = ?", resellerId)
+		if customerId != nil {
+			q = q.Where("customer_id = ?", *customerId)
+		}
+		if startDate != "" && endDate != "" {
+			q = q.Where("usage_date >= ? AND usage_date <= ?", startDate, endDate)
+		}
+		if modelName != nil {
+			q = q.Where("model_name = ?", strings.TrimSpace(*modelName))
+		}
+		return q
+	}
+
+	var itemRows []resellerAggregatedItemRow
+	if err := baseScope().
+		Select("customer_id, model_name, COALESCE(SUM(request_count), 0) AS request_count, COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens, COALESCE(SUM(completion_tokens), 0) AS completion_tokens, COALESCE(SUM(cached_tokens), 0) AS cached_tokens, COALESCE(SUM(total_tokens), 0) AS total_tokens, COALESCE(SUM(customer_quota), 0) AS customer_quota, COALESCE(SUM(wholesale_quota), 0) AS wholesale_quota, COALESCE(SUM(upstream_cost_quota), 0) AS upstream_cost_quota").
+		Group("customer_id, model_name").
+		Having("COALESCE(SUM(request_count), 0) > 0 OR COALESCE(SUM(customer_quota), 0) > 0 OR COALESCE(SUM(wholesale_quota), 0) > 0").
+		Order("customer_id ASC, model_name ASC").
+		Scan(&itemRows).Error; err != nil {
+		return nil, err
+	}
+	if len(itemRows) == 0 {
 		return result, nil
 	}
 
-	aggregated := make(map[string]*ResellerUsageItem, len(rows))
-	dailySpend := make(map[string]*ResellerDailyUsageSpend)
-	subagentSpend := make(map[int]*ResellerSubagentUsageSpend)
-	for _, row := range rows {
-		if row.ActualCustomerQuota < 0 || row.ActualWholesaleQuota < 0 ||
-			result.Summary.CustomerQuota > math.MaxInt64-row.ActualCustomerQuota ||
-			result.Summary.WholesaleQuota > math.MaxInt64-row.ActualWholesaleQuota {
-			return nil, ErrResellerQuotaOverflow
-		}
-		result.Summary.CustomerQuota += row.ActualCustomerQuota
-		result.Summary.WholesaleQuota += row.ActualWholesaleQuota
-		modelName := strings.TrimSpace(row.ModelName)
-		key := strconv.Itoa(row.CustomerId) + "\x00" + modelName
-		item, ok := aggregated[key]
-		if !ok {
-			item = &ResellerUsageItem{
-				CustomerId: row.CustomerId,
-				Model:      modelName,
-			}
-			aggregated[key] = item
-		}
-		promptTokens, completionTokens, totalTokens := parseResellerUsageTokens(row.UsageJSON)
-		date := time.Unix(row.CreatedAt, 0).UTC().Format("2006-01-02")
-		day := dailySpend[date]
-		if day == nil {
-			day = &ResellerDailyUsageSpend{Date: date}
-			dailySpend[date] = day
-		}
-		day.CustomerQuota += row.ActualCustomerQuota
-		if row.SubagentMemberId > 0 {
-			spend := subagentSpend[row.SubagentMemberId]
-			if spend == nil {
-				spend = &ResellerSubagentUsageSpend{SubagentMemberId: row.SubagentMemberId}
-				subagentSpend[row.SubagentMemberId] = spend
-			}
-			spend.RequestCount++
-			spend.PromptTokens += promptTokens
-			spend.CompletionTokens += completionTokens
-			spend.TotalTokens += totalTokens
-			spend.CustomerQuota += row.ActualCustomerQuota
-			spend.WholesaleQuota += row.ActualWholesaleQuota
-		}
-		item.RequestCount++
-		item.PromptTokens += promptTokens
-		item.CompletionTokens += completionTokens
-		item.TotalTokens += totalTokens
-		item.CustomerQuota += row.ActualCustomerQuota
-		item.WholesaleQuota += row.ActualWholesaleQuota
+	if err := populateResellerUsageItemsAndSummary(result, itemRows); err != nil {
+		return nil, err
 	}
 
-	result.Items = make([]ResellerUsageItem, 0, len(aggregated))
-	models := make(map[string]struct{}, len(aggregated))
-	for _, item := range aggregated {
-		result.Summary.RequestCount += item.RequestCount
-		result.Summary.PromptTokens += item.PromptTokens
-		result.Summary.CompletionTokens += item.CompletionTokens
-		result.Summary.TotalTokens += item.TotalTokens
-		result.Items = append(result.Items, *item)
-		models[item.Model] = struct{}{}
+	var dailyRows []struct {
+		UsageDate      string
+		CustomerQuota  int64
+		WholesaleQuota int64
 	}
-	sort.Slice(result.Items, func(i, j int) bool {
-		if result.Items[i].CustomerId != result.Items[j].CustomerId {
-			return result.Items[i].CustomerId < result.Items[j].CustomerId
+	if err := baseScope().
+		Select("usage_date, COALESCE(SUM(customer_quota), 0) AS customer_quota, COALESCE(SUM(wholesale_quota), 0) AS wholesale_quota").
+		Group("usage_date").
+		Having("COALESCE(SUM(request_count), 0) > 0 OR COALESCE(SUM(customer_quota), 0) > 0 OR COALESCE(SUM(wholesale_quota), 0) > 0").
+		Order("usage_date ASC").
+		Scan(&dailyRows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range dailyRows {
+		result.DailySpend = append(result.DailySpend, ResellerDailyUsageSpend{
+			Date:           row.UsageDate,
+			CustomerQuota:  row.CustomerQuota,
+			WholesaleQuota: row.WholesaleQuota,
+		})
+	}
+	return result, nil
+}
+
+func listResellerUsageFromStructuredColumns(resellerId int, customerId *int, startTimestamp *int64, endTimestamp *int64, modelName *string, result *ResellerUsageResult) (*ResellerUsageResult, error) {
+	baseScope := func() *gorm.DB {
+		q := DB.Model(&ResellerRequestSettlement{}).
+			Where("reseller_id = ? AND status = ?", resellerId, ResellerSettlementStatusSettled)
+		if customerId != nil {
+			q = q.Where("customer_id = ?", *customerId)
 		}
-		return result.Items[i].Model < result.Items[j].Model
-	})
-	result.Summary.ModelCount = len(models)
-	for _, day := range dailySpend {
-		result.DailySpend = append(result.DailySpend, *day)
-	}
-	sort.Slice(result.DailySpend, func(i, j int) bool {
-		return result.DailySpend[i].Date < result.DailySpend[j].Date
-	})
-	for _, spend := range subagentSpend {
-		result.SubagentSpend = append(result.SubagentSpend, *spend)
-	}
-	sort.Slice(result.SubagentSpend, func(i, j int) bool {
-		if result.SubagentSpend[i].CustomerQuota != result.SubagentSpend[j].CustomerQuota {
-			return result.SubagentSpend[i].CustomerQuota > result.SubagentSpend[j].CustomerQuota
+		if startTimestamp != nil && endTimestamp != nil {
+			q = q.Where("created_at >= ? AND created_at <= ?", *startTimestamp, *endTimestamp)
 		}
-		return result.SubagentSpend[i].SubagentMemberId < result.SubagentSpend[j].SubagentMemberId
+		if modelName != nil {
+			q = q.Where("model_name = ?", strings.TrimSpace(*modelName))
+		}
+		return q
+	}
+
+	var itemRows []resellerAggregatedItemRow
+	if err := baseScope().
+		Select("customer_id, model_name, COUNT(*) AS request_count, COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens, COALESCE(SUM(completion_tokens), 0) AS completion_tokens, COALESCE(SUM(cached_tokens), 0) AS cached_tokens, COALESCE(SUM(total_tokens), 0) AS total_tokens, COALESCE(SUM(actual_customer_quota), 0) AS customer_quota, COALESCE(SUM(actual_wholesale_quota), 0) AS wholesale_quota, COALESCE(SUM(upstream_cost_quota), 0) AS upstream_cost_quota").
+		Group("customer_id, model_name").
+		Order("customer_id ASC, model_name ASC").
+		Scan(&itemRows).Error; err != nil {
+		return nil, err
+	}
+	if len(itemRows) == 0 {
+		return result, nil
+	}
+	if err := populateResellerUsageItemsAndSummary(result, itemRows); err != nil {
+		return nil, err
+	}
+
+	dayBucketExpr := "created_at / 86400"
+	if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
+		dayBucketExpr = "FLOOR(created_at / 86400)"
+	}
+	var bucketRows []struct {
+		DayIndex       int64
+		CustomerQuota  int64
+		WholesaleQuota int64
+	}
+	if err := baseScope().
+		Select(dayBucketExpr + " AS day_index, COALESCE(SUM(actual_customer_quota), 0) AS customer_quota, COALESCE(SUM(actual_wholesale_quota), 0) AS wholesale_quota").
+		Group(dayBucketExpr).
+		Order("day_index ASC").
+		Scan(&bucketRows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range bucketRows {
+		result.DailySpend = append(result.DailySpend, ResellerDailyUsageSpend{
+			Date:           time.Unix(row.DayIndex*86400, 0).UTC().Format("2006-01-02"),
+			CustomerQuota:  row.CustomerQuota,
+			WholesaleQuota: row.WholesaleQuota,
+		})
+	}
+	slices.SortFunc(result.DailySpend, func(a, b ResellerDailyUsageSpend) int {
+		return strings.Compare(a.Date, b.Date)
 	})
 	return result, nil
+}
+
+func populateResellerUsageItemsAndSummary(result *ResellerUsageResult, itemRows []resellerAggregatedItemRow) error {
+	models := make(map[string]struct{}, len(itemRows))
+	result.Items = make([]ResellerUsageItem, 0, len(itemRows))
+	for _, row := range itemRows {
+		if row.CustomerQuota < 0 || row.WholesaleQuota < 0 ||
+			result.Summary.CustomerQuota > math.MaxInt64-row.CustomerQuota ||
+			result.Summary.WholesaleQuota > math.MaxInt64-row.WholesaleQuota {
+			return ErrResellerQuotaOverflow
+		}
+		trimmedModel := strings.TrimSpace(row.ModelName)
+		models[trimmedModel] = struct{}{}
+		result.Summary.RequestCount += row.RequestCount
+		result.Summary.PromptTokens += row.PromptTokens
+		result.Summary.CompletionTokens += row.CompletionTokens
+		result.Summary.CachedTokens += row.CachedTokens
+		result.Summary.TotalTokens += row.TotalTokens
+		result.Summary.CustomerQuota += row.CustomerQuota
+		result.Summary.WholesaleQuota += row.WholesaleQuota
+		result.Summary.UpstreamCostQuota += row.UpstreamCostQuota
+		result.Items = append(result.Items, ResellerUsageItem{
+			CustomerId:        row.CustomerId,
+			Model:             trimmedModel,
+			RequestCount:      row.RequestCount,
+			PromptTokens:      row.PromptTokens,
+			CompletionTokens:  row.CompletionTokens,
+			CachedTokens:      row.CachedTokens,
+			TotalTokens:       row.TotalTokens,
+			CustomerQuota:     row.CustomerQuota,
+			WholesaleQuota:    row.WholesaleQuota,
+			UpstreamCostQuota: row.UpstreamCostQuota,
+		})
+	}
+	slices.SortFunc(result.Items, func(a, b ResellerUsageItem) int {
+		if a.CustomerId != b.CustomerId {
+			return a.CustomerId - b.CustomerId
+		}
+		return strings.Compare(a.Model, b.Model)
+	})
+	result.Summary.ModelCount = len(models)
+	return nil
 }
 
 func ListResellerCustomerTasks(customer *ResellerCustomerRecord, page int, pageSize int, startTimestamp *int64, endTimestamp *int64, taskID *string) (*ResellerTaskPage, error) {
@@ -282,25 +356,14 @@ func ListResellerCustomerTasks(customer *ResellerCustomerRecord, page int, pageS
 	return taskPage, nil
 }
 
-func ListResellerTasks(resellerId int, page int, pageSize int, startTimestamp *int64, endTimestamp *int64, taskID *string, subagentMemberId *int) (*ResellerTaskPage, error) {
+func ListResellerTasks(resellerId int, page int, pageSize int, startTimestamp *int64, endTimestamp *int64, taskID *string) (*ResellerTaskPage, error) {
 	taskPage := &ResellerTaskPage{
 		Page:     page,
 		PageSize: pageSize,
 		Items:    make([]ResellerTaskItem, 0),
 	}
 
-	var customers []ResellerCustomerRecord
-	var err error
-	if subagentMemberId == nil {
-		customers, err = ListResellerCustomerRecords(resellerId, false)
-	} else {
-		customers, err = ListResellerSubagentCustomerRecords(resellerId, *subagentMemberId)
-		for i := range customers {
-			if customers[i].SubagentAssignedAt > customers[i].JoinedAt {
-				customers[i].JoinedAt = customers[i].SubagentAssignedAt
-			}
-		}
-	}
+	customers, err := ListResellerCustomerRecords(resellerId, false)
 	if err != nil {
 		return nil, err
 	}
@@ -318,7 +381,6 @@ func ListResellerTasks(resellerId int, page int, pageSize int, startTimestamp *i
 
 	var scope *gorm.DB
 	hasCustomerWithUser := false
-	// ponytail: keep per-customer join boundaries with ORs; add task tenancy snapshots if customer counts make the query too large.
 	for _, customer := range userCustomerMap {
 		startBound := customer.JoinedAt
 		if startTimestamp != nil && *startTimestamp > startBound {
@@ -380,13 +442,13 @@ func ListResellerTasks(resellerId int, page int, pageSize int, startTimestamp *i
 	return taskPage, nil
 }
 
-func parseResellerUsageTokens(raw string) (int64, int64, int64) {
+func parseResellerUsageTokenDetails(raw string) (int64, int64, int64, int64) {
 	if strings.TrimSpace(raw) == "" {
-		return 0, 0, 0
+		return 0, 0, 0, 0
 	}
 	var usage resellerTaskUsageJSON
 	if err := common.UnmarshalJsonStr(raw, &usage); err != nil {
-		return 0, 0, 0
+		return 0, 0, 0, 0
 	}
 	promptTokens := usage.PromptTokens
 	if promptTokens == 0 {
@@ -396,9 +458,13 @@ func parseResellerUsageTokens(raw string) (int64, int64, int64) {
 	if completionTokens == 0 {
 		completionTokens = usage.OutputTokens
 	}
+	cachedTokens := usage.CachedTokens
+	if cachedTokens == 0 {
+		cachedTokens = usage.CacheTokens
+	}
 	totalTokens := usage.TotalTokens
 	if totalTokens == 0 {
 		totalTokens = promptTokens + completionTokens
 	}
-	return promptTokens, completionTokens, totalTokens
+	return max(promptTokens, 0), max(completionTokens, 0), max(cachedTokens, 0), max(totalTokens, 0)
 }

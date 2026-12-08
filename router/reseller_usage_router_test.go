@@ -49,13 +49,6 @@ type resellerUsageEnvelopeData struct {
 		CustomerQuota        string `json:"customer_quota"`
 		CustomerQuotaDisplay string `json:"customer_quota_display"`
 	} `json:"model_spend"`
-	SubagentSpend []struct {
-		SubagentMemberId     int    `json:"subagent_member_id"`
-		RequestCount         string `json:"request_count"`
-		TotalTokens          string `json:"total_tokens"`
-		CustomerQuota        string `json:"customer_quota"`
-		CustomerQuotaDisplay string `json:"customer_quota_display"`
-	} `json:"subagent_spend"`
 }
 
 type resellerTasksEnvelopeData struct {
@@ -375,33 +368,6 @@ func TestResellerManagementUsageAndTasksContract(t *testing.T) {
 		"X-Reseller-Subject": "usage-owner-a",
 		"X-Reseller-Host":    "usage-a.example.com",
 	}
-	crossTenantSubagent := request(http.MethodPost, "/api/internal/v1/reseller/management/members/subagents", fmt.Sprintf(`{"name":"越权客户组","customer_id":%d}`, customerB.Id), "matrix-reseller-management-test-token", "subagent-cross-tenant_123", ownerHeaders)
-	require.Equal(t, http.StatusNotFound, crossTenantSubagent.Code)
-	createSubagent := request(http.MethodPost, "/api/internal/v1/reseller/management/members/subagents", fmt.Sprintf(`{"name":"华东客户组","customer_id":%d}`, customerD.Id), "matrix-reseller-management-test-token", "subagent-create_123", ownerHeaders)
-	require.Equal(t, http.StatusCreated, createSubagent.Code)
-	createSubagentEnvelope := decodeM2Envelope(t, createSubagent)
-	var subagent model.ResellerMemberRecord
-	require.NoError(t, common.Unmarshal(createSubagentEnvelope.RawData, &subagent))
-	assert.Equal(t, "华东客户组", subagent.Name)
-	assert.Equal(t, customerD.Subject, subagent.Subject)
-	selfAssign := request(http.MethodPatch, fmt.Sprintf("/api/internal/v1/reseller/management/customers/%d/subagent", customerD.Id), fmt.Sprintf(`{"subagent_member_id":%d}`, subagent.Id), "matrix-reseller-management-test-token", "subagent-self-assign_123", ownerHeaders)
-	require.Equal(t, http.StatusConflict, selfAssign.Code)
-	assignAdministratorCandidate := request(http.MethodPatch, fmt.Sprintf("/api/internal/v1/reseller/management/customers/%d/subagent", customerNoUser.Id), fmt.Sprintf(`{"subagent_member_id":%d}`, subagent.Id), "matrix-reseller-management-test-token", "subagent-assign-candidate_123", ownerHeaders)
-	require.Equal(t, http.StatusOK, assignAdministratorCandidate.Code)
-	createFromAssignedCustomer := request(http.MethodPost, "/api/internal/v1/reseller/management/members/subagents", fmt.Sprintf(`{"name":"冲突客户组","customer_id":%d}`, customerNoUser.Id), "matrix-reseller-management-test-token", "subagent-create-assigned_123", ownerHeaders)
-	require.Equal(t, http.StatusConflict, createFromAssignedCustomer.Code)
-	clearAdministratorCandidate := request(http.MethodPatch, fmt.Sprintf("/api/internal/v1/reseller/management/customers/%d/subagent", customerNoUser.Id), `{"subagent_member_id":0}`, "matrix-reseller-management-test-token", "subagent-clear-candidate_123", ownerHeaders)
-	require.Equal(t, http.StatusOK, clearAdministratorCandidate.Code)
-	assignSubagent := request(http.MethodPatch, fmt.Sprintf("/api/internal/v1/reseller/management/customers/%d/subagent", customerA.Id), fmt.Sprintf(`{"subagent_member_id":%d}`, subagent.Id), "matrix-reseller-management-test-token", "subagent-assign_123", ownerHeaders)
-	require.Equal(t, http.StatusOK, assignSubagent.Code)
-	require.NoError(t, db.Model(&model.ResellerCustomer{}).Where("id = ?", customerA.Id).Updates(map[string]any{
-		"subagent_member_id":   subagent.Id,
-		"subagent_assigned_at": int64(115),
-	}).Error)
-	subagentHeaders := map[string]string{
-		"X-Reseller-Subject": subagent.Subject,
-		"X-Reseller-Host":    "usage-a.example.com",
-	}
 
 	t.Run("usage requires management token and tenant headers", func(t *testing.T) {
 		unauthorized := request(http.MethodGet, "/api/internal/v1/reseller/management/usage", "", "matrix-reseller-test-token", "usage-auth_123", viewerHeaders)
@@ -415,161 +381,11 @@ func TestResellerManagementUsageAndTasksContract(t *testing.T) {
 		assert.Equal(t, middleware.ResellerErrorInvalidRequest, missingHeadersEnvelope.Error.Code)
 	})
 
-	t.Run("subagent sees only assigned customers and post-assignment usage", func(t *testing.T) {
-		customers := request(http.MethodGet, "/api/internal/v1/reseller/management/customers", "", "matrix-reseller-management-test-token", "subagent-customers_123", subagentHeaders)
-		require.Equal(t, http.StatusOK, customers.Code)
-		customersEnvelope := decodeM2Envelope(t, customers)
-		var scopedCustomers []resellerM2Customer
-		require.NoError(t, common.Unmarshal(customersEnvelope.RawData, &scopedCustomers))
-		require.Len(t, scopedCustomers, 1)
-		assert.Equal(t, customerA.Id, scopedCustomers[0].Id)
-		assert.Equal(t, "华东客户组", scopedCustomers[0].SubagentName)
-
-		usage := request(http.MethodGet, fmt.Sprintf("/api/internal/v1/reseller/management/usage?customer_id=%d&start_timestamp=100&end_timestamp=140", customerA.Id), "", "matrix-reseller-management-test-token", "subagent-usage_123", subagentHeaders)
-		require.Equal(t, http.StatusOK, usage.Code)
-		usageEnvelope := decodeM2Envelope(t, usage)
-		var data resellerUsageEnvelopeData
-		require.NoError(t, common.Unmarshal(usageEnvelope.RawData, &data))
-		assert.Equal(t, "2", data.Summary.RequestCount)
-		assert.Equal(t, "100", data.Summary.CustomerQuota)
-
-		ownerUsage := request(http.MethodGet, fmt.Sprintf("/api/internal/v1/reseller/management/usage?subagent_member_id=%d&start_timestamp=100&end_timestamp=140", subagent.Id), "", "matrix-reseller-management-test-token", "owner-subagent-usage_123", ownerHeaders)
-		require.Equal(t, http.StatusOK, ownerUsage.Code)
-		ownerUsageEnvelope := decodeM2Envelope(t, ownerUsage)
-		var ownerUsageData resellerUsageEnvelopeData
-		require.NoError(t, common.Unmarshal(ownerUsageEnvelope.RawData, &ownerUsageData))
-		assert.Equal(t, "2", ownerUsageData.Summary.RequestCount)
-		assert.Equal(t, "100", ownerUsageData.Summary.CustomerQuota)
-		require.Len(t, ownerUsageData.SubagentSpend, 1)
-		assert.Equal(t, subagent.Id, ownerUsageData.SubagentSpend[0].SubagentMemberId)
-		assert.Equal(t, "2", ownerUsageData.SubagentSpend[0].RequestCount)
-
-		ownerTasks := request(http.MethodGet, fmt.Sprintf("/api/internal/v1/reseller/management/tasks?subagent_member_id=%d&start_timestamp=100&end_timestamp=140", subagent.Id), "", "matrix-reseller-management-test-token", "owner-subagent-tasks_123", ownerHeaders)
-		require.Equal(t, http.StatusOK, ownerTasks.Code)
-		ownerTasksEnvelope := decodeM2Envelope(t, ownerTasks)
-		var ownerTasksData resellerTasksEnvelopeData
-		require.NoError(t, common.Unmarshal(ownerTasksEnvelope.RawData, &ownerTasksData))
-		assert.Equal(t, int64(3), ownerTasksData.Total)
-
-		missingSubagent := request(http.MethodGet, "/api/internal/v1/reseller/management/usage?subagent_member_id=999999", "", "matrix-reseller-management-test-token", "owner-missing-subagent_123", ownerHeaders)
-		require.Equal(t, http.StatusNotFound, missingSubagent.Code)
-
-		remark := request(http.MethodPatch, fmt.Sprintf("/api/internal/v1/reseller/management/customers/%d/remark", customerA.Id), `{"remark":"子代理重点客户"}`, "matrix-reseller-management-test-token", "subagent-remark_123", subagentHeaders)
-		require.Equal(t, http.StatusOK, remark.Code)
-		payment := request(http.MethodPatch, fmt.Sprintf("/api/internal/v1/reseller/management/customers/%d/reseller-payment", customerA.Id), `{"enabled":false}`, "matrix-reseller-management-test-token", "subagent-payment_123", subagentHeaders)
-		require.Equal(t, http.StatusForbidden, payment.Code)
-		overseas := request(http.MethodPatch, fmt.Sprintf("/api/internal/v1/reseller/management/customers/%d/overseas-model-access", customerA.Id), `{"allowed":true}`, "matrix-reseller-management-test-token", "subagent-overseas_123", subagentHeaders)
-		require.Equal(t, http.StatusForbidden, overseas.Code)
-		var updatedCustomer model.ResellerCustomer
-		require.NoError(t, db.First(&updatedCustomer, customerA.Id).Error)
-		assert.Equal(t, "子代理重点客户", updatedCustomer.Remark)
-
-		forgedRemark := request(http.MethodPatch, fmt.Sprintf("/api/internal/v1/reseller/management/customers/%d/remark", customerD.Id), `{"remark":"越权"}`, "matrix-reseller-management-test-token", "subagent-customer-forged_123", subagentHeaders)
-		require.Equal(t, http.StatusNotFound, forgedRemark.Code)
-
-		for _, path := range []string{
-			fmt.Sprintf("/api/internal/v1/reseller/management/usage?customer_id=%d", customerC.Id),
-			"/api/internal/v1/reseller/management/pricing",
-			"/api/internal/v1/reseller/management/members",
-			"/api/internal/v1/reseller/management/invitations",
-		} {
-			recorder := request(http.MethodGet, path, "", "matrix-reseller-management-test-token", "subagent-forbidden_123", subagentHeaders)
-			assert.Contains(t, []int{http.StatusForbidden, http.StatusNotFound}, recorder.Code)
-		}
-
-		enableCapabilities := request(http.MethodPatch, fmt.Sprintf("/api/internal/v1/reseller/management/members/subagents/%d/capabilities", subagent.Id), `{"can_manage_pricing":true,"can_create_invitations":true,"can_manage_customer_access":true,"can_manage_customer_payment":true}`, "matrix-reseller-management-test-token", "subagent-capabilities_123", ownerHeaders)
-		require.Equal(t, http.StatusOK, enableCapabilities.Code)
-
-		context := request(http.MethodPost, "/api/internal/v1/reseller/context", fmt.Sprintf(`{"subject":%q,"host":"usage-a.example.com"}`, subagent.Subject), "matrix-reseller-test-token", "subagent-context_123", nil)
-		contextEnvelope := decodeM2Envelope(t, context)
-		var contextData resellerM2Profile
-		require.NoError(t, common.Unmarshal(contextEnvelope.RawData, &contextData))
-		assert.Contains(t, contextData.Permissions, "reseller:pricing:write")
-		assert.Contains(t, contextData.Permissions, "reseller:invitations:write")
-		assert.Contains(t, contextData.Permissions, "reseller:customer_access:write")
-		assert.Contains(t, contextData.Permissions, "reseller:customer_payment:write")
-
-		payment = request(http.MethodPatch, fmt.Sprintf("/api/internal/v1/reseller/management/customers/%d/reseller-payment", customerA.Id), `{"enabled":false}`, "matrix-reseller-management-test-token", "subagent-payment-enabled_123", subagentHeaders)
-		require.Equal(t, http.StatusOK, payment.Code)
-		overseas = request(http.MethodPatch, fmt.Sprintf("/api/internal/v1/reseller/management/customers/%d/overseas-model-access", customerA.Id), `{"allowed":true}`, "matrix-reseller-management-test-token", "subagent-overseas-enabled_123", subagentHeaders)
-		require.Equal(t, http.StatusOK, overseas.Code)
-		require.NoError(t, db.First(&updatedCustomer, customerA.Id).Error)
-		require.NotNil(t, updatedCustomer.UseResellerPayment)
-		assert.False(t, *updatedCustomer.UseResellerPayment)
-		var updatedUser model.User
-		require.NoError(t, db.First(&updatedUser, userA.Id).Error)
-		assert.Equal(t, "ext", updatedUser.Group)
-		for _, operation := range []struct {
-			path string
-			body string
-		}{
-			{path: "reseller-payment", body: `{"enabled":false}`},
-			{path: "overseas-model-access", body: `{"allowed":true}`},
-		} {
-			forged := request(http.MethodPatch, fmt.Sprintf("/api/internal/v1/reseller/management/customers/%d/%s", customerD.Id, operation.path), operation.body, "matrix-reseller-management-test-token", "subagent-customer-forged-enabled_123", subagentHeaders)
-			require.Equal(t, http.StatusNotFound, forged.Code)
-		}
-
-		require.NoError(t, db.Create(&model.Ability{Group: "default", Model: "subagent-model", ChannelId: 1, Enabled: true}).Error)
-		_, err := model.CreateResellerPriceRule(model.CreateResellerPriceRuleParams{
-			ResellerId: resellerA.Id, Kind: model.ResellerPriceRuleKindWholesale, ModelName: "subagent-model",
-			MultiplierPPM: 800000, Enabled: true, EffectiveAt: common.GetTimestamp(), CreatedBy: "platform",
-		})
-		require.NoError(t, err)
-		pricing := request(http.MethodGet, "/api/internal/v1/reseller/management/pricing", "", "matrix-reseller-management-test-token", "subagent-pricing_123", subagentHeaders)
-		require.Equal(t, http.StatusOK, pricing.Code)
-		pricingEnvelope := decodeM2Envelope(t, pricing)
-		var pricingData struct {
-			Rules []model.ResellerPriceRuleRecord `json:"rules"`
-		}
-		require.NoError(t, common.Unmarshal(pricingEnvelope.RawData, &pricingData))
-		require.NotEmpty(t, pricingData.Rules)
-		assert.Equal(t, model.ResellerPriceRuleKindWholesale, pricingData.Rules[0].Kind)
-		assert.Equal(t, "subagent-model", pricingData.Rules[0].Model)
-		assert.Equal(t, "0.8", pricingData.Rules[0].Multiplier)
-
-		retail := request(http.MethodPost, "/api/internal/v1/reseller/management/pricing/retail", fmt.Sprintf(`{"model":"subagent-model","multiplier":"1.2","customer_id":%d}`, customerA.Id), "matrix-reseller-management-test-token", "subagent-retail_123", subagentHeaders)
-		require.Equal(t, http.StatusCreated, retail.Code)
-		forgedRetail := request(http.MethodPost, "/api/internal/v1/reseller/management/pricing/retail", fmt.Sprintf(`{"model":"subagent-model","multiplier":"1.2","customer_id":%d}`, customerD.Id), "matrix-reseller-management-test-token", "subagent-retail-forged_123", subagentHeaders)
-		require.Equal(t, http.StatusNotFound, forgedRetail.Code)
-
-		createdInvitationRecorder := request(http.MethodPost, "/api/internal/v1/reseller/management/invitations", `{"expires_in_hours":24}`, "matrix-reseller-management-test-token", "subagent-invite_123", subagentHeaders)
-		createdInvitationEnvelope := decodeM2Envelope(t, createdInvitationRecorder)
-		var createdInvitation resellerM2InvitationCreate
-		require.NoError(t, common.Unmarshal(createdInvitationEnvelope.RawData, &createdInvitation))
-		require.Equal(t, http.StatusCreated, createdInvitationRecorder.Code)
-		require.NotNil(t, createdInvitation.Invitation.SubagentMemberId)
-		assert.Equal(t, subagent.Id, *createdInvitation.Invitation.SubagentMemberId)
-
-		consumeInvitation := request(http.MethodPost, "/api/internal/v1/reseller/registration/invitations/consume", fmt.Sprintf(`{"token":%q,"subject":"subagent-invited-customer","matrix_name":"随机客户","phone":"13700137000"}`, createdInvitation.Token), "matrix-reseller-registration-test-token", "subagent-invite-consume_123", nil)
-		consumeInvitationEnvelope := decodeM2Envelope(t, consumeInvitation)
-		var consumed resellerM2Consume
-		require.NoError(t, common.Unmarshal(consumeInvitationEnvelope.RawData, &consumed))
-		require.Equal(t, http.StatusCreated, consumeInvitation.Code)
-		require.NotNil(t, consumed.Customer.SubagentMemberId)
-		assert.Equal(t, subagent.Id, *consumed.Customer.SubagentMemberId)
-		assert.Positive(t, consumed.Customer.SubagentAssignedAt)
-
-		pendingInvitation := request(http.MethodPost, "/api/internal/v1/reseller/management/invitations", `{"expires_in_hours":24}`, "matrix-reseller-management-test-token", "subagent-invite-pending_123", subagentHeaders)
-		pendingInvitationEnvelope := decodeM2Envelope(t, pendingInvitation)
-		var pendingInvitationData resellerM2InvitationCreate
-		require.NoError(t, common.Unmarshal(pendingInvitationEnvelope.RawData, &pendingInvitationData))
-		require.Equal(t, http.StatusCreated, pendingInvitation.Code)
-		disableInvitations := request(http.MethodPatch, fmt.Sprintf("/api/internal/v1/reseller/management/members/subagents/%d/capabilities", subagent.Id), `{"can_manage_pricing":true,"can_create_invitations":false,"can_manage_customer_access":true,"can_manage_customer_payment":true}`, "matrix-reseller-management-test-token", "subagent-disable-invites_123", ownerHeaders)
-		require.Equal(t, http.StatusOK, disableInvitations.Code)
-		forbiddenInvitation := request(http.MethodPost, "/api/internal/v1/reseller/management/invitations", `{"expires_in_hours":24}`, "matrix-reseller-management-test-token", "subagent-invite-forbidden_123", subagentHeaders)
-		require.Equal(t, http.StatusForbidden, forbiddenInvitation.Code)
-		blockedConsume := request(http.MethodPost, "/api/internal/v1/reseller/registration/invitations/consume", fmt.Sprintf(`{"token":%q,"subject":"blocked-subagent-customer"}`, pendingInvitationData.Token), "matrix-reseller-registration-test-token", "subagent-invite-blocked-consume_123", nil)
-		require.Equal(t, http.StatusConflict, blockedConsume.Code)
-
-		cleared := request(http.MethodPatch, fmt.Sprintf("/api/internal/v1/reseller/management/customers/%d/subagent", customerA.Id), `{"subagent_member_id":0}`, "matrix-reseller-management-test-token", "subagent-clear_123", ownerHeaders)
-		require.Equal(t, http.StatusOK, cleared.Code)
-		clearedInvited := request(http.MethodPatch, fmt.Sprintf("/api/internal/v1/reseller/management/customers/%d/subagent", consumed.Customer.Id), `{"subagent_member_id":0}`, "matrix-reseller-management-test-token", "subagent-clear-invited_123", ownerHeaders)
-		require.Equal(t, http.StatusOK, clearedInvited.Code)
-		customers = request(http.MethodGet, "/api/internal/v1/reseller/management/customers", "", "matrix-reseller-management-test-token", "subagent-customers-empty_123", subagentHeaders)
-		customersEnvelope = decodeM2Envelope(t, customers)
-		require.NoError(t, common.Unmarshal(customersEnvelope.RawData, &scopedCustomers))
-		assert.Empty(t, scopedCustomers)
+	t.Run("subagent endpoints are retired", func(t *testing.T) {
+		retiredCreate := request(http.MethodPost, "/api/internal/v1/reseller/management/members/subagents", fmt.Sprintf(`{"name":"华东客户组","customer_id":%d}`, customerD.Id), "matrix-reseller-management-test-token", "subagent-retired_123", ownerHeaders)
+		assert.Equal(t, http.StatusNotFound, retiredCreate.Code)
+		retiredAssign := request(http.MethodPatch, fmt.Sprintf("/api/internal/v1/reseller/management/customers/%d/subagent", customerA.Id), `{"subagent_member_id":1}`, "matrix-reseller-management-test-token", "subagent-assign-retired_123", ownerHeaders)
+		assert.Equal(t, http.StatusNotFound, retiredAssign.Code)
 	})
 
 	t.Run("usage aggregates settled rows only with string counters and no sensitive leakage", func(t *testing.T) {

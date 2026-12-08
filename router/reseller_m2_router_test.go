@@ -69,6 +69,8 @@ type resellerM2Customer struct {
 	Status                string  `json:"status"`
 	JoinedAt              int64   `json:"joined_at"`
 	UserId                int     `json:"user_id"`
+	PricePlanId           int64   `json:"price_plan_id"`
+	PricePlanName         string  `json:"price_plan_name"`
 	Username              string  `json:"username"`
 	DisplayName           string  `json:"display_name"`
 	MatrixName            string  `json:"matrix_name"`
@@ -76,9 +78,6 @@ type resellerM2Customer struct {
 	ProfileSyncedAt       int64   `json:"profile_synced_at"`
 	OverseasModelAccess   bool    `json:"overseas_model_access"`
 	UseResellerPayment    bool    `json:"use_reseller_payment"`
-	SubagentMemberId      *int    `json:"subagent_member_id,omitempty"`
-	SubagentName          string  `json:"subagent_name"`
-	SubagentAssignedAt    int64   `json:"subagent_assigned_at"`
 	Remark                *string `json:"remark,omitempty"`
 	Balance               float64 `json:"balance"`
 	GiftBalance           float64 `json:"gift_balance"`
@@ -97,7 +96,6 @@ type resellerM2Invitation struct {
 	ConsumedBySubject *string `json:"consumed_by_subject"`
 	CreatedAt         int64   `json:"created_at"`
 	Status            string  `json:"status"`
-	SubagentMemberId  *int    `json:"subagent_member_id,omitempty"`
 }
 
 type resellerM2InvitationCreate struct {
@@ -791,16 +789,21 @@ func setupResellerM2Test(t *testing.T) (*gin.Engine, *gorm.DB, resellerM2Request
 	sqlDB.SetMaxOpenConns(1)
 	sqlDB.SetMaxIdleConns(1)
 	require.NoError(t, db.AutoMigrate(
-		&model.User{}, &model.UserSSO{}, &model.MoziaWalletBalance{}, &model.Reseller{}, &model.ResellerDomain{},
+		&model.User{}, &model.UserSSO{}, &model.MoziaWalletBalance{}, &model.MoziaWalletTransaction{}, &model.MoziaWalletReservation{},
+		&model.Redemption{}, &model.Reseller{}, &model.ResellerDomain{},
 		&model.ResellerMember{}, &model.ResellerCustomer{}, &model.ResellerInvitation{},
 		&model.ResellerPriceRule{}, &model.ResellerRequestSettlement{},
+		&model.ResellerAccount{}, &model.ResellerAccountLedger{},
+		&model.ResellerPricePlan{}, &model.ResellerPricePlanItem{}, &model.ResellerUsageDaily{},
 	))
 	model.DB = db
+	model.InvalidateResellerRuntimeCache()
 	t.Setenv("MATRIX_RESELLER_SERVICE_TOKEN", "matrix-reseller-test-token")
 	t.Setenv("MATRIX_RESELLER_MANAGEMENT_TOKEN", "matrix-reseller-management-test-token")
 	t.Setenv("MATRIX_RESELLER_REGISTRATION_TOKEN", "matrix-reseller-registration-test-token")
 	t.Setenv("MOZIA_MEGA_SERVICE_TOKEN", "mozia-mega-test-token")
 	t.Cleanup(func() {
+		model.InvalidateResellerRuntimeCache()
 		model.DB = originalDB
 		common.QuotaPerUnit = originalQuotaPerUnit
 		operation_setting.GetGeneralSetting().QuotaDisplayType = originalDisplayType
@@ -878,4 +881,185 @@ func decodeM2Envelope(t *testing.T, recorder *httptest.ResponseRecorder) reselle
 	var response resellerM2Envelope
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
 	return response
+}
+
+func TestResellerV2AccountPricePlansGrantsAndRedemptionsContract(t *testing.T) {
+	_, db, request := setupResellerM2Test(t)
+	require.NoError(t, db.AutoMigrate(&model.Ability{}))
+	require.NoError(t, db.Create(&model.Ability{Group: "default", Model: "gpt-4o-mini", ChannelId: 1, Enabled: true}).Error)
+
+	resellerA := seedResellerM2(t, db, "V2 Agency A", "v2-a.example.com", model.ResellerRoleOwner, "v2-owner-a", "v2-admin-a", "v2-viewer-a")
+	require.NoError(t, db.Model(&model.Reseller{}).Where("id = ?", resellerA.Id).Update("matrix_host", "ai.v2-a.example.com").Error)
+	resellerB := seedResellerM2(t, db, "V2 Agency B", "v2-b.example.com", model.ResellerRoleOwner, "v2-owner-b", "v2-admin-b", "v2-viewer-b")
+
+	headers := func(subject string) map[string]string {
+		return map[string]string{"X-Reseller-Subject": subject, "X-Reseller-Host": "v2-a.example.com"}
+	}
+
+	// 1. Platform Wholesale Account Policy, Idempotent Top-Up, Conflict Detection, and Ledger.
+	policyRec := request(
+		http.MethodPatch,
+		fmt.Sprintf("/api/internal/v1/platform/resellers/%d/account/policy", resellerA.Id),
+		`{"credit_limit_quota":50000,"warning_threshold_quota":10000,"default_wholesale_official_discount":"0.75","note":"B2B contract"}`,
+		"mozia-mega-test-token",
+		"v2-policy_123",
+		map[string]string{"X-Platform-Actor-Subject": "mega-finance"},
+	)
+	require.Equal(t, http.StatusOK, policyRec.Code, policyRec.Body.String())
+	var acctView model.ResellerAccountView
+	require.NoError(t, common.Unmarshal(decodeM2Envelope(t, policyRec).RawData, &acctView))
+	assert.Equal(t, "0.75", acctView.DefaultWholesaleOfficialDiscount)
+	assert.Equal(t, int64(50000), acctView.CreditLimitQuota)
+	assert.Equal(t, int64(50000), acctView.AvailableWholesaleQuota)
+
+	topupBody := `{"delta_quota":200000,"idempotency_key":"b2b-rcpt-20261208","reference_type":"b2b_receipt","reference_id":"RCPT-1","note":"bank wire"}`
+	topup1 := request(http.MethodPost, fmt.Sprintf("/api/internal/v1/platform/resellers/%d/account/adjust", resellerA.Id), topupBody, "mozia-mega-test-token", "v2-topup-1_123", nil)
+	require.Equal(t, http.StatusCreated, topup1.Code, topup1.Body.String())
+	topup2 := request(http.MethodPost, fmt.Sprintf("/api/internal/v1/platform/resellers/%d/account/adjust", resellerA.Id), topupBody, "mozia-mega-test-token", "v2-topup-2_123", nil)
+	require.Equal(t, http.StatusOK, topup2.Code, topup2.Body.String())
+	assert.Contains(t, topup2.Body.String(), `"applied":false`)
+
+	conflictTopup := request(
+		http.MethodPost,
+		fmt.Sprintf("/api/internal/v1/platform/resellers/%d/account/adjust", resellerA.Id),
+		`{"delta_quota":999999,"idempotency_key":"b2b-rcpt-20261208"}`,
+		"mozia-mega-test-token",
+		"v2-topup-conflict_123",
+		nil,
+	)
+	assert.Equal(t, http.StatusConflict, conflictTopup.Code)
+
+	mgmtAcct := request(http.MethodGet, "/api/internal/v1/reseller/management/account", "", "matrix-reseller-management-test-token", "v2-mgmt-acct_123", headers("v2-viewer-a"))
+	require.Equal(t, http.StatusOK, mgmtAcct.Code)
+	require.NoError(t, common.Unmarshal(decodeM2Envelope(t, mgmtAcct).RawData, &acctView))
+	assert.Equal(t, int64(200000), acctView.WholesaleBalanceQuota)
+	assert.Equal(t, int64(250000), acctView.AvailableWholesaleQuota)
+
+	mgmtLedgers := request(http.MethodGet, "/api/internal/v1/reseller/management/account/ledger", "", "matrix-reseller-management-test-token", "v2-mgmt-ledgers_123", headers("v2-viewer-a"))
+	require.Equal(t, http.StatusOK, mgmtLedgers.Code)
+	var ledgerPage model.ResellerAccountLedgerPage
+	require.NoError(t, common.Unmarshal(decodeM2Envelope(t, mgmtLedgers).RawData, &ledgerPage))
+	assert.Equal(t, int64(2), ledgerPage.Total)
+
+	// 2. Tenant-isolated customer registration when same natural person already has an official reseller_id=0 SSO account.
+	officialSSO, err := model.GetOrCreateSSOUser("shared-v2-person")
+	require.NoError(t, err)
+	regRec := request(
+		http.MethodPost,
+		"/api/internal/v1/reseller/registration/customers/register",
+		`{"host":"ai.v2-a.example.com","subject":"shared-v2-person","matrix_name":"独立租户客户","phone":"13800138000","tenant_isolated":true}`,
+		"matrix-reseller-registration-test-token",
+		"v2-reg-isolated_123",
+		nil,
+	)
+	require.Equal(t, http.StatusOK, regRec.Code, regRec.Body.String())
+	listCustRec := request(http.MethodGet, "/api/internal/v1/reseller/management/customers", "", "matrix-reseller-management-test-token", "v2-list-cust_123", headers("v2-admin-a"))
+	require.Equal(t, http.StatusOK, listCustRec.Code, listCustRec.Body.String())
+	var regCustomers []resellerM2Customer
+	require.NoError(t, common.Unmarshal(decodeM2Envelope(t, listCustRec).RawData, &regCustomers))
+	require.Len(t, regCustomers, 1)
+	regCustomer := regCustomers[0]
+	require.Positive(t, regCustomer.UserId)
+	assert.NotEqual(t, officialSSO.UserId, regCustomer.UserId, "tenant_isolated registration must provision an isolated User")
+
+	// 3. Reseller Price Plans, Margin Floor Enforcement, Customer Binding, In-Use Deletion Guard, Quota Grants, and Redemptions.
+	viewerPlanDenied := request(http.MethodPost, "/api/internal/v1/reseller/management/price-plans", `{"code":"vip","name":"VIP","default_mode":"wholesale_markup","default_factor":"1.2"}`, "matrix-reseller-management-test-token", "v2-viewer-plan_123", headers("v2-viewer-a"))
+	assert.Equal(t, http.StatusForbidden, viewerPlanDenied.Code)
+
+	marginDenied := request(http.MethodPost, "/api/internal/v1/reseller/management/price-plans", `{"code":"loss_plan","name":"Loss","default_mode":"official_discount","default_factor":"0.6"}`, "matrix-reseller-management-test-token", "v2-margin-plan_123", headers("v2-admin-a"))
+	assert.Equal(t, http.StatusConflict, marginDenied.Code)
+	assert.Equal(t, middleware.ResellerErrorPricingMargin, decodeM2Envelope(t, marginDenied).Error.Code)
+
+	createPlan := request(http.MethodPost, "/api/internal/v1/reseller/management/price-plans", `{"code":"vip_plus","name":"VIP Plus","default_mode":"wholesale_markup","default_factor":"1.25","description":"Cost-plus 25%"}`, "matrix-reseller-management-test-token", "v2-create-plan_123", headers("v2-admin-a"))
+	require.Equal(t, http.StatusCreated, createPlan.Code, createPlan.Body.String())
+	var createdPlan model.ResellerPricePlanView
+	require.NoError(t, common.Unmarshal(decodeM2Envelope(t, createPlan).RawData, &createdPlan))
+	assert.Equal(t, "vip_plus", createdPlan.Code)
+
+	upsertItem := request(
+		http.MethodPut,
+		fmt.Sprintf("/api/internal/v1/reseller/management/price-plans/%d/items", createdPlan.Id),
+		`{"model":"gpt-4o-mini","mode":"custom_expr","currency":"CNY","custom_expr":"tier(\"base\", p * 2 + c * 6)","note":"custom contract"}`,
+		"matrix-reseller-management-test-token",
+		"v2-plan-item_123",
+		headers("v2-admin-a"),
+	)
+	require.Equal(t, http.StatusOK, upsertItem.Code, upsertItem.Body.String())
+
+	bindPlan := request(
+		http.MethodPatch,
+		fmt.Sprintf("/api/internal/v1/reseller/management/customers/%d/price-plan", regCustomer.Id),
+		fmt.Sprintf(`{"price_plan_id":%d}`, createdPlan.Id),
+		"matrix-reseller-management-test-token",
+		"v2-bind-plan_123",
+		headers("v2-admin-a"),
+	)
+	require.Equal(t, http.StatusOK, bindPlan.Code, bindPlan.Body.String())
+	var boundCustomer resellerM2Customer
+	require.NoError(t, common.Unmarshal(decodeM2Envelope(t, bindPlan).RawData, &boundCustomer))
+	assert.Equal(t, createdPlan.Id, boundCustomer.PricePlanId)
+	assert.Equal(t, "VIP Plus", boundCustomer.PricePlanName)
+
+	delInUse := request(http.MethodDelete, fmt.Sprintf("/api/internal/v1/reseller/management/price-plans/%d", createdPlan.Id), "", "matrix-reseller-management-test-token", "v2-del-inuse_123", headers("v2-owner-a"))
+	assert.Equal(t, http.StatusConflict, delInUse.Code)
+	assert.Equal(t, middleware.ResellerErrorPricePlanInUse, decodeM2Envelope(t, delInUse).Error.Code)
+
+	unbindPlan := request(http.MethodPatch, fmt.Sprintf("/api/internal/v1/reseller/management/customers/%d/price-plan", regCustomer.Id), `{"price_plan_id":0}`, "matrix-reseller-management-test-token", "v2-unbind-plan_123", headers("v2-admin-a"))
+	require.Equal(t, http.StatusOK, unbindPlan.Code)
+	delPlan := request(http.MethodDelete, fmt.Sprintf("/api/internal/v1/reseller/management/price-plans/%d", createdPlan.Id), "", "matrix-reseller-management-test-token", "v2-del-plan_123", headers("v2-owner-a"))
+	require.Equal(t, http.StatusOK, delPlan.Code)
+
+	grantRec := request(
+		http.MethodPost,
+		fmt.Sprintf("/api/internal/v1/reseller/management/customers/%d/grant", regCustomer.Id),
+		`{"delta_quota":500000,"source":"paid","idempotency_key":"grant-1","note":"offline payment"}`,
+		"matrix-reseller-management-test-token",
+		"v2-grant_123",
+		headers("v2-admin-a"),
+	)
+	require.Equal(t, http.StatusOK, grantRec.Code, grantRec.Body.String())
+	var grantData model.ResellerCustomerQuotaGrantResult
+	require.NoError(t, common.Unmarshal(decodeM2Envelope(t, grantRec).RawData, &grantData))
+	assert.True(t, grantData.Applied)
+	assert.InDelta(t, 1.0, grantData.Customer.PaidBalance, 1e-9)
+
+	createRedeem := request(
+		http.MethodPost,
+		"/api/internal/v1/reseller/management/redemptions",
+		`{"name":"TrialBatch","quota":250000,"count":2,"wallet_source":"gift"}`,
+		"matrix-reseller-management-test-token",
+		"v2-redeem-create_123",
+		headers("v2-owner-a"),
+	)
+	require.Equal(t, http.StatusCreated, createRedeem.Code, createRedeem.Body.String())
+	var redeemBatch model.ResellerRedemptionBatchResult
+	require.NoError(t, common.Unmarshal(decodeM2Envelope(t, createRedeem).RawData, &redeemBatch))
+	require.Len(t, redeemBatch.Codes, 2)
+
+	crossDelete := request(
+		http.MethodDelete,
+		fmt.Sprintf("/api/internal/v1/reseller/management/redemptions/%d", redeemBatch.Items[0].Id),
+		"",
+		"matrix-reseller-management-test-token",
+		"v2-redeem-cross-del_123",
+		map[string]string{"X-Reseller-Subject": "v2-owner-b", "X-Reseller-Host": "v2-b.example.com"},
+	)
+	assert.Equal(t, http.StatusNotFound, crossDelete.Code)
+	_ = resellerB
+
+	delRedeem := request(
+		http.MethodDelete,
+		fmt.Sprintf("/api/internal/v1/reseller/management/redemptions/%d", redeemBatch.Items[0].Id),
+		"",
+		"matrix-reseller-management-test-token",
+		"v2-redeem-del_123",
+		headers("v2-owner-a"),
+	)
+	require.Equal(t, http.StatusOK, delRedeem.Code)
+
+	listRedeem := request(http.MethodGet, "/api/internal/v1/reseller/management/redemptions", "", "matrix-reseller-management-test-token", "v2-redeem-list_123", headers("v2-viewer-a"))
+	require.Equal(t, http.StatusOK, listRedeem.Code)
+	var redeemPage model.ResellerRedemptionPage
+	require.NoError(t, common.Unmarshal(decodeM2Envelope(t, listRedeem).RawData, &redeemPage))
+	assert.Equal(t, int64(1), redeemPage.Total)
 }
