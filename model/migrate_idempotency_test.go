@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -883,4 +884,174 @@ func TestExternalDatabaseMigrationAndUpgrade(t *testing.T) {
 			assert.ErrorContains(t, err, "32-bit is not supported")
 		})
 	}
+}
+
+func TestMigrateLegacyProductionOfficialPricingItemsAndZeroGroupRatios(t *testing.T) {
+	prevDB := DB
+	prevLogDB := LOG_DB
+	prevMainType := common.MainDatabaseType()
+	prevLogType := common.LogDatabaseType()
+	prevRedis := common.RedisEnabled
+	prevKeyCol := commonKeyCol
+	prevGroupCol := commonGroupCol
+	t.Cleanup(func() {
+		DB = prevDB
+		LOG_DB = prevLogDB
+		common.SetDatabaseTypes(prevMainType, prevLogType)
+		common.RedisEnabled = prevRedis
+		commonKeyCol = prevKeyCol
+		commonGroupCol = prevGroupCol
+	})
+
+	common.RedisEnabled = false
+	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	commonKeyCol = "`key`"
+	commonGroupCol = "`group`"
+
+	dbPath := filepath.Join(t.TempDir(), "prod-items-upgrade.db")
+	testDB, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{
+		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
+	})
+	require.NoError(t, err)
+	sqlDB, err := testDB.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = sqlDB.Close()
+	})
+	DB = testDB
+	LOG_DB = testDB
+	require.NoError(t, migrateDB())
+	require.NoError(t, migrateLOGDB())
+
+	savedConfig := map[string]string{}
+	require.NoError(t, config.GlobalConfig.SaveToDB(func(k, v string) error {
+		savedConfig[k] = v
+		return nil
+	}))
+	origRate := operation_setting.USDExchangeRate
+	operation_setting.USDExchangeRate = 1.0
+	t.Cleanup(func() {
+		operation_setting.USDExchangeRate = origRate
+		_ = config.GlobalConfig.LoadFromDB(savedConfig)
+	})
+
+	// Remove migration flags created by fresh InitDB so we can exercise the legacy production upgrade path.
+	require.NoError(t, DB.Where(commonKeyCol+" IN ?", []string{
+		MoziaPricingFoundationMigratedOptionKey,
+		MoziaResellerV2MigratedOptionKey,
+	}).Delete(&Option{}).Error)
+
+	seedOptions := map[string]string{
+		"USDExchangeRate": "1",
+		"billing_setting.official_pricing": `{
+			"moonshotai/kimi-k3":{"currency":"CNY","source_url":"https://platform.kimi.com/docs/pricing/chat-k3","verified_at":"2026-08-31","items":{"token:input":20,"token:cache_read":2,"token:output":100}},
+			"deepseek/deepseek-v4.1-flash-1017":{"currency":"CNY","source_url":"https://api-docs.deepseek.com/zh-cn/quick_start/pricing/","verified_at":"2026-11-11","items":{"token:input:time_tier=0":2,"token:output:time_tier=0":8,"token:cache_read:time_tier=0":0.04,"token:input:time_tier=1":1,"token:output:time_tier=1":4,"token:cache_read:time_tier=1":0.02}},
+			"minimax/minimax-h3-fl2va":{"currency":"CNY","source_url":"https://platform.minimax.io/subscribe/token-plan","verified_at":"2026-08-31","items":{"task:second":0.5}},
+			"doubao/seedance-2.5-pro-1080p":{"currency":"CNY","source_url":"https://www.volcengine.com/product/doubao","verified_at":"2026-08-31","items":{"token:input:reference_video=false":77,"token:output:reference_video=false":77,"token:input:reference_video=true":46,"token:output:reference_video=true":46}},
+			"wan-ai/wan3.0-video":{"currency":"CNY","source_url":"https://help.aliyun.com/zh/model-studio/wan3-0-video","verified_at":"2026-08-31","items":{"task:second:resolution=480p":0.3,"task:second:resolution=720p":0.6,"task:second:resolution=1080p":1.2}}
+		}`,
+		"ModelRatio":       `{"moonshotai/kimi-k3":5.5}`,
+		"CompletionRatio":  `{"moonshotai/kimi-k3":5}`,
+		"CacheRatio":       `{"moonshotai/kimi-k3":0.1}`,
+		"CreateCacheRatio": `{"moonshotai/kimi-k3":1}`,
+		"billing_setting.billing_mode": `{
+			"deepseek/deepseek-v4.1-flash-1017":"tiered_expr",
+			"minimax/minimax-h3-fl2va":"tiered_expr",
+			"doubao/seedance-2.5-pro-1080p":"tiered_expr",
+			"wan-ai/wan3.0-video":"tiered_expr"
+		}`,
+		"billing_setting.billing_expr": `{
+			"deepseek/deepseek-v4.1-flash-1017":"(weekday(\"Asia/Shanghai\") >= 1 && weekday(\"Asia/Shanghai\") <= 5 && ((hour(\"Asia/Shanghai\") >= 9 && hour(\"Asia/Shanghai\") < 12) || (hour(\"Asia/Shanghai\") >= 14 && hour(\"Asia/Shanghai\") < 18))) ? tier(\"peak\", p * 1 + c * 4 + cr * 0.02) : tier(\"off_peak\", p * 0.5 + c * 2 + cr * 0.01)",
+			"minimax/minimax-h3-fl2va":"tier(\"base\", ceil(u(\"seconds\")) * 0.1)",
+			"doubao/seedance-2.5-pro-1080p":"u(\"video_input\") == \"video\" ? tier(\"ref_video\", u(\"completion_tokens\") * 46 / 1000000) : tier(\"standard\", u(\"completion_tokens\") * 77 / 1000000)",
+			"wan-ai/wan3.0-video":"u(\"resolution\") == \"1080p\" ? tier(\"1080p\", ceil(u(\"seconds\")) * 0.84) : (u(\"resolution\") == \"480p\" ? tier(\"480p\", ceil(u(\"seconds\")) * 0.21) : tier(\"720p\", ceil(u(\"seconds\")) * 0.42))"
+		}`,
+		"GroupGroupRatio": `{"zeo_tts_trial":{"tts_test":0,"tts_test_b":0},"vip":{"default":0.8}}`,
+		"mozia_setting.user_model_ratios": `{
+			"42:moonshotai/kimi-k3":{"user_id":42,"scope":"model","model":"moonshotai/kimi-k3","ratio":0.8181818181818182},
+			"77:minimax/minimax-h3-fl2va":{"user_id":77,"scope":"model","model":"minimax/minimax-h3-fl2va","ratio":0.66}
+		}`,
+	}
+	for k, v := range seedOptions {
+		require.NoError(t, saveOptionTx(DB, k, v))
+	}
+
+	reseller := Reseller{Name: "Prod Upgrade Agency", Status: ResellerStatusActive}
+	require.NoError(t, DB.Create(&reseller).Error)
+	rule := ResellerPriceRule{
+		ResellerId:    reseller.Id,
+		Kind:          ResellerPriceRuleKindWholesale,
+		ModelName:     "moonshotai/kimi-k3",
+		CustomerId:    0,
+		Version:       1,
+		MultiplierPPM: 909_091,
+		Enabled:       true,
+		EffectiveAt:   1000,
+		CreatedBy:     "platform",
+		CreatedAt:     1000,
+	}
+	require.NoError(t, DB.Create(&rule).Error)
+
+	// Seed a settled row with SkipHooks to mimic pre-V2 rows whose token columns & daily rollups were not yet populated.
+	require.NoError(t, DB.Session(&gorm.Session{SkipHooks: true}).Create(&ResellerRequestSettlement{
+		RequestId:              "prod-settle-1",
+		ResellerId:             reseller.Id,
+		CustomerId:             10,
+		UserId:                 42,
+		ModelName:              "deepseek/deepseek-v4-flash",
+		Status:                 ResellerSettlementStatusSettled,
+		WholesaleMultiplierPPM: 500000,
+		RetailMultiplierPPM:    700000,
+		ActualCustomerQuota:    1400,
+		ActualWholesaleQuota:   1000,
+		UpstreamCostQuota:      600,
+		UsageJSON:              `{"prompt_tokens":255531,"completion_tokens":946,"total_tokens":256477,"prompt_cache_hit_tokens":255104,"prompt_tokens_details":{"cached_tokens":255104}}`,
+		CreatedAt:              1789000000,
+		UpdatedAt:              1789000000,
+	}).Error)
+
+	InitOptionMap()
+	require.NoError(t, MigrateMoziaPricingFoundation())
+	require.NoError(t, MigrateMoziaResellerV2())
+
+	// 1. All 5 OfficialPricing models now carry non-empty valid BillingExpr.
+	for _, m := range []string{
+		"moonshotai/kimi-k3",
+		"deepseek/deepseek-v4.1-flash-1017",
+		"minimax/minimax-h3-fl2va",
+		"doubao/seedance-2.5-pro-1080p",
+		"wan-ai/wan3.0-video",
+	} {
+		off, ok := billing_setting.GetOfficialPricing(m)
+		require.True(t, ok, "expected official pricing for %s", m)
+		assert.NotEmpty(t, off.BillingExpr, "expected migrated billing_expr for %s", m)
+	}
+
+	// 2. Direct customer platform_default discounts & user overrides match pre-migration exact charges.
+	assert.InDelta(t, 0.55, ResolveMoziaCustomerPricing(999, "moonshotai/kimi-k3", "moonshotai/kimi-k3").OfficialFactor, 1e-6)
+	assert.InDelta(t, 0.45, ResolveMoziaCustomerPricing(42, "moonshotai/kimi-k3", "moonshotai/kimi-k3").OfficialFactor, 1e-6)
+	assert.InDelta(t, 0.50, ResolveMoziaCustomerPricing(999, "deepseek/deepseek-v4.1-flash-1017", "deepseek/deepseek-v4.1-flash-1017").OfficialFactor, 1e-6)
+	assert.InDelta(t, 0.20, ResolveMoziaCustomerPricing(999, "minimax/minimax-h3-fl2va", "minimax/minimax-h3-fl2va").OfficialFactor, 1e-6)
+	assert.InDelta(t, 0.132, ResolveMoziaCustomerPricing(77, "minimax/minimax-h3-fl2va", "minimax/minimax-h3-fl2va").OfficialFactor, 1e-6)
+	assert.InDelta(t, 0.70, ResolveMoziaCustomerPricing(999, "wan-ai/wan3.0-video", "wan-ai/wan3.0-video").OfficialFactor, 1e-6)
+	assert.InDelta(t, 1.00, ResolveMoziaCustomerPricing(999, "doubao/seedance-2.5-pro-1080p", "doubao/seedance-2.5-pro-1080p").OfficialFactor, 1e-6)
+
+	// 3. Reseller rule 909,091 * 0.55 rescaled cleanly to 500,000 PPM (5折 of official ¥20 = ¥10).
+	var upgradedRule ResellerPriceRule
+	require.NoError(t, DB.First(&upgradedRule, rule.Id).Error)
+	assert.Equal(t, int64(500_000), upgradedRule.MultiplierPPM)
+
+	// 4. Zero-billing GroupGroupRatio preserved while positive discount stripped.
+	var ggrOpt Option
+	require.NoError(t, DB.Where(commonKeyCol+" = ?", "GroupGroupRatio").First(&ggrOpt).Error)
+	assert.JSONEq(t, `{"zeo_tts_trial":{"tts_test":0,"tts_test_b":0}}`, ggrOpt.Value)
+	ggrVal, hasGGR := ratio_setting.GetGroupGroupRatio("zeo_tts_trial", "tts_test")
+	assert.True(t, hasGGR)
+	assert.Zero(t, ggrVal)
+
+	// 5. Daily rollup extracted nested prompt_tokens_details.cached_tokens accurately.
+	usageRes, err := ListResellerUsage(reseller.Id, nil, nil, nil, nil)
+	require.NoError(t, err)
+	assert.Equal(t, int64(255531), usageRes.Summary.PromptTokens)
+	assert.Equal(t, int64(255104), usageRes.Summary.CachedTokens)
 }

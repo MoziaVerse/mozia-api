@@ -905,23 +905,8 @@ func compareExpressionsByProbes(
 	}
 
 	if ourUsesUsage {
-		usageKeys := make(map[string]bool)
-		for k := range billingexpr.UsedUsageKeys(ourExpr) {
-			usageKeys[k] = true
-		}
-		for k := range billingexpr.UsedUsageKeys(officialExpr) {
-			usageKeys[k] = true
-		}
-		keys := make([]string, 0, len(usageKeys))
-		for k := range usageKeys {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		for _, sampleVal := range []float64{1, 5, 10} {
-			usage := make(map[string]any, len(keys))
-			for _, k := range keys {
-				usage[k] = sampleVal
-			}
+		vectors := buildUsageComparisonProbeVectors(ourExpr, officialExpr)
+		for _, usage := range vectors {
 			req := billingexpr.RequestInput{Usage: usage}
 			ourVal, _, err1 := billingexpr.RunExprWithRequest(ourExpr, billingexpr.TokenParams{}, req)
 			offVal, _, err2 := billingexpr.RunExprWithRequest(officialExpr, billingexpr.TokenParams{}, req)
@@ -930,18 +915,25 @@ func compareExpressionsByProbes(
 			}
 		}
 	} else {
-		vectors := []billingexpr.TokenParams{
-			{P: 1000, C: 0, Len: 1000},
-			{P: 0, C: 1000, Len: 1000},
-			{P: 1000, C: 1000, Len: 2000},
-			{P: 500, C: 500, Len: 1000, CR: 500, CC: 200, CC1h: 100, CC12h: 100},
-			{P: 500, C: 500, Len: 1000, Img: 300, ImgCR: 100, ImgO: 200, AI: 100, AO: 100},
-			{P: 250000, C: 50000, Len: 300000, CR: 100000},
-			{P: 600000, C: 50000, Len: 600000, CR: 100000},
+		ourVars := billingexpr.UsedVars(ourExpr)
+		offVars := billingexpr.UsedVars(officialExpr)
+		rawVectors := []tokenComparisonRawProbe{
+			{totalP: 1000, totalC: 0},
+			{totalP: 0, totalC: 1000},
+			{totalP: 1000, totalC: 1000},
+			{totalP: 1000, totalC: 500, cr: 400},
+			{totalP: 1000, totalC: 500, cr: 300, cc: 200},
+			{totalP: 1000, totalC: 500, cr: 200, cc: 100, cc12h: 100},
+			{totalP: 1000, totalC: 500, cr: 200, cc: 100, cc1h: 100, claudeSemantic: true},
+			{totalP: 1200, totalC: 600, img: 300, ai: 100, imgO: 200, ao: 100},
+			{totalP: 250000, totalC: 50000, cr: 100000},
+			{totalP: 600000, totalC: 50000, cr: 100000},
 		}
-		for _, v := range vectors {
-			ourVal, _, err1 := billingexpr.RunExprWithRequest(ourExpr, v, billingexpr.RequestInput{})
-			offVal, _, err2 := billingexpr.RunExprWithRequest(officialExpr, v, billingexpr.RequestInput{})
+		for _, raw := range rawVectors {
+			ourParams := normalizeComparisonTokenProbe(raw, ourVars)
+			offParams := normalizeComparisonTokenProbe(raw, offVars)
+			ourVal, _, err1 := billingexpr.RunExprWithRequest(ourExpr, ourParams, billingexpr.RequestInput{})
+			offVal, _, err2 := billingexpr.RunExprWithRequest(officialExpr, offParams, billingexpr.RequestInput{})
 			if err1 == nil && err2 == nil {
 				record(ourVal, offVal)
 			}
@@ -956,6 +948,223 @@ func compareExpressionsByProbes(
 		BaseMin:  formatOfficialDiscount(minRate),
 		BaseMax:  formatOfficialDiscount(maxRate),
 	}, minRate
+}
+
+type tokenComparisonRawProbe struct {
+	totalP         float64
+	totalC         float64
+	cr             float64
+	cc             float64
+	cc1h           float64
+	cc12h          float64
+	img            float64
+	imgO           float64
+	ai             float64
+	ao             float64
+	claudeSemantic bool
+}
+
+func normalizeComparisonTokenProbe(raw tokenComparisonRawProbe, usedVars map[string]bool) billingexpr.TokenParams {
+	const (
+		claude1hMultiplier  = 6.0 / 3.75
+		openai12hMultiplier = 2.0
+	)
+	p := raw.totalP
+	c := raw.totalC
+	cr := raw.cr
+	cc := raw.cc
+	cc1h := raw.cc1h
+	cc12h := raw.cc12h
+	img := raw.img
+	imgO := raw.imgO
+	ai := raw.ai
+	ao := raw.ao
+	inputLen := p
+
+	if raw.claudeSemantic {
+		textP := max(0, p-cr-cc-cc1h)
+		p = textP
+		inputLen = textP + cr + cc + cc1h
+		if !usedVars["cr"] {
+			p += cr
+		}
+		if !usedVars["cc1h"] {
+			cc += cc1h * claude1hMultiplier
+			cc1h = 0
+		}
+		if !usedVars["cc"] {
+			p += cc
+			cc = 0
+		}
+	} else {
+		if usedVars["cr"] {
+			p -= cr
+		}
+		ccTokens := cc
+		if usedVars["cc12h"] {
+			p -= cc12h
+		} else {
+			ccTokens += cc12h
+			cc += cc12h * openai12hMultiplier
+			cc12h = 0
+		}
+		if usedVars["cc"] {
+			p -= ccTokens
+		} else {
+			p += cc - ccTokens
+			cc = 0
+		}
+		if usedVars["cc1h"] {
+			p -= cc1h
+		}
+		if usedVars["img"] {
+			p -= img
+		}
+		if usedVars["ai"] {
+			p -= ai
+		}
+	}
+	if usedVars["img_o"] {
+		c -= imgO
+	}
+	if usedVars["ao"] {
+		c -= ao
+	}
+	if !usedVars["cr"] {
+		cr = 0
+	}
+	if !usedVars["img"] {
+		img = 0
+	}
+	if !usedVars["ai"] {
+		ai = 0
+	}
+	if !usedVars["img_o"] {
+		imgO = 0
+	}
+	if !usedVars["ao"] {
+		ao = 0
+	}
+	return billingexpr.TokenParams{
+		P:     max(0, p),
+		C:     max(0, c),
+		Len:   inputLen,
+		CR:    cr,
+		CC:    cc,
+		CC1h:  cc1h,
+		CC12h: cc12h,
+		Img:   img,
+		ImgO:  imgO,
+		AI:    ai,
+		AO:    ao,
+	}
+}
+
+type exprUsageProbeHintCollector struct {
+	enumValues map[string][]string
+	boolKeys   map[string]bool
+}
+
+func (c *exprUsageProbeHintCollector) Visit(node *ast.Node) {
+	binary, ok := (*node).(*ast.BinaryNode)
+	if !ok || (binary.Operator != "==" && binary.Operator != "!=") {
+		return
+	}
+	inspect := func(callSide, litSide ast.Node) {
+		call, ok := callSide.(*ast.CallNode)
+		if !ok || call.Callee.String() != "u" || len(call.Arguments) != 1 {
+			return
+		}
+		keyNode, ok := call.Arguments[0].(*ast.StringNode)
+		if !ok || strings.TrimSpace(keyNode.Value) == "" {
+			return
+		}
+		switch lit := litSide.(type) {
+		case *ast.StringNode:
+			if !slices.Contains(c.enumValues[keyNode.Value], lit.Value) {
+				c.enumValues[keyNode.Value] = append(c.enumValues[keyNode.Value], lit.Value)
+			}
+		case *ast.BoolNode:
+			c.boolKeys[keyNode.Value] = true
+		}
+	}
+	inspect(binary.Left, binary.Right)
+	inspect(binary.Right, binary.Left)
+}
+
+func buildUsageComparisonProbeVectors(ourExpr, officialExpr string) []map[string]any {
+	usageKeys := make(map[string]bool)
+	for k := range billingexpr.UsedUsageKeys(ourExpr) {
+		usageKeys[k] = true
+	}
+	for k := range billingexpr.UsedUsageKeys(officialExpr) {
+		usageKeys[k] = true
+	}
+	if len(usageKeys) == 0 {
+		return []map[string]any{{}}
+	}
+	collector := &exprUsageProbeHintCollector{
+		enumValues: make(map[string][]string),
+		boolKeys:   make(map[string]bool),
+	}
+	for _, rawExpr := range []string{ourExpr, officialExpr} {
+		_, body := billingexpr.ParseExprVersion(rawExpr)
+		if tree, err := parser.Parse(body); err == nil {
+			ast.Walk(&tree.Node, collector)
+		}
+	}
+
+	keys := make([]string, 0, len(usageKeys))
+	for k := range usageKeys {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	type dim struct {
+		key    string
+		values []any
+	}
+	dims := make([]dim, 0, len(keys))
+	for _, k := range keys {
+		if enums := collector.enumValues[k]; len(enums) > 0 {
+			vals := make([]any, 0, len(enums)+1)
+			for _, v := range enums {
+				vals = append(vals, v)
+			}
+			vals = append(vals, "")
+			dims = append(dims, dim{key: k, values: vals})
+			continue
+		}
+		if collector.boolKeys[k] {
+			dims = append(dims, dim{key: k, values: []any{false, true}})
+			continue
+		}
+		dims = append(dims, dim{key: k, values: []any{float64(1), float64(5), float64(100000)}})
+	}
+
+	const maxProbes = 64
+	out := make([]map[string]any, 0, maxProbes)
+	var walk func(idx int, cur map[string]any)
+	walk = func(idx int, cur map[string]any) {
+		if len(out) >= maxProbes {
+			return
+		}
+		if idx == len(dims) {
+			cp := make(map[string]any, len(cur))
+			for k, v := range cur {
+				cp[k] = v
+			}
+			out = append(out, cp)
+			return
+		}
+		for _, val := range dims[idx].values {
+			cur[dims[idx].key] = val
+			walk(idx+1, cur)
+		}
+		delete(cur, dims[idx].key)
+	}
+	walk(0, make(map[string]any, len(dims)))
+	return out
 }
 
 // PreviewBillingExpression validates a draft billing expression, extracts its

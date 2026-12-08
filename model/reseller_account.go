@@ -2166,57 +2166,8 @@ func MigrateMoziaResellerV2() error {
 				return err
 			}
 			if dailyCount == 0 {
-				const batchSize = 500
-				var lastID int64
-				for {
-					var batch []ResellerRequestSettlement
-					if err := tx.Where("id > ? AND status = ?", lastID, ResellerSettlementStatusSettled).
-						Order("id ASC").
-						Limit(batchSize).
-						Find(&batch).Error; err != nil {
-						return err
-					}
-					if len(batch) == 0 {
-						break
-					}
-					for _, row := range batch {
-						lastID = row.Id
-						promptTokens := row.PromptTokens
-						completionTokens := row.CompletionTokens
-						cachedTokens := row.CachedTokens
-						totalTokens := row.TotalTokens
-						if promptTokens == 0 && completionTokens == 0 && totalTokens == 0 && row.UsageJSON != "" {
-							promptTokens, completionTokens, cachedTokens, totalTokens = parseResellerUsageTokenDetails(row.UsageJSON)
-							if promptTokens != 0 || completionTokens != 0 || cachedTokens != 0 || totalTokens != 0 {
-								if err := tx.Model(&ResellerRequestSettlement{}).
-									Where("id = ?", row.Id).
-									Updates(map[string]any{
-										"prompt_tokens":     promptTokens,
-										"completion_tokens": completionTokens,
-										"cached_tokens":     cachedTokens,
-										"total_tokens":      totalTokens,
-									}).Error; err != nil {
-									return err
-								}
-							}
-						}
-						if err := adjustResellerUsageDailyTx(tx, resellerUsageDailyDelta{
-							ResellerId:        row.ResellerId,
-							CustomerId:        row.CustomerId,
-							ModelName:         row.ModelName,
-							Timestamp:         row.CreatedAt,
-							RequestCountDelta: 1,
-							PromptTokensDelta: promptTokens,
-							CompletionDelta:   completionTokens,
-							CachedTokensDelta: cachedTokens,
-							TotalTokensDelta:  totalTokens,
-							CustomerDelta:     row.ActualCustomerQuota,
-							WholesaleDelta:    row.ActualWholesaleQuota,
-							UpstreamCostDelta: row.UpstreamCostQuota,
-						}); err != nil {
-							return err
-						}
-					}
+				if err := backfillResellerSettlementsAndDailyRollupsTx(tx, now); err != nil {
+					return err
 				}
 			}
 		}
@@ -2233,6 +2184,160 @@ func MigrateMoziaResellerV2() error {
 		return err
 	}
 	return LoadResellerRuntimeCache()
+}
+
+func backfillResellerSettlementsAndDailyRollupsTx(tx *gorm.DB, now int64) error {
+	if tx.Dialector.Name() == "postgres" {
+		if spErr := tx.SavePoint("pg_reseller_daily_backfill").Error; spErr == nil {
+			updateSQL := `
+WITH parsed AS (
+	SELECT id,
+	       GREATEST(COALESCE((usage_json::jsonb ->> 'prompt_tokens')::bigint, (usage_json::jsonb ->> 'input_tokens')::bigint, 0), 0) AS pt,
+	       GREATEST(COALESCE((usage_json::jsonb ->> 'completion_tokens')::bigint, (usage_json::jsonb ->> 'output_tokens')::bigint, 0), 0) AS ct,
+	       GREATEST(COALESCE(
+	           (usage_json::jsonb ->> 'cached_tokens')::bigint,
+	           (usage_json::jsonb ->> 'cache_tokens')::bigint,
+	           (usage_json::jsonb #>> '{prompt_tokens_details,cached_tokens}')::bigint,
+	           (usage_json::jsonb ->> 'prompt_cache_hit_tokens')::bigint,
+	           (usage_json::jsonb ->> 'cache_read_input_tokens')::bigint,
+	           0
+	       ), 0) AS cacht,
+	       GREATEST(COALESCE((usage_json::jsonb ->> 'total_tokens')::bigint, 0), 0) AS raw_tt
+	FROM reseller_request_settlements
+	WHERE status = ? AND prompt_tokens = 0 AND completion_tokens = 0 AND total_tokens = 0 AND usage_json <> ''
+)
+UPDATE reseller_request_settlements AS s
+SET prompt_tokens = p.pt,
+    completion_tokens = p.ct,
+    cached_tokens = p.cacht,
+    total_tokens = CASE WHEN p.raw_tt > 0 THEN p.raw_tt ELSE p.pt + p.ct END
+FROM parsed AS p
+WHERE s.id = p.id AND (p.pt > 0 OR p.ct > 0 OR p.cacht > 0 OR p.raw_tt > 0)`
+
+			insertSQL := `
+INSERT INTO reseller_usage_dailies (
+	reseller_id, usage_date, customer_id, model_name,
+	request_count, prompt_tokens, completion_tokens, cached_tokens, total_tokens,
+	customer_quota, wholesale_quota, upstream_cost_quota, updated_at
+)
+SELECT
+	reseller_id,
+	to_char(to_timestamp(CASE WHEN created_at > 0 THEN created_at ELSE ? END) AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS usage_date,
+	customer_id,
+	BTRIM(model_name) AS model_name,
+	COUNT(*) AS request_count,
+	COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+	COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+	COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+	COALESCE(SUM(total_tokens), 0) AS total_tokens,
+	COALESCE(SUM(actual_customer_quota), 0) AS customer_quota,
+	COALESCE(SUM(actual_wholesale_quota), 0) AS wholesale_quota,
+	COALESCE(SUM(upstream_cost_quota), 0) AS upstream_cost_quota,
+	? AS updated_at
+FROM reseller_request_settlements
+WHERE status = ? AND reseller_id > 0 AND customer_id > 0 AND BTRIM(model_name) <> ''
+GROUP BY
+	reseller_id,
+	to_char(to_timestamp(CASE WHEN created_at > 0 THEN created_at ELSE ? END) AT TIME ZONE 'UTC', 'YYYY-MM-DD'),
+	customer_id,
+	BTRIM(model_name)`
+
+			if err := tx.Exec(updateSQL, ResellerSettlementStatusSettled).Error; err == nil {
+				if err := tx.Exec(insertSQL, now, now, ResellerSettlementStatusSettled, now).Error; err == nil {
+					return nil
+				}
+			}
+			_ = tx.RollbackTo("pg_reseller_daily_backfill").Error
+		}
+	}
+
+	type dailyKey struct {
+		resellerId int
+		usageDate  string
+		customerId int
+		modelName  string
+	}
+	rollups := make(map[dailyKey]*ResellerUsageDaily)
+
+	const batchSize = 2000
+	var lastID int64
+	for {
+		var batch []ResellerRequestSettlement
+		if err := tx.Where("id > ? AND status = ?", lastID, ResellerSettlementStatusSettled).
+			Order("id ASC").
+			Limit(batchSize).
+			Find(&batch).Error; err != nil {
+			return err
+		}
+		if len(batch) == 0 {
+			break
+		}
+		for i := range batch {
+			row := &batch[i]
+			lastID = row.Id
+			promptTokens := row.PromptTokens
+			completionTokens := row.CompletionTokens
+			cachedTokens := row.CachedTokens
+			totalTokens := row.TotalTokens
+			if promptTokens == 0 && completionTokens == 0 && totalTokens == 0 && row.UsageJSON != "" {
+				promptTokens, completionTokens, cachedTokens, totalTokens = parseResellerUsageTokenDetails(row.UsageJSON)
+				if promptTokens != 0 || completionTokens != 0 || cachedTokens != 0 || totalTokens != 0 {
+					if err := tx.Model(&ResellerRequestSettlement{}).
+						Where("id = ?", row.Id).
+						Updates(map[string]any{
+							"prompt_tokens":     promptTokens,
+							"completion_tokens": completionTokens,
+							"cached_tokens":     cachedTokens,
+							"total_tokens":      totalTokens,
+						}).Error; err != nil {
+						return err
+					}
+				}
+			}
+			modelName := strings.TrimSpace(row.ModelName)
+			if row.ResellerId < 1 || row.CustomerId < 1 || modelName == "" {
+				continue
+			}
+			ts := row.CreatedAt
+			if ts <= 0 {
+				ts = now
+			}
+			usageDate := time.Unix(ts, 0).UTC().Format("2006-01-02")
+			key := dailyKey{
+				resellerId: row.ResellerId,
+				usageDate:  usageDate,
+				customerId: row.CustomerId,
+				modelName:  modelName,
+			}
+			entry := rollups[key]
+			if entry == nil {
+				entry = &ResellerUsageDaily{
+					ResellerId: row.ResellerId,
+					UsageDate:  usageDate,
+					CustomerId: row.CustomerId,
+					ModelName:  modelName,
+					UpdatedAt:  now,
+				}
+				rollups[key] = entry
+			}
+			entry.RequestCount++
+			entry.PromptTokens += promptTokens
+			entry.CompletionTokens += completionTokens
+			entry.CachedTokens += cachedTokens
+			entry.TotalTokens += totalTokens
+			entry.CustomerQuota += row.ActualCustomerQuota
+			entry.WholesaleQuota += row.ActualWholesaleQuota
+			entry.UpstreamCostQuota += row.UpstreamCostQuota
+		}
+	}
+	if len(rollups) == 0 {
+		return nil
+	}
+	rows := make([]ResellerUsageDaily, 0, len(rollups))
+	for _, entry := range rollups {
+		rows = append(rows, *entry)
+	}
+	return tx.CreateInBatches(&rows, 200).Error
 }
 
 // migrateLegacyResellerTenantUniqueness drops legacy single-column unique

@@ -461,11 +461,26 @@ func NormalizeResellerHost(raw string) (string, error) {
 }
 
 func configuredResellerSharedHost() string {
-	host, err := NormalizeResellerHost(strings.TrimSpace(os.Getenv("MATRIX_RESELLER_SHARED_HOST")))
-	if err != nil {
-		return ""
+	for raw := range strings.SplitSeq(os.Getenv("MATRIX_RESELLER_SHARED_HOST"), ",") {
+		host, err := NormalizeResellerHost(strings.TrimSpace(raw))
+		if err == nil && host != "" {
+			return host
+		}
 	}
-	return host
+	return ""
+}
+
+func isConfiguredResellerSharedHost(target string) bool {
+	if target == "" {
+		return false
+	}
+	for raw := range strings.SplitSeq(os.Getenv("MATRIX_RESELLER_SHARED_HOST"), ",") {
+		host, err := NormalizeResellerHost(strings.TrimSpace(raw))
+		if err == nil && host == target {
+			return true
+		}
+	}
+	return false
 }
 
 func ValidResellerSubject(subject string) bool {
@@ -482,12 +497,14 @@ func ValidResellerSubject(subject string) bool {
 
 func ResolveResellerContext(subject string, host string) (*ResellerContext, error) {
 	allowedRoles := []string{ResellerRoleOwner, ResellerRoleAdmin, ResellerRoleViewer}
-	query := DB.Table("reseller_members AS rm").
-		Joins("JOIN resellers AS r ON r.id = rm.reseller_id AND r.status = ?", ResellerStatusActive).
-		Where("rm.subject = ? AND rm.status = ? AND rm.role IN ?", subject, ResellerMemberStatusActive, allowedRoles)
-	if host == configuredResellerSharedHost() {
+	baseQuery := func() *gorm.DB {
+		return DB.Table("reseller_members AS rm").
+			Joins("JOIN resellers AS r ON r.id = rm.reseller_id AND r.status = ?", ResellerStatusActive).
+			Where("rm.subject = ? AND rm.status = ? AND rm.role IN ?", subject, ResellerMemberStatusActive, allowedRoles)
+	}
+	if isConfiguredResellerSharedHost(host) {
 		var contexts []ResellerContext
-		err := query.
+		err := baseQuery().
 			Select("rm.id AS member_id, r.id AS reseller_id, r.name AS reseller_name, r.bank_transfer_enabled AS payment_config_enabled, rm.subject, rm.role").
 			Limit(2).
 			Scan(&contexts).Error
@@ -502,9 +519,20 @@ func ResolveResellerContext(subject string, host string) (*ResellerContext, erro
 	}
 
 	var context ResellerContext
-	err := query.
+	err := baseQuery().
 		Select("rm.id AS member_id, r.id AS reseller_id, r.name AS reseller_name, r.bank_transfer_enabled AS payment_config_enabled, rm.subject, rd.host, rm.role").
 		Joins("JOIN reseller_domains AS rd ON rd.reseller_id = r.id AND rd.host = ? AND rd.verified = ? AND rd.status = ?", host, true, ResellerDomainStatusActive).
+		Take(&context).Error
+	if err == nil {
+		return &context, nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, err
+	}
+
+	err = baseQuery().
+		Select("rm.id AS member_id, r.id AS reseller_id, r.name AS reseller_name, r.bank_transfer_enabled AS payment_config_enabled, rm.subject, r.matrix_host AS host, rm.role").
+		Where("r.matrix_host = ?", host).
 		Take(&context).Error
 	if err != nil {
 		return nil, err
@@ -531,10 +559,13 @@ func ResolveResellerMatrixPresentation(host string) (*ResellerPresentation, erro
 		Select("r.id AS reseller_id, r.name AS reseller_name, r.matrix_host AS host, r.brand_name, r.logo, r.favicon, r.icp_filing_number, r.public_security_filing_number, r.value_added_telecom_license, r.copyright_text, r.documentation_mode, r.documentation_url, r.api_base_url, r.feature_apps_disabled, r.feature_skills_disabled, r.feature_verification_disabled, r.feature_qoder_disabled, r.model_access").
 		Where("r.matrix_host = ? AND r.status = ?", host, ResellerStatusActive).
 		Take(&presentation).Error
-	if err != nil {
+	if err == nil {
+		return &presentation, nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, err
 	}
-	return &presentation, nil
+	return ResolveResellerPresentation(host)
 }
 
 func ListResellerAdminRecords() ([]ResellerAdminRecord, error) {
@@ -1380,6 +1411,40 @@ func UpdateResellerBankTransferConfig(id int, enabled *bool, accountName string,
 		return nil, result.Error
 	}
 	return GetResellerBankTransferConfig(id)
+}
+
+func ResolveResellerCustomerPaymentMethodByHost(subject string, rawHost string) (*ResellerCustomerPaymentMethod, error) {
+	if !ValidResellerSubject(subject) {
+		return nil, ErrInvalidResellerSubject
+	}
+	if strings.TrimSpace(rawHost) == "" {
+		return ResolveResellerCustomerPaymentMethod(subject)
+	}
+	host, err := NormalizeResellerHost(rawHost)
+	if err != nil {
+		return nil, err
+	}
+	var reseller Reseller
+	err = DB.Table("resellers AS r").
+		Select("r.id, r.name, r.bank_transfer_enabled, r.bank_account_name, r.bank_account_number, r.bank_name").
+		Joins("LEFT JOIN reseller_domains AS rd ON rd.reseller_id = r.id AND rd.verified = ? AND rd.status = ?", true, ResellerDomainStatusActive).
+		Where("r.status = ? AND (r.matrix_host = ? OR rd.host = ?)", ResellerStatusActive, host, host).
+		Take(&reseller).Error
+	if err == nil {
+		bankTransfer := resellerBankTransferConfig(reseller)
+		if !bankTransfer.Allowed {
+			bankTransfer = &ResellerBankTransferConfig{Allowed: false, Configured: false}
+		}
+		return &ResellerCustomerPaymentMethod{
+			Mode:         "bank_transfer",
+			ResellerName: reseller.Name,
+			BankTransfer: bankTransfer,
+		}, nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, err
+	}
+	return ResolveResellerCustomerPaymentMethod(subject)
 }
 
 func ResolveResellerCustomerPaymentMethod(subject string) (*ResellerCustomerPaymentMethod, error) {

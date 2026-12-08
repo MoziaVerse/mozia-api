@@ -59,6 +59,7 @@ type resellerBankTransferRequest struct {
 
 type resellerCustomerPaymentMethodRequest struct {
 	Subject    string          `json:"subject"`
+	Host       string          `json:"host,omitempty"`
 	ResellerId json.RawMessage `json:"reseller_id"`
 }
 
@@ -194,7 +195,11 @@ func GetResellerRegistrationCustomerPaymentMethod(c *gin.Context) {
 		middleware.AbortResellerRequest(c, http.StatusBadRequest, middleware.ResellerErrorInvalidRequest, "invalid request")
 		return
 	}
-	paymentMethod, err := model.ResolveResellerCustomerPaymentMethod(request.Subject)
+	paymentMethod, err := model.ResolveResellerCustomerPaymentMethodByHost(request.Subject, request.Host)
+	if errors.Is(err, model.ErrInvalidResellerHost) {
+		middleware.AbortResellerRequest(c, http.StatusBadRequest, middleware.ResellerErrorInvalidRequest, "invalid request")
+		return
+	}
 	if err != nil {
 		logger.LogError(c.Request.Context(), "ResolveResellerCustomerPaymentMethod database error: "+err.Error())
 		middleware.AbortResellerRequest(c, http.StatusInternalServerError, middleware.ResellerErrorInternal, "internal error")

@@ -1161,13 +1161,6 @@ func MigrateMoziaPricingFoundation() error {
 			return out
 		}
 
-		officialMap := make(map[string]billing_setting.OfficialPricing)
-		if raw := strings.TrimSpace(rawOptions[billing_setting.OfficialPricingOptionKey]); raw != "" {
-			_ = common.UnmarshalJsonStr(raw, &officialMap)
-		} else {
-			maps.Copy(officialMap, billing_setting.GetOfficialPricingCopy())
-		}
-
 		rawModelPrice := parseFloatMap("ModelPrice")
 		rawModelRatio := parseFloatMap("ModelRatio")
 		rawCompletionRatio := parseFloatMap("CompletionRatio")
@@ -1178,6 +1171,20 @@ func MigrateMoziaPricingFoundation() error {
 		rawAudioCompletionRatio := parseFloatMap("AudioCompletionRatio")
 		rawBillingMode := parseStringMap(billing_setting.BillingModeOptionKey)
 		rawBillingExpr := parseStringMap(billing_setting.BillingExprOptionKey)
+
+		officialMap := make(map[string]billing_setting.OfficialPricing)
+		if raw := strings.TrimSpace(rawOptions[billing_setting.OfficialPricingOptionKey]); raw != "" {
+			_ = common.UnmarshalJsonStr(raw, &officialMap)
+			if upgradedRaw, upgradedMap, upgraded := upgradeLegacyOfficialPricingItemsJSON(raw, rawBillingExpr); upgraded {
+				if err := saveOptionTx(tx, billing_setting.OfficialPricingOptionKey, upgradedRaw); err != nil {
+					return err
+				}
+				updatedOptions[billing_setting.OfficialPricingOptionKey] = upgradedRaw
+				officialMap = upgradedMap
+			}
+		} else {
+			maps.Copy(officialMap, billing_setting.GetOfficialPricingCopy())
+		}
 
 		// Track each model's pre-migration platform base factor relative to 1.0x OfficialPricing.
 		baseFactorVsOfficial := make(map[string]float64, len(officialMap))
@@ -1475,11 +1482,50 @@ func MigrateMoziaPricingFoundation() error {
 			}
 		}
 		for _, key := range []string{"GroupGroupRatio", "group_ratio_setting.group_group_ratio"} {
-			if raw, exists := rawOptions[key]; exists && strings.TrimSpace(raw) != "" && strings.TrimSpace(raw) != "{}" {
+			raw, exists := rawOptions[key]
+			trimmed := strings.TrimSpace(raw)
+			if !exists || trimmed == "" || trimmed == "{}" {
+				continue
+			}
+			parsed := make(map[string]map[string]float64)
+			if common.UnmarshalJsonStr(trimmed, &parsed) != nil {
 				if err := saveOptionTx(tx, key, `{}`); err != nil {
 					return err
 				}
 				updatedOptions[key] = `{}`
+				continue
+			}
+			// Preserve explicit <= 0 free-trial group-to-channel overrides while
+			// removing positive non-free discount multipliers.
+			retained := make(map[string]map[string]float64)
+			changed := false
+			for outerGroup, innerMap := range parsed {
+				keptInner := make(map[string]float64)
+				for innerGroup, ratio := range innerMap {
+					if ratio <= 0 {
+						keptInner[innerGroup] = ratio
+					} else {
+						changed = true
+					}
+				}
+				if len(keptInner) > 0 {
+					retained[outerGroup] = keptInner
+				} else if len(innerMap) > 0 {
+					changed = true
+				}
+			}
+			if changed {
+				encoded, err := common.Marshal(retained)
+				if err != nil {
+					return err
+				}
+				if err := saveOptionTx(tx, key, string(encoded)); err != nil {
+					return err
+				}
+				updatedOptions[key] = string(encoded)
+			} else if len(retained) > 0 {
+				// Ensure the post-transaction in-memory reset keeps preserved free-trial rules.
+				updatedOptions[key] = trimmed
 			}
 		}
 
@@ -1669,14 +1715,24 @@ func compareLegacyPricingAgainstOfficial(legacy Pricing, officialExpr string, of
 			maxRate = rate
 		}
 	}
-	if !math.IsInf(minRate, 1) {
+	if !math.IsInf(minRate, 1) && complete {
 		return &PricingOfficialDiscount{
-			Editable: complete && maxRate-minRate < 0.000001,
+			Editable: maxRate-minRate < 0.000001,
 			BaseMin:  formatOfficialDiscount(minRate),
 			BaseMax:  formatOfficialDiscount(maxRate),
 		}, minRate
 	}
-	return compareExpressionsByProbes(platformEffectiveExpr(legacy), 1.0, officialExpr, officialScale)
+	if probeRef, probeMin := compareExpressionsByProbes(platformEffectiveExpr(legacy), 1.0, officialExpr, officialScale); probeRef != nil {
+		return probeRef, probeMin
+	}
+	if !math.IsInf(minRate, 1) {
+		return &PricingOfficialDiscount{
+			Editable: false,
+			BaseMin:  formatOfficialDiscount(minRate),
+			BaseMax:  formatOfficialDiscount(maxRate),
+		}, minRate
+	}
+	return nil, 0
 }
 
 func buildLegacyDisplayItems(pricing Pricing, scale float64) []PricingDisplayItem {
@@ -1691,4 +1747,320 @@ func buildLegacyDisplayItems(pricing Pricing, scale float64) []PricingDisplayIte
 		return buildFixedPricingItems(pricing, scale)
 	}
 	return buildTokenPricingItems(pricing, scale)
+}
+
+type legacyOfficialPricingRecord struct {
+	Currency     string             `json:"currency"`
+	BillingExpr  string             `json:"billing_expr"`
+	SourceURL    string             `json:"source_url"`
+	VerifiedAt   string             `json:"verified_at"`
+	NoteMarkdown string             `json:"note_markdown,omitempty"`
+	Items        map[string]float64 `json:"items,omitempty"`
+}
+
+func formatLegacyOfficialDecimal(val float64) string {
+	return strconv.FormatFloat(val, 'f', -1, 64)
+}
+
+// upgradeLegacyOfficialPricingItemsJSON upgrades pre-billingexpr OfficialPricing
+// records that stored structured `items` maps without `billing_expr` so existing
+// production official pricing definitions remain active and single-track ready.
+func upgradeLegacyOfficialPricingItemsJSON(
+	rawJSON string,
+	existingModelExprs map[string]string,
+) (string, map[string]billing_setting.OfficialPricing, bool) {
+	records := make(map[string]legacyOfficialPricingRecord)
+	if err := common.UnmarshalJsonStr(rawJSON, &records); err != nil || len(records) == 0 {
+		return "", nil, false
+	}
+
+	upgradedAny := false
+	result := make(map[string]billing_setting.OfficialPricing, len(records))
+	for modelName, rec := range records {
+		entry := billing_setting.NormalizeOfficialPricing(billing_setting.OfficialPricing{
+			Currency:     rec.Currency,
+			BillingExpr:  rec.BillingExpr,
+			SourceURL:    rec.SourceURL,
+			VerifiedAt:   rec.VerifiedAt,
+			NoteMarkdown: rec.NoteMarkdown,
+		})
+		if entry.BillingExpr == "" && len(rec.Items) > 0 {
+			candidateExpr := convertLegacyOfficialPricingItemsToExpr(rec.Items, existingModelExprs[modelName])
+			if candidateExpr != "" {
+				candidate := entry
+				candidate.BillingExpr = candidateExpr
+				if err := billing_setting.ValidateOfficialPricingEntry(modelName, candidate); err == nil {
+					entry = candidate
+					upgradedAny = true
+				}
+			}
+		}
+		result[modelName] = entry
+	}
+	if !upgradedAny {
+		return "", nil, false
+	}
+	encoded, err := common.Marshal(result)
+	if err != nil {
+		return "", nil, false
+	}
+	return string(encoded), result, true
+}
+
+func convertLegacyOfficialPricingItemsToExpr(items map[string]float64, existingExpr string) string {
+	if len(items) == 0 {
+		return ""
+	}
+	if reqPrice, ok := items["task:request"]; ok && len(items) == 1 && reqPrice >= 0 {
+		return fmt.Sprintf(`tier("request", fixed(%s))`, formatLegacyOfficialDecimal(reqPrice))
+	}
+
+	// 1. Task per-second items (`task:second` or `task:second:resolution=<res>`).
+	secTerm := `u("seconds")`
+	if strings.Contains(existingExpr, `ceil(u("seconds"))`) {
+		secTerm = `ceil(u("seconds"))`
+	}
+	if secPrice, ok := items["task:second"]; ok && len(items) == 1 && secPrice >= 0 {
+		return fmt.Sprintf(`tier("base", %s * %s)`, secTerm, formatLegacyOfficialDecimal(secPrice))
+	}
+	resSeconds := make(map[string]float64)
+	allResSeconds := true
+	for k, v := range items {
+		res, ok := strings.CutPrefix(k, "task:second:resolution=")
+		if !ok || strings.TrimSpace(res) == "" || v < 0 {
+			allResSeconds = false
+			break
+		}
+		resSeconds[strings.ToLower(strings.TrimSpace(res))] = v
+	}
+	if allResSeconds && len(resSeconds) > 0 {
+		defaultRes := "720p"
+		if _, has720 := resSeconds[defaultRes]; !has720 {
+			keys := make([]string, 0, len(resSeconds))
+			for k := range resSeconds {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			defaultRes = keys[0]
+		}
+		expr := fmt.Sprintf(`tier(%q, %s * %s)`, defaultRes, secTerm, formatLegacyOfficialDecimal(resSeconds[defaultRes]))
+		for _, res := range []string{"480p", "720p", "768p", "1080p", "4k"} {
+			if res == defaultRes {
+				continue
+			}
+			price, exists := resSeconds[res]
+			if !exists {
+				continue
+			}
+			expr = fmt.Sprintf(`u("resolution") == %q ? tier(%q, %s * %s) : (%s)`,
+				res, res, secTerm, formatLegacyOfficialDecimal(price), expr)
+		}
+		return expr
+	}
+
+	// 2. Task video token items (`task:tokens:...` or symmetric `token:input/output:reference_video=...`).
+	type videoPair struct {
+		std    float64
+		hasStd bool
+		ref    float64
+		hasRef bool
+	}
+	videoByRes := make(map[string]videoPair)
+	hasVideoTokens := false
+	validVideoTokens := true
+	for k, v := range items {
+		if v < 0 {
+			validVideoTokens = false
+			break
+		}
+		if rest, ok := strings.CutPrefix(k, "task:tokens:"); ok {
+			hasVideoTokens = true
+			res := "default"
+			isRef := false
+			for part := range strings.SplitSeq(rest, ":") {
+				if val, matched := strings.CutPrefix(part, "resolution="); matched {
+					res = strings.ToLower(strings.TrimSpace(val))
+				} else if val, matched := strings.CutPrefix(part, "reference_video="); matched {
+					isRef = strings.EqualFold(strings.TrimSpace(val), "true")
+				}
+			}
+			p := videoByRes[res]
+			if isRef {
+				p.ref, p.hasRef = v, true
+			} else {
+				p.std, p.hasStd = v, true
+			}
+			videoByRes[res] = p
+			continue
+		}
+		if rest, ok := strings.CutPrefix(k, "token:input:reference_video="); ok {
+			hasVideoTokens = true
+			isRef := strings.EqualFold(strings.TrimSpace(rest), "true")
+			p := videoByRes["default"]
+			if isRef {
+				p.ref, p.hasRef = v, true
+			} else {
+				p.std, p.hasStd = v, true
+			}
+			videoByRes["default"] = p
+			continue
+		}
+		if rest, ok := strings.CutPrefix(k, "token:output:reference_video="); ok {
+			hasVideoTokens = true
+			isRef := strings.EqualFold(strings.TrimSpace(rest), "true")
+			p := videoByRes["default"]
+			if isRef && p.hasRef && math.Abs(p.ref-v) > 1e-9 {
+				validVideoTokens = false
+				break
+			}
+			if !isRef && p.hasStd && math.Abs(p.std-v) > 1e-9 {
+				validVideoTokens = false
+				break
+			}
+			if isRef {
+				p.ref, p.hasRef = v, true
+			} else {
+				p.std, p.hasStd = v, true
+			}
+			videoByRes["default"] = p
+			continue
+		}
+		if hasVideoTokens {
+			validVideoTokens = false
+			break
+		}
+	}
+	if hasVideoTokens && validVideoTokens && len(videoByRes) > 0 {
+		tokVar := "tokens"
+		switch {
+		case strings.Contains(existingExpr, `u("completion_tokens")`):
+			tokVar = "completion_tokens"
+		case strings.Contains(existingExpr, `u("total_tokens")`):
+			tokVar = "total_tokens"
+		}
+		buildPairExpr := func(prefix string, pair videoPair) string {
+			stdTier := "standard"
+			refTier := "ref_video"
+			if prefix != "" && prefix != "default" {
+				stdTier = prefix
+				refTier = prefix + "_ref"
+			}
+			if pair.hasStd && pair.hasRef {
+				return fmt.Sprintf(`u("video_input") == "video" ? tier(%q, u(%q) * %s / 1000000) : tier(%q, u(%q) * %s / 1000000)`,
+					refTier, tokVar, formatLegacyOfficialDecimal(pair.ref),
+					stdTier, tokVar, formatLegacyOfficialDecimal(pair.std))
+			}
+			if pair.hasStd {
+				return fmt.Sprintf(`tier(%q, u(%q) * %s / 1000000)`, stdTier, tokVar, formatLegacyOfficialDecimal(pair.std))
+			}
+			return ""
+		}
+
+		// Collapse identical resolution pairs (e.g. 480p == 720p) into a single clean expression.
+		var firstPair videoPair
+		hasFirst := false
+		allSame := true
+		for _, pair := range videoByRes {
+			if !pair.hasStd {
+				allSame = false
+				break
+			}
+			if !hasFirst {
+				firstPair = pair
+				hasFirst = true
+				continue
+			}
+			if pair.hasRef != firstPair.hasRef || math.Abs(pair.std-firstPair.std) > 1e-9 || math.Abs(pair.ref-firstPair.ref) > 1e-9 {
+				allSame = false
+			}
+		}
+		if hasFirst && allSame {
+			return buildPairExpr("", firstPair)
+		}
+		defaultRes := "720p"
+		if _, ok := videoByRes[defaultRes]; !ok {
+			for k := range videoByRes {
+				defaultRes = k
+				break
+			}
+		}
+		defaultPair := videoByRes[defaultRes]
+		expr := buildPairExpr(defaultRes, defaultPair)
+		if expr == "" {
+			return ""
+		}
+		for _, res := range []string{"480p", "768p", "1080p", "4k"} {
+			if res == defaultRes {
+				continue
+			}
+			pair, exists := videoByRes[res]
+			if !exists {
+				continue
+			}
+			if pair.hasRef == defaultPair.hasRef && math.Abs(pair.std-defaultPair.std) < 1e-9 && math.Abs(pair.ref-defaultPair.ref) < 1e-9 {
+				continue
+			}
+			branch := buildPairExpr(res, pair)
+			if branch == "" {
+				return ""
+			}
+			expr = fmt.Sprintf(`u("resolution") == %q ? (%s) : (%s)`, res, branch, expr)
+		}
+		return expr
+	}
+
+	// 3. Time-tiered token items (`token:<dim>:time_tier=0` peak / `time_tier=1` off_peak).
+	tier0 := make(map[string]float64)
+	tier1 := make(map[string]float64)
+	flatTokens := make(map[string]float64)
+	for k, v := range items {
+		if v < 0 {
+			return ""
+		}
+		rest, ok := strings.CutPrefix(k, "token:")
+		if !ok {
+			return ""
+		}
+		if dim, isT0 := strings.CutSuffix(rest, ":time_tier=0"); isT0 {
+			tier0[dim] = v
+		} else if dim, isT1 := strings.CutSuffix(rest, ":time_tier=1"); isT1 {
+			tier1[dim] = v
+		} else if !strings.Contains(rest, ":") {
+			flatTokens[rest] = v
+		} else {
+			return ""
+		}
+	}
+	if len(tier0) > 0 && len(tier1) > 0 {
+		body0 := buildLegacyTokenSumBody(tier0)
+		body1 := buildLegacyTokenSumBody(tier1)
+		if body0 == "" || body1 == "" {
+			return ""
+		}
+		const beijingWeekdayPeakCond = `(weekday("Asia/Shanghai") >= 1 && weekday("Asia/Shanghai") <= 5 && ((hour("Asia/Shanghai") >= 9 && hour("Asia/Shanghai") < 12) || (hour("Asia/Shanghai") >= 14 && hour("Asia/Shanghai") < 18)))`
+		return fmt.Sprintf(`%s ? tier("peak", %s) : tier("off_peak", %s)`, beijingWeekdayPeakCond, body0, body1)
+	}
+	if len(flatTokens) > 0 {
+		body := buildLegacyTokenSumBody(flatTokens)
+		if body == "" {
+			return ""
+		}
+		return fmt.Sprintf(`tier("base", %s)`, body)
+	}
+	return ""
+}
+
+func buildLegacyTokenSumBody(dimPrices map[string]float64) string {
+	var parts []string
+	for _, meta := range tokenDimensions {
+		price, ok := dimPrices[meta.key]
+		if !ok {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s * %s", meta.variable, formatLegacyOfficialDecimal(price)))
+	}
+	if len(parts) == 0 || len(parts) != len(dimPrices) {
+		return ""
+	}
+	return strings.Join(parts, " + ")
 }

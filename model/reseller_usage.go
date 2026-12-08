@@ -69,14 +69,19 @@ type ResellerTaskPage struct {
 }
 
 type resellerTaskUsageJSON struct {
-	Kind             string `json:"kind"`
-	PromptTokens     int64  `json:"prompt_tokens"`
-	CompletionTokens int64  `json:"completion_tokens"`
-	CachedTokens     int64  `json:"cached_tokens"`
-	CacheTokens      int64  `json:"cache_tokens"`
-	InputTokens      int64  `json:"input_tokens"`
-	OutputTokens     int64  `json:"output_tokens"`
-	TotalTokens      int64  `json:"total_tokens"`
+	Kind                 string `json:"kind"`
+	PromptTokens         int64  `json:"prompt_tokens"`
+	CompletionTokens     int64  `json:"completion_tokens"`
+	CachedTokens         int64  `json:"cached_tokens"`
+	CacheTokens          int64  `json:"cache_tokens"`
+	PromptCacheHitTokens int64  `json:"prompt_cache_hit_tokens"`
+	CacheReadInputTokens int64  `json:"cache_read_input_tokens"`
+	InputTokens          int64  `json:"input_tokens"`
+	OutputTokens         int64  `json:"output_tokens"`
+	TotalTokens          int64  `json:"total_tokens"`
+	PromptTokensDetails  struct {
+		CachedTokens int64 `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
 }
 
 type resellerTaskRow struct {
@@ -461,6 +466,15 @@ func parseResellerUsageTokenDetails(raw string) (int64, int64, int64, int64) {
 	cachedTokens := usage.CachedTokens
 	if cachedTokens == 0 {
 		cachedTokens = usage.CacheTokens
+	}
+	if cachedTokens == 0 {
+		cachedTokens = usage.PromptTokensDetails.CachedTokens
+	}
+	if cachedTokens == 0 {
+		cachedTokens = usage.PromptCacheHitTokens
+	}
+	if cachedTokens == 0 {
+		cachedTokens = usage.CacheReadInputTokens
 	}
 	totalTokens := usage.TotalTokens
 	if totalTokens == 0 {

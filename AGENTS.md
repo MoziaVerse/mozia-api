@@ -24,34 +24,33 @@ This is an AI API gateway/proxy built with Go. It aggregates 40+ upstream AI pro
 - JavaScript task plugins live in `plugins/tasks/`, run through `pkg/jsplugin/`, and integrate with host task polling and settlement.
 - `web/` is the React frontend (see `web/AGENTS.md`); `electron/` is the desktop wrapper.
 
-## Mozia Five-Repository Collaboration Map
+## Mozia Multi-Repository Collaboration Map
 
-`mozia-api` 是五仓体系中的业务与财务事实源。仓库间关系如下：
+`mozia-api` 是多仓体系中的业务与财务事实源。仓库间关系如下：
 
 | 仓库 | 主要职责 | 与 `mozia-api` 的契约 |
 | --- | --- | --- |
 | `mozia-sso` | 统一 OIDC 身份提供方 | 签发跨系统身份键 `sub`；SSO 登录不等于代理商成员资格或平台权限 |
-| `mozia-mega` | 内部运营控制台 | 通过 `MOZIA_MEGA_SERVICE_TOKEN` 调用 `/api/internal/v1/platform/resellers/*` 等平台接口，不得直写数据库 |
-| `Matrix` | 普通 C 端产品及代理商邀请认领入口 | 通过独立 registration credential 消费邀请、同步客户身份；普通钱包、API Key 和网关调用也以本仓库数据为权威 |
-| `matrix-reseller` | 多租户代理商管理台及 BFF | 通过独立 context/management credentials，携带可信 Host 与 OIDC `sub` 获取租户上下文并执行代理商操作 |
-| `mozia-api` | AI relay、账户计费、代理商与财务事实源 | 拥有代理商、域名、Logo、成员、客户归属、价格、用量、结算和账本 |
+| `mozia-mega` | 内部运营控制台 | 通过 `MOZIA_MEGA_SERVICE_TOKEN` 调用 `/api/internal/v1/platform/resellers/*` 等平台接口管理代理商生命周期、批发资金池与授信，不得直写数据库 |
+| `Matrix` | C 端多租户门户 + 内置 `/app/partner` 代理商后台 | `/api/sso/*` 携带 `X-SSO-SUB` + `X-SSO-RESELLER-ID` 读写租户隔离账户（`tenant_reseller_id`）；通过独立 registration credential 处理邀请/挂牌自动归属，通过 context/management credentials 承载 `/app/partner` -> `/api/partner/*` 代理商后台 |
+| `matrix-reseller` | **已退休（Retired）** | 原独立代理商管理台与 BFF 已迁入 `Matrix`（`/app/partner` & `/api/partner/*`），保留归档，不再独立部署或新增功能 |
+| `mozia-api` | AI relay、双账本计费、代理商与财务事实源 | 拥有代理商、批发资金池（`ResellerAccount`）、域名、Logo、成员、多租户用户（`UNIQUE(tenant_reseller_id, sso_sub)`）、客户归属、零售价目表、专属兑换码、用量与结算账本 |
 
 固定调用方向：
 
 - `Browser -> mozia-mega BFF -> mozia-api`
-- `Browser -> matrix-reseller BFF -> mozia-api`
-- `Browser -> Matrix backend -> mozia-api`
-- `Mega / Matrix / matrix-reseller -> mozia-sso` 仅用于各自独立的 OIDC 登录；系统之间只用服务端验证后的 `sub` 关联身份。
+- `Browser -> Matrix backend (/api/* & /api/partner/*) -> mozia-api`
+- `Mega / Matrix -> mozia-sso` 仅用于各自独立的 OIDC 登录；系统之间只用服务端验证后的 `sub` 关联身份。
 - `mozia-api` 不反向依赖上述应用仓库，不读取它们的数据库，也不接受浏览器提交的权威 `reseller_id`、价格或结算结果。
 
-### Reseller Domain Authority
+### Reseller Domain & Multi-Tenant Authority
 
-- `reseller_domains` 是代理商 Host 绑定的权威数据。只有规范化、`verified=true`、`status=active` 的 Host 才能解析 presentation/tenant context。
+- `reseller_domains` 与 `resellers.matrix_host` 是代理商 Host 绑定的权威数据。只有规范化、`verified=true`、`status=active` 的域名才能解析 presentation 与 tenant context。
 - Mega 的代理商编辑会调用平台接口更新名称与 Host。当前 `UpdateResellerAdminRecord` 在事务内删除该代理商旧域名记录，并写入一个新的 active/verified Host，所以该操作当前是单 Host 替换，不是多域名生命周期管理。
 - 数据库中的 `verified=true` 表示平台已确认该 Host 可用，不代表本仓库已执行 DNS challenge、反向代理配置或 TLS 签发；这些基础设施动作不由 `mozia-api` 完成。
 - Matrix 挂牌域名由 Matrix 动态解析，并通过中心 OAuth Proxy 回调，不再逐域名同步 Matrix 环境变量或 `mozia-sso` redirect URI。Mega 保存后仍需完成 DNS，或由客户侧终止 TLS 并保留原 Host 反代；不要把数据库保存成功解释为公网域名已经上线。
-- Logo 存在 `resellers.logo`，属于代理商而非域名。Mega 和 `matrix-reseller` Owner 更新同一字段，更换 Host 不应复制或重置 Logo。
-- Matrix 新业务用户通过 registration `/customers/register` 按服务端 Host 自动归属：只匹配 active 代理商的 `matrix_host`，不匹配代理商管理台域名；按 OIDC `sub` 幂等创建客户，不转移已有归属或恢复暂停客户。接口使用独立 registration credential，不能由浏览器指定代理商 ID。
+- Logo 存在 `resellers.logo`，属于代理商而非域名。Mega 和 `Matrix` `/app/partner` Owner 更新同一字段，更换 Host 不应复制或重置 Logo。
+- Matrix 新业务用户通过 registration `/customers/register` 按服务端 Host 自动归属：按 `(tenant_reseller_id, sso_sub)` 幂等创建租户隔离客户钱包，不转移官方主站已有账户（`tenant_reseller_id = 0`）或恢复暂停客户。接口使用独立 registration credential，不能由浏览器指定代理商 ID。
 
 ## Internationalization (i18n)
 
