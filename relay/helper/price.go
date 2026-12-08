@@ -3,10 +3,10 @@ package helper
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
@@ -18,7 +18,6 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/model_setting"
-	"github.com/QuantumNous/new-api/setting/mozia_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	hostreasoning "github.com/QuantumNous/new-api/setting/reasoning"
@@ -64,39 +63,21 @@ func HandleGroupRatio(ctx *gin.Context, relayInfo *relaycommon.RelayInfo) hostty
 	}
 	groupRatioInfo.BaseGroupRatio = groupRatioInfo.GroupRatio
 
-	channelId := 0
-	if relayInfo.ChannelMeta != nil {
-		channelId = relayInfo.ChannelId
-	}
-	if channelId <= 0 {
-		channelId = common.GetContextKeyInt(ctx, constant.ContextKeyChannelId)
-	}
-	if userModelRatio, ok := mozia_setting.GetUserModelRatio(relayInfo.UserId, relayInfo.OriginModelName, channelId); ok {
-		groupRatioInfo.UserModelRatio = userModelRatio
+	resolved := model.ResolveMoziaCustomerPricing(relayInfo.UserId, relayInfo.GetBillingModelName(), relayInfo.OriginModelName)
+	if resolved.Applied && resolved.Mode != model.MoziaPriceBookItemModeCustomExpr {
+		groupRatioInfo.UserModelRatio = resolved.OfficialFactor
+		groupRatioInfo.HasUserModelRatio = math.Abs(resolved.OfficialFactor-1.0) > 1e-12 || resolved.HasOverride
+		groupRatioInfo.GroupRatio *= resolved.OfficialFactor
+	} else if resolved.Applied && resolved.Mode == model.MoziaPriceBookItemModeCustomExpr {
 		groupRatioInfo.HasUserModelRatio = true
-		groupRatioInfo.GroupRatio *= userModelRatio
 	}
 
 	return groupRatioInfo
 }
 
-// RefreshUserModelRatio reapplies the scoped user ratio after a retry selects a
-// different channel. Final settlement and tiered billing then use the channel
-// that actually served the successful request, while the original reservation
-// is reconciled by BillingSession.Settle.
-func RefreshUserModelRatio(ctx *gin.Context, relayInfo *relaycommon.RelayInfo) {
-	groupRatioInfo := HandleGroupRatio(ctx, relayInfo)
-	relayInfo.PriceData.GroupRatioInfo = groupRatioInfo
-	if snapshot := relayInfo.TieredBillingSnapshot; snapshot != nil {
-		snapshot.GroupRatio = groupRatioInfo.GroupRatio
-		snapshot.EstimatedQuotaAfterGroup = billingexpr.QuotaRound(
-			snapshot.EstimatedQuotaBeforeGroup * groupRatioInfo.GroupRatio,
-		)
-	}
-}
-
 func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens int, meta *types.TokenCountMeta) (hosttypes.PriceData, error) {
 	if info != nil {
+		info.OverrideBillingSnapshot = nil
 		if matched := resolveBillingModelName(info.GetOriginModelName()); matched != "" && matched != info.OriginModelName {
 			info.BillingModelName = matched
 		}
@@ -105,8 +86,12 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 	modelPrice, usePrice := ratio_setting.GetModelPrice(billingModelName, false)
 
 	groupRatioInfo := HandleGroupRatio(c, info)
+	resolvedCustomer := model.ResolveMoziaCustomerPricing(info.UserId, billingModelName, info.OriginModelName)
+	if resolvedCustomer.Mode == model.MoziaPriceBookItemModeCustomExpr && strings.TrimSpace(resolvedCustomer.CustomExpr) != "" {
+		return modelPriceHelperCustomExpr(c, info, billingModelName, promptTokens, groupRatioInfo, resolvedCustomer)
+	}
 
-	// Check if this model uses tiered_expr billing
+	// Check if this model uses tiered_expr billing (including OfficialPricing single-track models)
 	if billing_setting.GetBillingMode(billingModelName) == billing_setting.BillingModeTieredExpr {
 		return modelPriceHelperTiered(c, info, billingModelName, promptTokens, groupRatioInfo)
 	}
@@ -379,30 +364,85 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
 	if !ok {
 		return hosttypes.PriceData{}, fmt.Errorf("model %s is configured as tiered_expr but has no billing expression", billingModelName)
 	}
+	exprScale := billing_setting.GetExprBaseUnitScaleForModel(billingModelName, exprStr)
+	return evaluateTieredModelPrice(c, info, billingModelName, exprStr, exprScale, promptTokens, groupRatioInfo, true)
+}
+
+func modelPriceHelperCustomExpr(
+	c *gin.Context,
+	info *relaycommon.RelayInfo,
+	billingModelName string,
+	promptTokens int,
+	groupRatioInfo hosttypes.GroupRatioInfo,
+	resolved model.MoziaResolvedCustomerPricing,
+) (hosttypes.PriceData, error) {
+	customScale, ok := billing_setting.CurrencyToBaseUnitScale(resolved.CustomCurrency)
+	if !ok || customScale <= 0 {
+		customScale = 1.0
+	}
+	priceData, err := evaluateTieredModelPrice(c, info, billingModelName, resolved.CustomExpr, customScale, promptTokens, groupRatioInfo, false)
+	if err != nil || !resolved.HasOverride || resolved.OverrideDiscount <= 0 {
+		return priceData, err
+	}
+	baseExpr, hasBaseExpr := billing_setting.GetBillingExpr(billingModelName)
+	if !hasBaseExpr {
+		return priceData, nil
+	}
+	baseScale := billing_setting.GetExprBaseUnitScaleForModel(billingModelName, baseExpr)
+	overrideGroupInfo := groupRatioInfo
+	overrideGroupInfo.UserModelRatio = resolved.OverrideDiscount
+	overrideGroupInfo.GroupRatio = groupRatioInfo.BaseGroupRatio * resolved.OverrideDiscount
+	primarySnap := info.TieredBillingSnapshot
+	overridePrice, overrideErr := evaluateTieredModelPrice(c, info, billingModelName, baseExpr, baseScale, promptTokens, overrideGroupInfo, false)
+	overrideSnap := info.TieredBillingSnapshot
+	info.TieredBillingSnapshot = primarySnap
+	if overrideErr == nil && overrideSnap != nil {
+		info.OverrideBillingSnapshot = overrideSnap
+		if overridePrice.QuotaToPreConsume < priceData.QuotaToPreConsume {
+			priceData.QuotaToPreConsume = overridePrice.QuotaToPreConsume
+			priceData.FreeModel = overridePrice.FreeModel
+			info.PriceData = priceData
+		}
+	}
+	return priceData, nil
+}
+
+func evaluateTieredModelPrice(
+	c *gin.Context,
+	info *relaycommon.RelayInfo,
+	billingModelName string,
+	exprStr string,
+	exprScale float64,
+	promptTokens int,
+	groupRatioInfo hosttypes.GroupRatioInfo,
+	checkSharedPluginEndpoint bool,
+) (hosttypes.PriceData, error) {
 	exprHash := billingexpr.ExprHashString(exprStr)
 	usedVars := billingexpr.UsedVarsByHash(exprStr, exprHash)
 	if usedVars["u"] {
 		return hosttypes.PriceData{}, errors.New(i18n.T(c, i18n.MsgRelayTaskUsagePriceUnsupported, map[string]any{"Model": billingModelName}))
 	}
 	fixedPricing := billingexpr.UsesFixedPricingByHash(exprStr, exprHash)
-	value, _ := c.Get(jsplugin.ContextKeyRelayEndpoint)
-	if endpoint, ok := value.(jsplugin.PinnedEndpoint); ok && !fixedPricing {
-		for _, candidate := range endpoint.Candidates {
-			pluginKey := candidate.Plugin.Meta.Key
-			if _, overridden := billing_setting.GetPluginBillingExpr(pluginKey, endpoint.Model); overridden {
-				continue
-			}
-			if _, overridden := billing_setting.GetPluginBillingExpr(pluginKey, endpoint.MappedModel); endpoint.MappedModel != "" && overridden {
-				continue
-			}
-			taskBillingModel := endpoint.Model
-			if billing_setting.GetBillingMode(taskBillingModel) != billing_setting.BillingModeTieredExpr {
-				taskBillingModel = endpoint.MappedModel
-			}
-			// Task expressions return USD; ordinary expressions return USD *
-			// 1M. Even a constant without u() cannot safely serve both contracts.
-			if taskBillingModel == billingModelName {
-				return hosttypes.PriceData{}, errors.New(i18n.T(c, i18n.MsgRelaySharedTaskPriceNeedsOverride, map[string]any{"Model": billingModelName, "Plugin": pluginKey}))
+	if checkSharedPluginEndpoint {
+		value, _ := c.Get(jsplugin.ContextKeyRelayEndpoint)
+		if endpoint, ok := value.(jsplugin.PinnedEndpoint); ok && !fixedPricing {
+			for _, candidate := range endpoint.Candidates {
+				pluginKey := candidate.Plugin.Meta.Key
+				if _, overridden := billing_setting.GetPluginBillingExpr(pluginKey, endpoint.Model); overridden {
+					continue
+				}
+				if _, overridden := billing_setting.GetPluginBillingExpr(pluginKey, endpoint.MappedModel); endpoint.MappedModel != "" && overridden {
+					continue
+				}
+				taskBillingModel := endpoint.Model
+				if billing_setting.GetBillingMode(taskBillingModel) != billing_setting.BillingModeTieredExpr {
+					taskBillingModel = endpoint.MappedModel
+				}
+				// Task expressions return USD; ordinary expressions return USD *
+				// 1M. Even a constant without u() cannot safely serve both contracts.
+				if taskBillingModel == billingModelName {
+					return hosttypes.PriceData{}, errors.New(i18n.T(c, i18n.MsgRelaySharedTaskPriceNeedsOverride, map[string]any{"Model": billingModelName, "Plugin": pluginKey}))
+				}
 			}
 		}
 	}
@@ -435,8 +475,9 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
 		return hosttypes.PriceData{}, fmt.Errorf("model %s tiered expr run failed: %w", billingModelName, err)
 	}
 
-	// Expression coefficients are $/1M tokens prices; convert to quota the same way per-call billing does.
-	quotaBeforeGroup := rawCost / 1_000_000 * common.QuotaPerUnit
+	effectiveQuotaPerUnit := common.QuotaPerUnit * exprScale
+	// Expression coefficients are unit/1M tokens prices; convert to quota using the expression's currency scale.
+	quotaBeforeGroup := rawCost / 1_000_000 * effectiveQuotaPerUnit
 	// Scale the reservation, preserving the expression's context-length tier
 	// and leaving actual settlement and fixed request prices unchanged.
 	if trace.BillingUnit != billingexpr.BillingUnitRequest {
@@ -470,7 +511,7 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
 		EstimatedTier:             trace.MatchedTier,
 		EstimatedBillingUnit:      trace.BillingUnit,
 		EstimatedFixedPrice:       trace.FixedPrice,
-		QuotaPerUnit:              common.QuotaPerUnit,
+		QuotaPerUnit:              effectiveQuotaPerUnit,
 		ExprVersion:               billingexpr.ExprVersion(exprStr),
 	}
 	info.TieredBillingSnapshot = snapshot

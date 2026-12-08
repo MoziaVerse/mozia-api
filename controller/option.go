@@ -143,7 +143,7 @@ func GetOptions(c *gin.Context) {
 }
 
 func GetModelPricingOptions(c *gin.Context) {
-	options := make([]*model.Option, 0, len(completionRatioMetaOptionKeys)+1)
+	options := make([]*model.Option, 0, len(completionRatioMetaOptionKeys)+2)
 	optionValues := make(map[string]string, len(completionRatioMetaOptionKeys))
 	common.OptionMapRWMutex.RLock()
 	for _, key := range completionRatioMetaOptionKeys {
@@ -151,7 +151,15 @@ func GetModelPricingOptions(c *gin.Context) {
 		optionValues[key] = value
 		options = append(options, &model.Option{Key: key, Value: value})
 	}
+	officialUSDRate := common.Interface2String(common.OptionMap[billing_setting.OfficialUSDRateOptionKey])
 	common.OptionMapRWMutex.RUnlock()
+	if strings.TrimSpace(officialUSDRate) == "" {
+		officialUSDRate = strconv.FormatFloat(billing_setting.GetEffectiveOfficialUSDRate(), 'f', -1, 64)
+	}
+	options = append(options, &model.Option{
+		Key:   billing_setting.OfficialUSDRateOptionKey,
+		Value: officialUSDRate,
+	})
 	options = append(options, &model.Option{
 		Key:   "CompletionRatioMeta",
 		Value: buildCompletionRatioMetaValue(optionValues),
@@ -385,7 +393,7 @@ func UpdateOption(c *gin.Context) {
 	}
 
 	if c.GetBool(contextKeyModelPricingOptionOnly) {
-		if !slices.Contains(completionRatioMetaOptionKeys, option.Key) {
+		if !slices.Contains(completionRatioMetaOptionKeys, option.Key) && option.Key != billing_setting.OfficialUSDRateOptionKey {
 			common.ApiErrorMsg(c, "该接口只允许修改模型定价配置")
 			return
 		}
@@ -527,6 +535,15 @@ func UpdateOption(c *gin.Context) {
 			c.JSON(http.StatusOK, gin.H{
 				"success": false,
 				"message": "官方价格配置失败: " + err.Error(),
+			})
+			return
+		}
+	case billing_setting.OfficialUSDRateOptionKey:
+		err = billing_setting.ValidateOfficialUSDRateString(option.Value.(string))
+		if err != nil {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": "官方美元结算汇率配置失败: " + err.Error(),
 			})
 			return
 		}

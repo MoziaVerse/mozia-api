@@ -244,6 +244,9 @@ func SyncOptions(frequency int) {
 		if err := LoadOptionsFromDatabase(); err != nil {
 			common.SysError(common.LogText("failed to load options from database: %s", err.Error()))
 		}
+		if err := LoadMoziaPriceBookCache(); err != nil {
+			common.SysError(common.LogText("failed to load mozia price book cache: %s", err.Error()))
+		}
 	}
 }
 
@@ -292,6 +295,9 @@ func validateOptionValue(key string, value string) error {
 	}
 	if key == "MaxTokenAutoGroups" {
 		return setting.ValidateMaxTokenAutoGroups(value)
+	}
+	if key == billing_setting.OfficialUSDRateOptionKey {
+		return billing_setting.ValidateOfficialUSDRateString(value)
 	}
 	return nil
 }
@@ -376,17 +382,105 @@ func mutateOfficialPricing(modelName string, value json.RawMessage) (bool, error
 	return false, fmt.Errorf("official pricing changed concurrently; retry")
 }
 
+var legacySingleTrackPurgeOptionKeys = []string{
+	"AudioCompletionRatio",
+	"AudioRatio",
+	"CacheRatio",
+	"CompletionRatio",
+	"CreateCacheRatio",
+	"ImageRatio",
+	"ModelPrice",
+	"ModelRatio",
+	billing_setting.BillingExprOptionKey,
+	billing_setting.BillingModeOptionKey,
+}
+
+const retiredUserModelRatioOptionKey = "mozia_setting.user_model_ratios"
+
+func optionKeyColumn() string {
+	if commonKeyCol != "" {
+		return commonKeyCol
+	}
+	return "`key`"
+}
+
+func purgeShadowModelPricingOptions(modelName string) error {
+	modelName = strings.TrimSpace(modelName)
+	if modelName == "" || DB == nil {
+		return nil
+	}
+	updatedValues := make(map[string]string)
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var rows []Option
+		if err := lockForUpdate(tx).Where(optionKeyColumn()+" IN ?", legacySingleTrackPurgeOptionKeys).Find(&rows).Error; err != nil {
+			return err
+		}
+		for i := range rows {
+			row := &rows[i]
+			if strings.TrimSpace(row.Value) == "" {
+				continue
+			}
+			entries := make(map[string]json.RawMessage)
+			if err := common.UnmarshalJsonStr(row.Value, &entries); err != nil {
+				continue
+			}
+			alias := ratio_setting.FormatMatchingModelName(modelName)
+			_, hasExact := entries[modelName]
+			_, hasAlias := entries[alias]
+			if !hasExact && (!hasAlias || alias != modelName) {
+				continue
+			}
+			delete(entries, modelName)
+			next, err := common.Marshal(entries)
+			if err != nil {
+				return err
+			}
+			row.Value = string(next)
+			if err := tx.Save(row).Error; err != nil {
+				return err
+			}
+			updatedValues[row.Key] = row.Value
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(updatedValues) == 0 {
+		return nil
+	}
+	for key, val := range updatedValues {
+		if err := updateOptionMap(key, val); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func UpsertOfficialPricing(modelName string, pricing billing_setting.OfficialPricing) error {
 	value, err := common.Marshal(pricing)
 	if err != nil {
 		return err
 	}
-	_, err = mutateOfficialPricing(modelName, value)
-	return err
+	if _, err = mutateOfficialPricing(modelName, value); err != nil {
+		return err
+	}
+	if err := purgeShadowModelPricingOptions(modelName); err != nil {
+		return err
+	}
+	BumpSyncTopic(SyncTopicOptions)
+	return nil
 }
 
 func DeleteOfficialPricing(modelName string) (bool, error) {
-	return mutateOfficialPricing(modelName, nil)
+	deleted, err := mutateOfficialPricing(modelName, nil)
+	if err != nil {
+		return false, err
+	}
+	if deleted {
+		BumpSyncTopic(SyncTopicOptions)
+	}
+	return deleted, nil
 }
 
 func UpdateSingleModelPricingOptions(modelName string, patches map[string]json.RawMessage) error {
@@ -521,7 +615,7 @@ func UpdateOptionsBulk(values map[string]string) error {
 }
 
 func updateOptionMap(key string, value string) (err error) {
-	if key == retiredThemeOptionKey || key == legacyAccessTokenRetireAtKey {
+	if key == retiredThemeOptionKey || key == legacyAccessTokenRetireAtKey || key == retiredUserModelRatioOptionKey {
 		common.OptionMapRWMutex.Lock()
 		delete(common.OptionMap, key)
 		common.OptionMapRWMutex.Unlock()

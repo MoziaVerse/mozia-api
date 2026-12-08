@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -196,6 +197,16 @@ func refreshTieredBillingGroup(relayInfo *relaycommon.RelayInfo) (*billingexpr.B
 	}
 	snap.GroupRatio = groupRatio
 	snap.EstimatedQuotaAfterGroup = estimatedQuota
+	if overrideSnap := relayInfo.OverrideBillingSnapshot; overrideSnap != nil {
+		resolved := model.ResolveMoziaCustomerPricing(relayInfo.UserId, relayInfo.GetBillingModelName(), relayInfo.OriginModelName)
+		if resolved.HasOverride && resolved.OverrideDiscount > 0 {
+			nextRatio := relayInfo.PriceData.GroupRatioInfo.BaseGroupRatio * resolved.OverrideDiscount
+			if est, oErr := billingexpr.QuotaRoundStrict(overrideSnap.EstimatedQuotaBeforeGroup * nextRatio); oErr == nil {
+				overrideSnap.GroupRatio = nextRatio
+				overrideSnap.EstimatedQuotaAfterGroup = est
+			}
+		}
+	}
 	return snap, nil
 }
 
@@ -270,6 +281,15 @@ func TryTieredSettle(relayInfo *relaycommon.RelayInfo, params billingexpr.TokenP
 	// consume log records it under admin_info, regardless of which caller
 	// (text, audio, WSS) consumes the returned quota. First non-nil wins.
 	noteQuotaClamp(relayInfo, tr.Clamp)
+
+	if overrideSnap := relayInfo.OverrideBillingSnapshot; overrideSnap != nil {
+		if overrideRes, overrideErr := billingexpr.ComputeTieredQuotaWithRequest(overrideSnap, params, requestInput); overrideErr == nil {
+			noteQuotaClamp(relayInfo, overrideRes.Clamp)
+			if overrideRes.ActualQuotaAfterGroup < tr.ActualQuotaAfterGroup {
+				return true, overrideRes.ActualQuotaAfterGroup, &overrideRes
+			}
+		}
+	}
 
 	return true, tr.ActualQuotaAfterGroup, &tr
 }

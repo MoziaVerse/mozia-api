@@ -554,12 +554,34 @@ func SetMoziaManagerRouter(router *gin.Engine) {
 		taskLimitRoute.GET("/catalog", middleware.RequirePermission(authz.TaskLimitRead), controller.GetMoziaEntitlementCatalog)
 	}
 
+	priceBookRoute := moziaRouter.Group("/price-books")
+	priceBookRoute.Use(middleware.AdminAuth())
+	{
+		priceBookRoute.GET("/", middleware.RequirePermission(authz.ModelPricingRead), controller.GetMoziaPriceBooks)
+		priceBookRoute.POST("/", middleware.RequirePermission(authz.ModelPricingWrite), controller.CreateMoziaPriceBook)
+		priceBookRoute.PUT("/:id", middleware.RequirePermission(authz.ModelPricingWrite), controller.UpdateMoziaPriceBook)
+		priceBookRoute.DELETE("/:id", middleware.RequirePermission(authz.ModelPricingWrite), controller.DeleteMoziaPriceBook)
+		priceBookRoute.PUT("/:id/items", middleware.RequirePermission(authz.ModelPricingWrite), controller.UpsertMoziaPriceBookItem)
+		priceBookRoute.DELETE("/:id/items", middleware.RequirePermission(authz.ModelPricingWrite), controller.DeleteMoziaPriceBookItem)
+		priceBookRoute.GET("/bindings", middleware.RequirePermission(authz.UserRatioRead), controller.GetMoziaUserPriceBookBindings)
+		priceBookRoute.PUT("/bindings", middleware.RequirePermission(authz.UserRatioWrite), controller.UpsertMoziaUserPriceBookBinding)
+		priceBookRoute.DELETE("/bindings/:user_id", middleware.RequirePermission(authz.UserRatioWrite), controller.DeleteMoziaUserPriceBookBinding)
+	}
+
+	userPriceOverrideRoute := moziaRouter.Group("/user-price-overrides")
+	userPriceOverrideRoute.Use(middleware.AdminAuth())
+	{
+		userPriceOverrideRoute.GET("/", middleware.RequirePermission(authz.UserRatioRead), controller.GetMoziaUserPriceOverrides)
+		userPriceOverrideRoute.POST("/", middleware.RequirePermission(authz.UserRatioWrite), controller.UpsertMoziaUserPriceOverride)
+		userPriceOverrideRoute.DELETE("/:user_id", middleware.RequirePermission(authz.UserRatioWrite), controller.DeleteMoziaUserPriceOverride)
+	}
+
 	userModelRatioRoute := moziaRouter.Group("/user-model-ratio")
 	userModelRatioRoute.Use(middleware.AdminAuth())
 	{
-		userModelRatioRoute.GET("/", middleware.RequirePermission(authz.UserRatioRead), controller.GetMoziaUserModelRatios)
-		userModelRatioRoute.POST("/", middleware.RequirePermission(authz.UserRatioWrite), controller.UpsertMoziaUserModelRatio)
-		userModelRatioRoute.DELETE("/:user_id", middleware.RequirePermission(authz.UserRatioWrite), controller.DeleteMoziaUserModelRatio)
+		userModelRatioRoute.GET("/", middleware.RequirePermission(authz.UserRatioRead), controller.GetCompatScenarioPackOverrides)
+		userModelRatioRoute.POST("/", middleware.RequirePermission(authz.UserRatioWrite), controller.UpsertCompatScenarioPackOverride)
+		userModelRatioRoute.DELETE("/:user_id", middleware.RequirePermission(authz.UserRatioWrite), controller.DeleteCompatScenarioPackOverride)
 	}
 
 	modelPricingRoute := moziaRouter.Group("/model-pricing")

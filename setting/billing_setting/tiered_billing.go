@@ -27,17 +27,21 @@ const (
 	PluginBillingExprOption  = "billing_setting.plugin_billing_expr"
 	OfficialPricingField     = "official_pricing"
 	OfficialPricingOptionKey = "billing_setting.official_pricing"
+	OfficialUSDRateField     = "official_usd_rate"
+	OfficialUSDRateOptionKey = "billing_setting.official_usd_rate"
 	maxTaskExprSmokeTests    = 64
 )
 
 // BillingSetting is managed by config.GlobalConfig.Register.
 // DB keys: billing_setting.billing_mode, billing_setting.billing_expr,
-// billing_setting.plugin_billing_expr, billing_setting.official_pricing.
+// billing_setting.plugin_billing_expr, billing_setting.official_pricing,
+// billing_setting.official_usd_rate.
 type BillingSetting struct {
 	BillingMode       map[string]string          `json:"billing_mode"`
 	BillingExpr       map[string]string          `json:"billing_expr"`
 	PluginBillingExpr map[string]string          `json:"plugin_billing_expr"`
 	OfficialPricing   map[string]OfficialPricing `json:"official_pricing"`
+	OfficialUSDRate   float64                    `json:"official_usd_rate"`
 }
 
 var billingSetting = BillingSetting{
@@ -56,6 +60,9 @@ func init() {
 // ---------------------------------------------------------------------------
 
 func GetBillingMode(model string) string {
+	if official, ok := billingSetting.OfficialPricing[model]; ok && strings.TrimSpace(official.BillingExpr) != "" {
+		return BillingModeTieredExpr
+	}
 	if mode, ok := billingSetting.BillingMode[model]; ok {
 		return mode
 	}
@@ -74,6 +81,11 @@ func GetBillingMode(model string) string {
 }
 
 func GetBillingExpr(model string) (string, bool) {
+	if official, ok := billingSetting.OfficialPricing[model]; ok {
+		if expr := strings.TrimSpace(official.BillingExpr); expr != "" {
+			return expr, true
+		}
+	}
 	if expr, ok := billingSetting.BillingExpr[model]; ok {
 		return expr, true
 	}
@@ -171,6 +183,11 @@ func GetBuiltinBillingExprCopy() map[string]string {
 
 func GetBillingModeCopy() map[string]string {
 	modes := lo.Assign(billingSetting.BillingMode)
+	for model, official := range billingSetting.OfficialPricing {
+		if strings.TrimSpace(official.BillingExpr) != "" {
+			modes[model] = BillingModeTieredExpr
+		}
+	}
 	for model := range builtinBillingExpr {
 		if _, configured := modes[model]; !configured && GetBillingMode(model) == BillingModeTieredExpr {
 			modes[model] = BillingModeTieredExpr
@@ -181,6 +198,11 @@ func GetBillingModeCopy() map[string]string {
 
 func GetBillingExprCopy() map[string]string {
 	expressions := lo.Assign(billingSetting.BillingExpr)
+	for model, official := range billingSetting.OfficialPricing {
+		if expr := strings.TrimSpace(official.BillingExpr); expr != "" {
+			expressions[model] = expr
+		}
+	}
 	for model := range builtinBillingExpr {
 		if _, configured := expressions[model]; configured {
 			continue

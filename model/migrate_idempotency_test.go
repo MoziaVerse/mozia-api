@@ -11,6 +11,9 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
+	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -87,6 +90,10 @@ func expectedMainMigrationModels() []any {
 		&ResellerPriceRule{},
 		&ResellerRequestSettlement{},
 		&ChannelCostPricing{},
+		&MoziaPriceBook{},
+		&MoziaPriceBookItem{},
+		&MoziaUserPriceBookBinding{},
+		&MoziaUserPriceOverride{},
 	}
 }
 
@@ -287,6 +294,45 @@ func TestExternalDatabaseMigrationAndUpgrade(t *testing.T) {
 		repAfter, err := GetMoziaConsumptionReport(oldHour, oldHour+3600)
 		require.NoError(t, err)
 		assert.ElementsMatch(t, repBefore, repAfter)
+
+		// Verify PriceBook & UserPriceOverride CRUD, unique indexes, and lockForUpdate on real DB dialect.
+		defBook, err := EnsurePlatformDefaultPriceBook(DB)
+		require.NoError(t, err)
+		assert.Equal(t, MoziaPlatformDefaultPriceBookCode, defBook.Code)
+		assert.True(t, defBook.IsDefault)
+
+		kaBook, err := CreateMoziaPriceBook(MoziaPriceBook{
+			Code:                    "ka_3db_test",
+			Name:                    "KA 3DB Test",
+			DefaultOfficialDiscount: 0.75,
+			Enabled:                 true,
+		})
+		require.NoError(t, err)
+		_, dupErr := CreateMoziaPriceBook(MoziaPriceBook{
+			Code:                    "ka_3db_test",
+			Name:                    "Duplicate",
+			DefaultOfficialDiscount: 0.8,
+			Enabled:                 true,
+		})
+		assert.ErrorIs(t, dupErr, ErrMoziaPriceBookCodeConflict)
+
+		_, err = UpsertMoziaPriceBookItem(kaBook.Id, MoziaPriceBookItem{
+			ModelName:        "deepseek-v3",
+			Mode:             MoziaPriceBookItemModeOfficialDiscount,
+			OfficialDiscount: 0.65,
+		})
+		require.NoError(t, err)
+		_, err = UpsertMoziaUserPriceBookBinding(walletUser.Id, kaBook.Id, "3DB KA")
+		require.NoError(t, err)
+		_, err = UpsertMoziaUserPriceOverride(MoziaUserPriceOverride{
+			UserId:           walletUser.Id,
+			ModelName:        "deepseek-v3",
+			Source:           "scenario_pack",
+			OfficialDiscount: 0.5,
+		})
+		require.NoError(t, err)
+		resolved := ResolveMoziaCustomerPricing(walletUser.Id, "deepseek-v3", "deepseek-v3")
+		assert.InDelta(t, 0.5, resolved.OfficialFactor, 1e-9)
 	})
 
 	if upgradeDSN != "" {
@@ -404,7 +450,30 @@ func TestExternalDatabaseMigrationAndUpgrade(t *testing.T) {
 					")").Error)
 			}
 
-			require.NoError(t, seedDB.AutoMigrate(&MoziaWalletBalance{}, &Task{}, &Reseller{}, &ResellerDomain{}, &Channel{}))
+			require.NoError(t, seedDB.AutoMigrate(&MoziaWalletBalance{}, &Task{}, &Reseller{}, &ResellerDomain{}, &Channel{}, &Option{}))
+			require.NoError(t, seedDB.Create(&Option{
+				Key: billing_setting.OfficialPricingOptionKey,
+				Value: `{
+					"kimi-k2.5": {
+						"currency": "CNY",
+						"billing_expr": "tier(\"base\", p * 4 + c * 16)",
+						"source_url": "https://platform.moonshot.cn/docs/pricing",
+						"verified_at": "2026-12-08"
+					}
+				}`,
+			}).Error)
+			require.NoError(t, seedDB.Create(&Option{
+				Key:   billing_setting.BillingModeOptionKey,
+				Value: `{"kimi-k2.5":"tiered_expr"}`,
+			}).Error)
+			require.NoError(t, seedDB.Create(&Option{
+				Key:   billing_setting.BillingExprOptionKey,
+				Value: `{"kimi-k2.5":"tier(\"base\", p * 3.2 + c * 12.8)"}`,
+			}).Error)
+			require.NoError(t, seedDB.Create(&Option{
+				Key:   retiredUserModelRatioOptionKey,
+				Value: `{"1:kimi-k2.5#ka":{"user_id":1,"scope":"model","model":"kimi-k2.5","ratio":0.75,"source":"ka"}}`,
+			}).Error)
 			require.NoError(t, seedDB.Exec(
 				"INSERT INTO users (username, password, quota, used_quota, aff_code) VALUES (?, ?, ?, ?, ?)",
 				"mozia_u1", "hashed", 145000, 20000, "AFF001",
@@ -495,6 +564,34 @@ func TestExternalDatabaseMigrationAndUpgrade(t *testing.T) {
 			assert.Equal(t, "req-legacy-1", reloadedTask.PrivateData.WalletReservationRequestId)
 			assert.Equal(t, "reseller-req-1", reloadedTask.PrivateData.ResellerSettlementRequestId)
 			assert.True(t, reloadedTask.PrivateData.BillingSettlementPending)
+
+			// Verify legacy dual-track model pricing + user_model_ratios migration and double-run idempotency
+			savedConfig := map[string]string{}
+			require.NoError(t, config.GlobalConfig.SaveToDB(func(k, v string) error {
+				savedConfig[k] = v
+				return nil
+			}))
+			origRate := operation_setting.USDExchangeRate
+			operation_setting.USDExchangeRate = 1.0
+			t.Cleanup(func() {
+				operation_setting.USDExchangeRate = origRate
+				_ = config.GlobalConfig.LoadFromDB(savedConfig)
+			})
+
+			InitOptionMap()
+			require.NoError(t, MigrateMoziaPricingFoundation())
+			require.NoError(t, MigrateMoziaPricingFoundation())
+
+			var retiredCount int64
+			require.NoError(t, DB.Model(&Option{}).Where(commonKeyCol+" = ?", retiredUserModelRatioOptionKey).Count(&retiredCount).Error)
+			assert.Zero(t, retiredCount, "retired mozia_setting.user_model_ratios option must be deleted")
+
+			// Old platform price was 0.8x official (3.2/4.0), so platform_default preserved 0.8x,
+			// while user 1's old 0.75x ratio migrated to 0.8 * 0.75 = 0.60x official discount.
+			unboundResolved := ResolveMoziaCustomerPricing(9999, "kimi-k2.5", "kimi-k2.5")
+			assert.InDelta(t, 0.8, unboundResolved.OfficialFactor, 1e-6)
+			user1Resolved := ResolveMoziaCustomerPricing(1, "kimi-k2.5", "kimi-k2.5")
+			assert.InDelta(t, 0.6, user1Resolved.OfficialFactor, 1e-6)
 
 			// Verify second-boot idempotency after upgrade
 			recorder := &sqlDDLRecorder{}

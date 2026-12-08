@@ -196,8 +196,12 @@ type RelayInfo struct {
 	// Auto-group retries refresh its group-dependent fields before each attempt
 	// and again before settlement. Non-nil only when billing mode is "tiered_expr".
 	TieredBillingSnapshot *billingexpr.BillingSnapshot
-	BillingRequestInput   *billingexpr.RequestInput
-	BillingImageCount     *int
+	// OverrideBillingSnapshot holds an active UserPriceOverride snapshot on top
+	// of the model's 1.0x official expression when the customer's PriceBook item
+	// uses a custom_expr, so pre-consume and settlement can enforce MIN(PriceBook, Override).
+	OverrideBillingSnapshot *billingexpr.BillingSnapshot
+	BillingRequestInput     *billingexpr.RequestInput
+	BillingImageCount       *int
 	// ImageRequestCount is the effective quantity sent on the current attempt;
 	// ImageQuotaBeforeGroup is the frozen legacy estimate before request ratios.
 	ImageRequestCount     int

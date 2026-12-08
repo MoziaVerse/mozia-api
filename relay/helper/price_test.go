@@ -9,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -17,38 +18,75 @@ import (
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/model_setting"
-	"github.com/QuantumNous/new-api/setting/mozia_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
-	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestHandleGroupRatioUsesChannelFallbackAndModelPriority(t *testing.T) {
+func TestHandleGroupRatioUsesPriceBookMinWithOverrideAndIgnoresChannel(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	original := mozia_setting.UserModelRatios2JSONString()
-	t.Cleanup(func() {
-		require.NoError(t, mozia_setting.UpdateUserModelRatiosByJSONString(original))
+	defaultBook := &model.MoziaPriceBookCacheEntry{
+		Book: model.MoziaPriceBook{
+			Id:                      1,
+			Code:                    model.MoziaPlatformDefaultPriceBookCode,
+			IsDefault:               true,
+			DefaultOfficialDiscount: 0.9,
+			Enabled:                 true,
+		},
+		ItemsByModel: map[string]model.MoziaPriceBookItem{
+			"priority-model": {
+				PriceBookId:      1,
+				ModelName:        "priority-model",
+				Mode:             model.MoziaPriceBookItemModeOfficialDiscount,
+				OfficialDiscount: 0.8,
+			},
+		},
+	}
+	prevSnap := model.SetMoziaPriceBookSnapshotForTest(&model.MoziaPriceBookSnapshot{
+		DefaultBook:  defaultBook,
+		BooksByID:    map[int64]*model.MoziaPriceBookCacheEntry{1: defaultBook},
+		UserBindings: map[int]int64{},
+		UserOverrides: map[int]map[string][]model.MoziaUserPriceOverride{
+			396: {
+				"priority-model": {{
+					UserId:           396,
+					ModelName:        "priority-model",
+					Source:           "scenario_pack",
+					OfficialDiscount: 0.5,
+				}},
+			},
+		},
 	})
-	require.NoError(t, mozia_setting.UpdateUserModelRatiosByJSONString(
-		`{"channel:396:35":{"user_id":396,"scope":"channel","channel_id":35,"ratio":0.5},"396:priority-model":{"user_id":396,"scope":"model","model":"priority-model","ratio":0.36}}`,
-	))
+	t.Cleanup(func() {
+		model.SetMoziaPriceBookSnapshotForTest(prevSnap)
+	})
 
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 	common.SetContextKey(ctx, constant.ContextKeyChannelId, 35)
 
-	channelInfo := HandleGroupRatio(ctx, &relaycommon.RelayInfo{
+	// Default PriceBook fallback (0.9x) is invariant when switching channels.
+	firstAttempt := HandleGroupRatio(ctx, &relaycommon.RelayInfo{
 		UserId:          396,
 		OriginModelName: "other-model",
 		UserGroup:       "default",
 		UsingGroup:      "default",
+		ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: 35},
 	})
-	assert.True(t, channelInfo.HasUserModelRatio)
-	assert.InDelta(t, 0.5, channelInfo.UserModelRatio, 1e-12)
-	assert.InDelta(t, channelInfo.BaseGroupRatio*0.5, channelInfo.GroupRatio, 1e-12)
+	common.SetContextKey(ctx, constant.ContextKeyChannelId, 36)
+	retryAttempt := HandleGroupRatio(ctx, &relaycommon.RelayInfo{
+		UserId:          396,
+		OriginModelName: "other-model",
+		UserGroup:       "default",
+		UsingGroup:      "default",
+		ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: 36},
+	})
+	assert.True(t, firstAttempt.HasUserModelRatio)
+	assert.InDelta(t, 0.9, firstAttempt.UserModelRatio, 1e-12)
+	assert.InDelta(t, firstAttempt.GroupRatio, retryAttempt.GroupRatio, 1e-12)
 
+	// PriceBook (0.8x) + UserPriceOverride (0.5x) takes MIN = 0.5x, never 0.8 * 0.5 = 0.4x!
 	modelInfo := HandleGroupRatio(ctx, &relaycommon.RelayInfo{
 		UserId:          396,
 		OriginModelName: "priority-model",
@@ -56,42 +94,101 @@ func TestHandleGroupRatioUsesChannelFallbackAndModelPriority(t *testing.T) {
 		UsingGroup:      "default",
 	})
 	assert.True(t, modelInfo.HasUserModelRatio)
-	assert.InDelta(t, 0.36, modelInfo.UserModelRatio, 1e-12)
-	assert.InDelta(t, modelInfo.BaseGroupRatio*0.36, modelInfo.GroupRatio, 1e-12)
+	assert.InDelta(t, 0.5, modelInfo.UserModelRatio, 1e-12)
+	assert.InDelta(t, modelInfo.BaseGroupRatio*0.5, modelInfo.GroupRatio, 1e-12)
 }
 
-func TestRefreshUserModelRatioUsesRetryChannelForFinalSettlement(t *testing.T) {
+func TestModelPriceHelperSingleTrackOfficialUSDRateAndCustomExpr(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	original := mozia_setting.UserModelRatios2JSONString()
-	t.Cleanup(func() {
-		require.NoError(t, mozia_setting.UpdateUserModelRatiosByJSONString(original))
-	})
-	require.NoError(t, mozia_setting.UpdateUserModelRatiosByJSONString(
-		`{"channel:396:36":{"user_id":396,"scope":"channel","channel_id":36,"ratio":0.25}}`,
-	))
 
-	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
-	info := &relaycommon.RelayInfo{
-		UserId:          396,
-		OriginModelName: "retry-model",
-		UserGroup:       "default",
-		UsingGroup:      "default",
-		ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: 36},
-		PriceData: hosttypes.PriceData{
-			GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1, BaseGroupRatio: 1},
+	saved := map[string]string{}
+	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
+		saved[key] = value
+		return nil
+	}))
+	origUSDRate := operation_setting.USDExchangeRate
+	operation_setting.USDExchangeRate = 1.0
+	t.Cleanup(func() {
+		operation_setting.USDExchangeRate = origUSDRate
+		require.NoError(t, config.GlobalConfig.LoadFromDB(saved))
+	})
+
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		billing_setting.OfficialUSDRateOptionKey: `7.3`,
+		billing_setting.OfficialPricingOptionKey: `{
+			"claude-official-usd": {
+				"currency": "USD",
+				"billing_expr": "tier(\"base\", p * 3 + c * 15)",
+				"source_url": "https://anthropic.com/pricing",
+				"verified_at": "2026-12-08"
+			}
+		}`,
+	}))
+
+	kaBook := &model.MoziaPriceBookCacheEntry{
+		Book: model.MoziaPriceBook{
+			Id:                      2,
+			Code:                    "ka_custom",
+			DefaultOfficialDiscount: 0.8,
+			Enabled:                 true,
 		},
-		TieredBillingSnapshot: &billingexpr.BillingSnapshot{
-			EstimatedQuotaBeforeGroup: 100,
-			EstimatedQuotaAfterGroup:  100,
-			GroupRatio:                1,
+		ItemsByModel: map[string]model.MoziaPriceBookItem{
+			"claude-official-usd": {
+				PriceBookId: 2,
+				ModelName:   "claude-official-usd",
+				Mode:        model.MoziaPriceBookItemModeCustomExpr,
+				Currency:    "CNY",
+				CustomExpr:  `tier("ka", p * 15 + c * 75)`,
+			},
 		},
 	}
+	defaultBook := &model.MoziaPriceBookCacheEntry{
+		Book: model.MoziaPriceBook{
+			Id:                      1,
+			Code:                    model.MoziaPlatformDefaultPriceBookCode,
+			IsDefault:               true,
+			DefaultOfficialDiscount: 0.9,
+			Enabled:                 true,
+		},
+		ItemsByModel: map[string]model.MoziaPriceBookItem{},
+	}
+	prevSnap := model.SetMoziaPriceBookSnapshotForTest(&model.MoziaPriceBookSnapshot{
+		DefaultBook:   defaultBook,
+		BooksByID:     map[int64]*model.MoziaPriceBookCacheEntry{1: defaultBook, 2: kaBook},
+		UserBindings:  map[int]int64{800: 2},
+		UserOverrides: map[int]map[string][]model.MoziaUserPriceOverride{},
+	})
+	t.Cleanup(func() {
+		model.SetMoziaPriceBookSnapshotForTest(prevSnap)
+	})
 
-	RefreshUserModelRatio(ctx, info)
-	assert.InDelta(t, 0.25, info.PriceData.GroupRatioInfo.UserModelRatio, 1e-12)
-	assert.InDelta(t, info.PriceData.GroupRatioInfo.BaseGroupRatio*0.25, info.PriceData.GroupRatioInfo.GroupRatio, 1e-12)
-	assert.InDelta(t, info.PriceData.GroupRatioInfo.GroupRatio, info.TieredBillingSnapshot.GroupRatio, 1e-12)
-	assert.Equal(t, billingexpr.QuotaRound(100*info.PriceData.GroupRatioInfo.GroupRatio), info.TieredBillingSnapshot.EstimatedQuotaAfterGroup)
+	// 1. Direct C-end customer (user 100): $3 * 7.3 CNY/USD * 0.9 (9折) = ¥19.71 / 1M tokens.
+	// For 1000 prompt tokens: 19.71 / 1000 * 500,000 = 9,855 quota.
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	directInfo := &relaycommon.RelayInfo{
+		UserId:              100,
+		OriginModelName:     "claude-official-usd",
+		UserGroup:           "default",
+		UsingGroup:          "default",
+		BillingRequestInput: &billingexpr.RequestInput{Body: []byte(`{}`)},
+	}
+	directPrice, err := ModelPriceHelper(ctx, directInfo, 1000, &types.TokenCountMeta{})
+	require.NoError(t, err)
+	assert.Equal(t, 9855, directPrice.QuotaToPreConsume)
+
+	// 2. KA customer (user 800) with CNY custom_expr p * 15:
+	// For 1000 prompt tokens: 15 / 1000 * 500,000 = 7,500 quota.
+	kaInfo := &relaycommon.RelayInfo{
+		UserId:              800,
+		OriginModelName:     "claude-official-usd",
+		UserGroup:           "default",
+		UsingGroup:          "default",
+		BillingRequestInput: &billingexpr.RequestInput{Body: []byte(`{}`)},
+	}
+	kaPrice, err := ModelPriceHelper(ctx, kaInfo, 1000, &types.TokenCountMeta{})
+	require.NoError(t, err)
+	assert.Equal(t, 7500, kaPrice.QuotaToPreConsume)
 }
 
 func TestModelPriceHelperTieredUsesPreloadedRequestInput(t *testing.T) {
@@ -102,14 +199,27 @@ func TestModelPriceHelperTieredUsesPreloadedRequestInput(t *testing.T) {
 		saved[key] = value
 		return nil
 	}))
+	prevSnap := model.SetMoziaPriceBookSnapshotForTest(&model.MoziaPriceBookSnapshot{
+		BooksByID:    map[int64]*model.MoziaPriceBookCacheEntry{},
+		UserBindings: map[int]int64{},
+		UserOverrides: map[int]map[string][]model.MoziaUserPriceOverride{
+			396: {
+				"tiered-test-model": {{
+					UserId:           396,
+					ModelName:        "tiered-test-model",
+					OfficialDiscount: 0.36,
+				}},
+			},
+		},
+	})
 	t.Cleanup(func() {
+		model.SetMoziaPriceBookSnapshotForTest(prevSnap)
 		require.NoError(t, config.GlobalConfig.LoadFromDB(saved))
 	})
 
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
-		"billing_setting.billing_mode":        `{"tiered-test-model":"tiered_expr"}`,
-		"billing_setting.billing_expr":        `{"tiered-test-model":"param(\"stream\") == true ? tier(\"stream\", p * 3) : tier(\"base\", p * 2)"}`,
-		mozia_setting.UserModelRatioOptionKey: `{"396:tiered-test-model":{"user_id":396,"model":"tiered-test-model","ratio":0.36}}`,
+		"billing_setting.billing_mode": `{"tiered-test-model":"tiered_expr"}`,
+		"billing_setting.billing_expr": `{"tiered-test-model":"param(\"stream\") == true ? tier(\"stream\", p * 3) : tier(\"base\", p * 2)"}`,
 	}))
 
 	recorder := httptest.NewRecorder()
@@ -148,22 +258,28 @@ func TestModelPriceHelperTieredUsesPreloadedRequestInput(t *testing.T) {
 	require.Equal(t, common.QuotaPerUnit, info.TieredBillingSnapshot.QuotaPerUnit)
 }
 
-func TestModelPriceHelpersApplyUserModelRatioToRatioAndFixedPricing(t *testing.T) {
+func TestModelPriceHelpersApplyUserPriceOverrideToRatioAndFixedPricing(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	original := mozia_setting.UserModelRatios2JSONString()
 	originalModelRatios := ratio_setting.ModelRatio2JSONString()
 	originalModelPrices := ratio_setting.ModelPrice2JSONString()
+	prevSnap := model.SetMoziaPriceBookSnapshotForTest(&model.MoziaPriceBookSnapshot{
+		BooksByID:    map[int64]*model.MoziaPriceBookCacheEntry{},
+		UserBindings: map[int]int64{},
+		UserOverrides: map[int]map[string][]model.MoziaUserPriceOverride{
+			396: {
+				"user-ratio-test-model": {{UserId: 396, ModelName: "user-ratio-test-model", OfficialDiscount: 0.36}},
+				"user-fixed-test-model": {{UserId: 396, ModelName: "user-fixed-test-model", OfficialDiscount: 0.36}},
+			},
+		},
+	})
 	t.Cleanup(func() {
-		require.NoError(t, mozia_setting.UpdateUserModelRatiosByJSONString(original))
+		model.SetMoziaPriceBookSnapshotForTest(prevSnap)
 		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(originalModelRatios))
 		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(originalModelPrices))
 	})
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"user-ratio-test-model":2}`))
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"user-fixed-test-model":0.1}`))
-	require.NoError(t, mozia_setting.UpdateUserModelRatiosByJSONString(
-		`{"396:user-ratio-test-model":{"user_id":396,"model":"user-ratio-test-model","ratio":0.36},"396:user-fixed-test-model":{"user_id":396,"model":"user-fixed-test-model","ratio":0.36}}`,
-	))
 
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)

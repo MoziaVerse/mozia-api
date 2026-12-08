@@ -6,7 +6,6 @@ import (
 
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
-	"github.com/QuantumNous/new-api/setting/operation_setting"
 )
 
 const PricingDisplayVersion = "price-comparison-v1"
@@ -42,12 +41,20 @@ type PricingOfficialDiscount struct {
 	BaseMax  string `json:"base_max"`
 }
 
+func platformExprBaseUnitScale(pricing Pricing) float64 {
+	if pricing.BillingMode == billing_setting.BillingModeTieredExpr && strings.TrimSpace(pricing.BillingExpr) != "" {
+		return billing_setting.GetExprBaseUnitScaleForModel(pricing.ModelName, pricing.BillingExpr)
+	}
+	return 1.0
+}
+
 func buildPlatformDisplayItems(pricing Pricing, customerRatio float64) []PricingDisplayItem {
 	if customerRatio < 0 {
 		customerRatio = 0
 	}
 	if pricing.BillingMode == billing_setting.BillingModeTieredExpr && strings.TrimSpace(pricing.BillingExpr) != "" {
-		items := extractExprPricingItems(pricing.BillingExpr, customerRatio, pricing.BillingUsageSchema)
+		exprScale := billing_setting.GetExprBaseUnitScaleForModel(pricing.ModelName, pricing.BillingExpr)
+		items := extractExprPricingItems(pricing.BillingExpr, exprScale*customerRatio, pricing.BillingUsageSchema)
 		if len(items) > 0 {
 			return items
 		}
@@ -68,6 +75,44 @@ func BuildPricingDisplay(pricing Pricing, customerRatio float64) *PricingDisplay
 		Items:   buildPlatformDisplayItems(pricing, customerRatio),
 	}
 	attachOfficialPricing(display, pricing)
+	return display
+}
+
+func BuildPricingDisplayWithResolved(pricing Pricing, baseGroupRatio float64, resolved MoziaResolvedCustomerPricing) *PricingDisplay {
+	if baseGroupRatio < 0 {
+		baseGroupRatio = 0
+	}
+	if resolved.Mode != MoziaPriceBookItemModeCustomExpr || strings.TrimSpace(resolved.CustomExpr) == "" {
+		return BuildPricingDisplay(pricing, baseGroupRatio*resolved.OfficialFactor)
+	}
+	customScale, ok := billing_setting.CurrencyToBaseUnitScale(resolved.CustomCurrency)
+	if !ok || customScale <= 0 {
+		customScale = 1.0
+	}
+	items := extractExprPricingItems(resolved.CustomExpr, customScale*baseGroupRatio, pricing.BillingUsageSchema)
+	if len(items) == 0 {
+		items = []PricingDisplayItem{{
+			Key: "dynamic", Item: "动态计费", Unit: "dynamic",
+			Condition: "按请求内容、参数与实际用量", Note: "以实际账单为准",
+		}}
+	}
+	display := &PricingDisplay{
+		Version: PricingDisplayVersion,
+		Items:   items,
+	}
+	attachOfficialPricing(display, pricing)
+	if resolved.HasOverride && resolved.OverrideDiscount > 0 {
+		for i := range display.Items {
+			item := &display.Items[i]
+			if item.OurAmountUSD == nil || item.OfficialAmountUSD == nil {
+				continue
+			}
+			overridePrice := *item.OfficialAmountUSD * resolved.OverrideDiscount * baseGroupRatio
+			if overridePrice < *item.OurAmountUSD {
+				item.OurAmountUSD = &overridePrice
+			}
+		}
+	}
 	return display
 }
 
@@ -108,7 +153,7 @@ func pricingOfficialDiscount(pricing Pricing) (*PricingOfficialDiscount, float64
 	if !ok {
 		return nil, 0
 	}
-	return compareExpressionsByProbes(platformEffectiveExpr(pricing), 1, official.BillingExpr, officialScale)
+	return compareExpressionsByProbes(platformEffectiveExpr(pricing), platformExprBaseUnitScale(pricing), official.BillingExpr, officialScale)
 }
 
 func GetPricingOfficialDiscount(modelName string) *PricingOfficialDiscount {
@@ -234,17 +279,11 @@ func attachOfficialItemsFromExpr(
 }
 
 func officialPriceToUSD(amount float64, currency string) (float64, bool) {
-	switch strings.ToUpper(strings.TrimSpace(currency)) {
-	case "USD":
-		return amount, true
-	case "CNY":
-		if operation_setting.USDExchangeRate <= 0 {
-			return 0, false
-		}
-		return amount / operation_setting.USDExchangeRate, true
-	default:
+	scale, ok := currencyToUSDScale(currency)
+	if !ok {
 		return 0, false
 	}
+	return amount * scale, true
 }
 
 func pricingAmountItem(key string, item string, unit string, condition string, note string, amount float64) PricingDisplayItem {

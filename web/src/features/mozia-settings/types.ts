@@ -16,29 +16,93 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-export type MoziaUserRatioScope = 'model' | 'channel'
+export type MoziaPriceBookItemMode = 'official_discount' | 'custom_expr'
 
-type MoziaUserRatioBase = {
-  user_id: number
-  username?: string
-  ratio: number
+export type MoziaPriceBookItem = {
+  id: number
+  price_book_id: number
+  model_name: string
+  mode: MoziaPriceBookItemMode
+  official_discount: number
+  currency: string
+  custom_expr: string
+  note: string
+  created_at: number
+  updated_at: number
 }
 
-export type MoziaUserModelRatio = MoziaUserRatioBase &
-  (
-    | {
-        scope: 'model'
-        model: string
-        channel_id?: never
-      }
-    | {
-        scope: 'channel'
-        channel_id: number
-        model?: never
-      }
-  )
+export type MoziaPriceBook = {
+  id: number
+  code: string
+  name: string
+  kind: string
+  reseller_id: number
+  is_default: boolean
+  default_official_discount: number
+  description: string
+  enabled: boolean
+  created_at: number
+  updated_at: number
+  items: MoziaPriceBookItem[]
+  bound_users: number
+}
 
-export type MoziaUserModelRatioPayload = MoziaUserModelRatio
+export type MoziaPriceBookPayload = {
+  code: string
+  name: string
+  default_official_discount: number
+  description: string
+  enabled: boolean
+}
+
+export type MoziaPriceBookItemPayload = {
+  model_name: string
+  mode: MoziaPriceBookItemMode
+  official_discount: number
+  currency: 'CNY' | 'USD' | ''
+  custom_expr: string
+  note: string
+}
+
+export type MoziaUserPriceBookBinding = {
+  id: number
+  user_id: number
+  price_book_id: number
+  note: string
+  created_at: number
+  updated_at: number
+  username: string
+  price_book_code: string
+  price_book_name: string
+}
+
+export type MoziaUserPriceBookBindingPayload = {
+  user_id: number
+  price_book_id: number
+  note: string
+}
+
+export type MoziaUserPriceOverride = {
+  id: number
+  user_id: number
+  model_name: string
+  source: string
+  official_discount: number
+  expires_at: number
+  note: string
+  created_at: number
+  updated_at: number
+  username: string
+}
+
+export type MoziaUserPriceOverridePayload = {
+  user_id: number
+  model_name: string
+  source: string
+  official_discount: number
+  expires_at: number
+  note: string
+}
 
 export type ApiEnvelope<T> = {
   success: boolean

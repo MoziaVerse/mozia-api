@@ -8,32 +8,32 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/setting/mozia_setting"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
 )
 
-func attachPricingDisplay(pricing []model.Pricing, groupRatio map[string]float64, userId int) []model.Pricing {
+func attachPricingDisplay(pricing []model.Pricing, groupRatio map[string]float64, userId int, isResellerCustomer bool) []model.Pricing {
 	result := make([]model.Pricing, len(pricing))
 	copy(result, pricing)
 	for i := range result {
-		customerRatio := math.Inf(1)
+		baseGroupRatio := math.Inf(1)
 		for _, group := range result[i].EnableGroup {
-			if ratio, ok := groupRatio[group]; ok && ratio >= 0 && ratio < customerRatio {
-				customerRatio = ratio
+			if ratio, ok := groupRatio[group]; ok && ratio >= 0 && ratio < baseGroupRatio {
+				baseGroupRatio = ratio
 			}
 		}
-		if math.IsInf(customerRatio, 1) {
-			customerRatio = 1
+		if math.IsInf(baseGroupRatio, 1) {
+			baseGroupRatio = 1
 		}
-		if userId > 0 {
-			if ratio, ok := mozia_setting.GetUserModelRatio(userId, result[i].ModelName); ok {
-				customerRatio *= ratio
-			}
+		resolved := model.ResolveMoziaCustomerPricing(userId, result[i].ModelName, result[i].ModelName, isResellerCustomer)
+		result[i].DisplayPricing = model.BuildPricingDisplayWithResolved(result[i], baseGroupRatio, resolved)
+		if resolved.Mode == model.MoziaPriceBookItemModeCustomExpr && resolved.CustomExpr != "" && !isResellerCustomer {
+			result[i].BillingMode = billing_setting.BillingModeTieredExpr
+			result[i].BillingExpr = resolved.CustomExpr
 		}
-		result[i].DisplayPricing = model.BuildPricingDisplay(result[i], customerRatio)
 	}
 	return result
 }
@@ -76,6 +76,7 @@ func GetPricing(c *gin.Context) {
 	}
 	usableGroup := service.GetUserUsableGroups(userGroup)
 	pricing := filterPricingByUsableGroups(model.GetPricing(), usableGroup)
+	isResellerCustomer := false
 	if exists {
 		if id, ok := userId.(int); ok && id > 0 {
 			policy, err := model.GetUserResellerModelAccess(id)
@@ -91,11 +92,12 @@ func GetPricing(c *gin.Context) {
 			} else {
 				pricing = model.FilterPricingByMoziaWalletAccess(id, pricing)
 			}
-			projectedPricing, _, err := model.ProjectResellerCustomerPricing(id, pricing)
+			projectedPricing, resellerMatched, err := model.ProjectResellerCustomerPricing(id, pricing)
 			if err != nil {
 				common.ApiError(c, err)
 				return
 			}
+			isResellerCustomer = resellerMatched
 			pricing = projectedPricing
 		}
 	}
@@ -115,7 +117,7 @@ func GetPricing(c *gin.Context) {
 	if id, ok := userId.(int); ok {
 		displayUserId = id
 	}
-	pricing = attachPricingDisplay(pricing, groupRatio, displayUserId)
+	pricing = attachPricingDisplay(pricing, groupRatio, displayUserId, isResellerCustomer)
 	if c.Query("include_performance") == "true" && len(pricing) > 0 {
 		summary, err := perfmetrics.QuerySummaryAll(24, lo.Keys(usableGroup))
 		if err != nil {

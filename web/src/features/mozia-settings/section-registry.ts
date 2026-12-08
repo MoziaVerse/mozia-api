@@ -29,8 +29,8 @@ import type { AuthUser } from '@/stores/auth-store'
 
 import { MoziaQuotaPolicySection } from './model-quota-policy-section'
 import { MoziaOperationsPermissionsSection } from './operations-permissions-section'
+import { MoziaPriceBooksSection } from './price-books-section'
 import { MoziaTaskPluginChannelMigrationSection } from './task-plugin-channel-migration-section'
-import { MoziaUserModelRatioSection } from './user-model-ratio-section'
 import { MoziaWalletBalancesSection } from './wallet-balances-section'
 
 type MoziaSettingsState = Record<string, never>
@@ -52,9 +52,9 @@ const MOZIA_SETTINGS_SECTIONS = [
     build: () => createElement(MoziaWalletBalancesSection),
   },
   {
-    id: 'user-model-ratios',
-    titleKey: 'User Billing Ratios',
-    build: () => createElement(MoziaUserModelRatioSection),
+    id: 'price-books',
+    titleKey: 'Price Books & Discounts',
+    build: () => createElement(MoziaPriceBooksSection),
   },
   {
     id: 'task-plugin-channels',
@@ -94,6 +94,21 @@ export function canAccessMoziaSettingsSection(
   }
   if (user?.role === ROLE.SUPER_ADMIN) return true
 
+  if (section === 'price-books') {
+    return (
+      hasPermission(
+        user,
+        ADMIN_PERMISSION_RESOURCES.MODEL_PRICING,
+        ADMIN_PERMISSION_ACTIONS.READ
+      ) ||
+      hasPermission(
+        user,
+        ADMIN_PERMISSION_RESOURCES.USER_RATIO,
+        ADMIN_PERMISSION_ACTIONS.READ
+      )
+    )
+  }
+
   const permissionBySection: Partial<
     Record<MoziaSettingsSectionId, readonly [string, string]>
   > = {
@@ -103,10 +118,6 @@ export function canAccessMoziaSettingsSection(
     ],
     'user-wallet-balances': [
       ADMIN_PERMISSION_RESOURCES.USER_QUOTA,
-      ADMIN_PERMISSION_ACTIONS.READ,
-    ],
-    'user-model-ratios': [
-      ADMIN_PERMISSION_RESOURCES.USER_RATIO,
       ADMIN_PERMISSION_ACTIONS.READ,
     ],
     'task-plugin-channels': [

@@ -25,12 +25,19 @@ import { api } from '@/lib/api'
 import type {
   ApiEnvelope,
   ManagedAdminPage,
+  MoziaPriceBook,
+  MoziaPriceBookItem,
+  MoziaPriceBookItemPayload,
+  MoziaPriceBookPayload,
   MoziaTaskPluginChannelMigrationResult,
-  MoziaUserModelRatio,
-  MoziaUserModelRatioPayload,
+  MoziaUserPriceBookBinding,
+  MoziaUserPriceBookBindingPayload,
+  MoziaUserPriceOverride,
+  MoziaUserPriceOverridePayload,
 } from './types'
 
-const USER_MODEL_RATIO_ENDPOINT = '/api/mozia/user-model-ratio'
+const PRICE_BOOKS_ENDPOINT = '/api/mozia/price-books'
+const USER_PRICE_OVERRIDES_ENDPOINT = '/api/mozia/user-price-overrides'
 
 function unwrapResponse<T>(response: ApiEnvelope<T>): T {
   if (!response.success) {
@@ -39,9 +46,9 @@ function unwrapResponse<T>(response: ApiEnvelope<T>): T {
   return response.data
 }
 
-export async function getMoziaUserModelRatios() {
-  const response = await api.get<ApiEnvelope<MoziaUserModelRatio[]>>(
-    `${USER_MODEL_RATIO_ENDPOINT}/`,
+export async function getMoziaPriceBooks(): Promise<MoziaPriceBook[]> {
+  const response = await api.get<ApiEnvelope<MoziaPriceBook[]>>(
+    `${PRICE_BOOKS_ENDPOINT}/`,
     {
       skipBusinessError: true,
       skipErrorHandler: true,
@@ -50,11 +57,11 @@ export async function getMoziaUserModelRatios() {
   return unwrapResponse(response.data)
 }
 
-export async function saveMoziaUserModelRatio(
-  payload: MoziaUserModelRatioPayload
-) {
-  const response = await api.post<ApiEnvelope<MoziaUserModelRatio>>(
-    `${USER_MODEL_RATIO_ENDPOINT}/`,
+export async function createMoziaPriceBook(
+  payload: MoziaPriceBookPayload
+): Promise<MoziaPriceBook> {
+  const response = await api.post<ApiEnvelope<MoziaPriceBook>>(
+    `${PRICE_BOOKS_ENDPOINT}/`,
     payload,
     {
       skipBusinessError: true,
@@ -64,17 +71,138 @@ export async function saveMoziaUserModelRatio(
   return unwrapResponse(response.data)
 }
 
-export async function deleteMoziaUserModelRatio(rule: MoziaUserModelRatio) {
-  const targetParams =
-    rule.scope === 'model'
-      ? { model: rule.model }
-      : { channel_id: rule.channel_id }
+export async function updateMoziaPriceBook(
+  id: number,
+  payload: MoziaPriceBookPayload
+): Promise<MoziaPriceBook> {
+  const response = await api.put<ApiEnvelope<MoziaPriceBook>>(
+    `${PRICE_BOOKS_ENDPOINT}/${id}`,
+    payload,
+    {
+      skipBusinessError: true,
+      skipErrorHandler: true,
+    }
+  )
+  return unwrapResponse(response.data)
+}
+
+export async function deleteMoziaPriceBook(id: number): Promise<null> {
   const response = await api.delete<ApiEnvelope<null>>(
-    `${USER_MODEL_RATIO_ENDPOINT}/${rule.user_id}`,
+    `${PRICE_BOOKS_ENDPOINT}/${id}`,
+    {
+      skipBusinessError: true,
+      skipErrorHandler: true,
+    }
+  )
+  return unwrapResponse(response.data)
+}
+
+export async function saveMoziaPriceBookItem(
+  priceBookId: number,
+  payload: MoziaPriceBookItemPayload
+): Promise<MoziaPriceBookItem> {
+  const response = await api.put<ApiEnvelope<MoziaPriceBookItem>>(
+    `${PRICE_BOOKS_ENDPOINT}/${priceBookId}/items`,
+    payload,
+    {
+      skipBusinessError: true,
+      skipErrorHandler: true,
+    }
+  )
+  return unwrapResponse(response.data)
+}
+
+export async function deleteMoziaPriceBookItem(
+  priceBookId: number,
+  modelName: string
+): Promise<{ deleted: boolean }> {
+  const response = await api.delete<ApiEnvelope<{ deleted: boolean }>>(
+    `${PRICE_BOOKS_ENDPOINT}/${priceBookId}/items`,
+    {
+      params: { model_name: modelName },
+      skipBusinessError: true,
+      skipErrorHandler: true,
+    }
+  )
+  return unwrapResponse(response.data)
+}
+
+export async function getMoziaUserPriceBookBindings(): Promise<
+  MoziaUserPriceBookBinding[]
+> {
+  const response = await api.get<ApiEnvelope<MoziaUserPriceBookBinding[]>>(
+    `${PRICE_BOOKS_ENDPOINT}/bindings`,
+    {
+      skipBusinessError: true,
+      skipErrorHandler: true,
+    }
+  )
+  return unwrapResponse(response.data)
+}
+
+export async function saveMoziaUserPriceBookBinding(
+  payload: MoziaUserPriceBookBindingPayload
+): Promise<MoziaUserPriceBookBinding> {
+  const response = await api.put<ApiEnvelope<MoziaUserPriceBookBinding>>(
+    `${PRICE_BOOKS_ENDPOINT}/bindings`,
+    payload,
+    {
+      skipBusinessError: true,
+      skipErrorHandler: true,
+    }
+  )
+  return unwrapResponse(response.data)
+}
+
+export async function deleteMoziaUserPriceBookBinding(
+  userId: number
+): Promise<null> {
+  const response = await api.delete<ApiEnvelope<null>>(
+    `${PRICE_BOOKS_ENDPOINT}/bindings/${userId}`,
+    {
+      skipBusinessError: true,
+      skipErrorHandler: true,
+    }
+  )
+  return unwrapResponse(response.data)
+}
+
+export async function getMoziaUserPriceOverrides(): Promise<
+  MoziaUserPriceOverride[]
+> {
+  const response = await api.get<ApiEnvelope<MoziaUserPriceOverride[]>>(
+    `${USER_PRICE_OVERRIDES_ENDPOINT}/`,
+    {
+      skipBusinessError: true,
+      skipErrorHandler: true,
+    }
+  )
+  return unwrapResponse(response.data)
+}
+
+export async function saveMoziaUserPriceOverride(
+  payload: MoziaUserPriceOverridePayload
+): Promise<MoziaUserPriceOverride> {
+  const response = await api.post<ApiEnvelope<MoziaUserPriceOverride>>(
+    `${USER_PRICE_OVERRIDES_ENDPOINT}/`,
+    payload,
+    {
+      skipBusinessError: true,
+      skipErrorHandler: true,
+    }
+  )
+  return unwrapResponse(response.data)
+}
+
+export async function deleteMoziaUserPriceOverride(
+  override: Pick<MoziaUserPriceOverride, 'user_id' | 'model_name' | 'source'>
+): Promise<null> {
+  const response = await api.delete<ApiEnvelope<null>>(
+    `${USER_PRICE_OVERRIDES_ENDPOINT}/${override.user_id}`,
     {
       params: {
-        scope: rule.scope,
-        ...targetParams,
+        model_name: override.model_name,
+        source: override.source,
       },
       skipBusinessError: true,
       skipErrorHandler: true,
@@ -112,10 +240,9 @@ export async function saveManagedAdminPermissions(
 }
 
 export async function getMoziaTaskPluginChannelMigrationPreview() {
-  const response =
-    await api.get<ApiEnvelope<MoziaTaskPluginChannelMigrationResult>>(
-      '/api/mozia/channels/migrate-task-plugins'
-    )
+  const response = await api.get<
+    ApiEnvelope<MoziaTaskPluginChannelMigrationResult>
+  >('/api/mozia/channels/migrate-task-plugins')
   return unwrapResponse(response.data)
 }
 

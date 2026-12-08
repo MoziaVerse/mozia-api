@@ -817,19 +817,9 @@ func appendKeySuffix(baseKey, suffix string) string {
 	return baseKey + ":" + suffix
 }
 
-// currencyToUSDScale converts an amount in currency to USD.
+// currencyToUSDScale converts an amount in currency to gateway base ledger units.
 func currencyToUSDScale(currency string) (float64, bool) {
-	switch strings.ToUpper(strings.TrimSpace(currency)) {
-	case "USD":
-		return 1, true
-	case "CNY":
-		if operation_setting.USDExchangeRate <= 0 {
-			return 0, false
-		}
-		return 1 / operation_setting.USDExchangeRate, true
-	default:
-		return 0, false
-	}
+	return billing_setting.CurrencyToBaseUnitScale(currency)
 }
 
 // platformEffectiveExpr constructs an equivalent billingexpr string for a
@@ -1030,7 +1020,7 @@ func PreviewBillingExpression(req BillingExprPreviewRequest) BillingExprPreviewR
 			platformDisplay := buildPlatformDisplayItems(*modelPricing, 1)
 			attachOfficialItemsFromExpr(platformDisplay, exprStr, usdScale, usageSchema)
 			res.ComparisonItems = platformDisplay
-			res.Comparison = summarizeDisplayComparison(platformDisplay, platformEffectiveExpr(*modelPricing), 1, exprStr, usdScale)
+			res.Comparison = summarizeDisplayComparison(platformDisplay, platformEffectiveExpr(*modelPricing), platformExprBaseUnitScale(*modelPricing), exprStr, usdScale)
 		}
 	case "official":
 		// Draft is upstream cost; compare draft (our cost) vs stored official pricing.

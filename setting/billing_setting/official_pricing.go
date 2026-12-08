@@ -6,17 +6,22 @@ import (
 	"math"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/expr-lang/expr/ast"
 	"github.com/expr-lang/expr/parser"
 )
 
-const maxOfficialPricingExprLen = 20000
+const (
+	maxOfficialPricingExprLen = 20000
+	DefaultOfficialUSDRate    = 7.3
+)
 
 type OfficialPricing struct {
 	Currency     string `json:"currency"`
@@ -46,6 +51,77 @@ func GetOfficialPricing(model string) (OfficialPricing, bool) {
 
 func GetOfficialPricingCopy() map[string]OfficialPricing {
 	return maps.Clone(billingSetting.OfficialPricing)
+}
+
+func GetConfiguredOfficialUSDRate() float64 {
+	return billingSetting.OfficialUSDRate
+}
+
+// GetEffectiveOfficialUSDRate returns the CNY-per-USD settlement rate used by
+// USD-denominated model pricing expressions. When an explicit official USD rate
+// is not configured (> 0), it preserves legacy USDExchangeRate values (> 1) and
+// defaults to DefaultOfficialUSDRate when the ledger runs in 1:1 CNY mode.
+func GetEffectiveOfficialUSDRate() float64 {
+	if rate := billingSetting.OfficialUSDRate; rate > 0 && !math.IsNaN(rate) && !math.IsInf(rate, 0) {
+		return rate
+	}
+	if operation_setting.USDExchangeRate > 1.000001 && !math.IsNaN(operation_setting.USDExchangeRate) && !math.IsInf(operation_setting.USDExchangeRate, 0) {
+		return operation_setting.USDExchangeRate
+	}
+	return DefaultOfficialUSDRate
+}
+
+func ValidateOfficialUSDRateString(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("official USD rate is required")
+	}
+	rate, err := strconv.ParseFloat(trimmed, 64)
+	if err != nil || math.IsNaN(rate) || math.IsInf(rate, 0) || rate < 0 || rate > 10000 {
+		return fmt.Errorf("official USD rate must be a finite number between 0 and 10000")
+	}
+	return nil
+}
+
+// CurrencyToBaseUnitScale converts an amount in currency ("CNY" or "USD") into
+// gateway base ledger units (where 1 base unit = common.QuotaPerUnit).
+//
+// In Mozia's 1:1 CNY ledger mode (USDExchangeRate = 1), 1 base unit equals ¥1 CNY,
+// so CNY expressions run at exact 1.0x and USD expressions scale by GetEffectiveOfficialUSDRate().
+func CurrencyToBaseUnitScale(currency string) (float64, bool) {
+	if operation_setting.USDExchangeRate <= 0 || math.IsNaN(operation_setting.USDExchangeRate) || math.IsInf(operation_setting.USDExchangeRate, 0) {
+		return 0, false
+	}
+	switch strings.ToUpper(strings.TrimSpace(currency)) {
+	case "CNY":
+		if math.Abs(operation_setting.USDExchangeRate-1.0) < 1e-12 {
+			return 1.0, true
+		}
+		return 1.0 / operation_setting.USDExchangeRate, true
+	case "USD":
+		usdRate := GetEffectiveOfficialUSDRate()
+		if math.Abs(usdRate-operation_setting.USDExchangeRate) < 1e-12 {
+			return 1.0, true
+		}
+		return usdRate / operation_setting.USDExchangeRate, true
+	default:
+		return 0, false
+	}
+}
+
+// GetExprBaseUnitScaleForModel returns the currency-to-base-unit multiplier when
+// exprStr comes from OfficialPricing[model]. Non-official or legacy base-unit
+// expressions retain a scale of 1.0.
+func GetExprBaseUnitScaleForModel(model string, exprStr string) float64 {
+	if official, ok := GetOfficialPricing(model); ok {
+		normalized := NormalizeOfficialPricing(official)
+		if normalized.BillingExpr != "" && strings.TrimSpace(exprStr) == normalized.BillingExpr {
+			if scale, ok := CurrencyToBaseUnitScale(normalized.Currency); ok && scale > 0 {
+				return scale
+			}
+		}
+	}
+	return 1.0
 }
 
 func ValidateOfficialPricingEntry(model string, pricing OfficialPricing) error {

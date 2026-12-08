@@ -430,7 +430,6 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 		return nil, newAPIError
 	}
 	info.InitChannelMeta(c)
-	helper.RefreshUserModelRatio(c, info)
 	return channel, nil
 }
 

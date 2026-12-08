@@ -172,6 +172,11 @@ func replaceModelPricing(values map[string]map[string]any, name string, draft Pr
 
 func effectiveModelPricing(values map[string]map[string]any, name string) PricingValues {
 	result := modelPricingValues(values, name)
+	if official, ok := billing_setting.GetOfficialPricing(name); ok && strings.TrimSpace(official.BillingExpr) != "" {
+		result["billing_setting.billing_mode"] = billing_setting.BillingModeTieredExpr
+		result["billing_setting.billing_expr"] = strings.TrimSpace(official.BillingExpr)
+		return result
+	}
 	// Legacy wildcard aliases are resolved by the same normalization as relay.
 	alias := ratio_setting.FormatMatchingModelName(name)
 	for _, key := range []string{"ModelPrice", "ModelRatio", "CompletionRatio", "AudioRatio", "AudioCompletionRatio"} {
