@@ -17,10 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { useEffect, useMemo } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import { AlertCircle, CheckCircle2, Copy } from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
 import { useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -52,18 +55,30 @@ import {
 import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { toIntlLocale } from '@/i18n/languages'
 
+import { previewMoziaBillingExpression } from '../api'
 import {
+  OVERRIDE_SOURCE_PRESETS,
+  addDaysToLocalDateTimeInput,
   createPriceBookItemSchema,
   createPriceBookSchema,
   createUserPriceBookBindingSchema,
   createUserPriceOverrideSchema,
+  formatOfficialDiscountPercentage,
   type PriceBookFormValues,
   type PriceBookItemFormValues,
   type UserPriceBookBindingFormValues,
   type UserPriceOverrideFormValues,
 } from '../lib/price-book-schema'
-import type { MoziaPriceBook, MoziaPriceBookItemMode } from '../types'
+import type {
+  MoziaCatalogModelOption,
+  MoziaOfficialPricingEntry,
+  MoziaPriceBook,
+} from '../types'
+import { DiscountPresetChips } from './discount-preset-chips'
+import { MoziaModelPicker } from './mozia-model-picker'
+import { MoziaUserPicker } from './mozia-user-picker'
 
 type PriceBookDialogProps = {
   open: boolean
@@ -115,6 +130,9 @@ export function PriceBookDialog(props: PriceBookDialogProps) {
                       <FormControl>
                         <Input
                           {...field}
+                          autoCorrect='off'
+                          autoCapitalize='none'
+                          spellCheck={false}
                           disabled={props.isDefaultBook || props.pending}
                           placeholder='ka_enterprise'
                         />
@@ -130,7 +148,11 @@ export function PriceBookDialog(props: PriceBookDialogProps) {
                     <FormItem>
                       <FormLabel>{t('Price Book Name')}</FormLabel>
                       <FormControl>
-                        <Input {...field} disabled={props.pending} />
+                        <Input
+                          {...field}
+                          disabled={props.pending}
+                          placeholder={t('KA Enterprise Tier')}
+                        />
                       </FormControl>
                       <FormMessage />
                     </FormItem>
@@ -157,9 +179,19 @@ export function PriceBookDialog(props: PriceBookDialogProps) {
                         }
                       />
                     </FormControl>
+                    <DiscountPresetChips
+                      value={field.value}
+                      disabled={props.pending}
+                      onSelect={(factor) =>
+                        form.setValue('default_official_discount', factor, {
+                          shouldDirty: true,
+                          shouldValidate: true,
+                        })
+                      }
+                    />
                     <FormDescription>
                       {t(
-                        '1 = 100% of vendor official price, 0.85 = 85% (8.5 fold).'
+                        'Applied automatically to any model without a dedicated rule in this price book.'
                       )}
                     </FormDescription>
                     <FormMessage />
@@ -223,13 +255,17 @@ type PriceBookItemDialogProps = {
   open: boolean
   editing: boolean
   pending: boolean
+  bookName?: string
+  models: readonly MoziaCatalogModelOption[]
+  officialPricingMap: Record<string, MoziaOfficialPricingEntry>
   defaultValues: PriceBookItemFormValues
   onOpenChange: (open: boolean) => void
   onSubmit: (values: PriceBookItemFormValues) => Promise<void>
 }
 
 export function PriceBookItemDialog(props: PriceBookItemDialogProps) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const schema = useMemo(() => createPriceBookItemSchema(t), [t])
   const form = useForm<PriceBookItemFormValues>({
     resolver: zodResolver(schema),
@@ -239,16 +275,122 @@ export function PriceBookItemDialog(props: PriceBookItemDialogProps) {
     control: form.control,
     name: 'mode',
   })
+  const watchedModelName = useWatch({
+    control: form.control,
+    name: 'model_name',
+  })
+  const watchedCurrency = useWatch({
+    control: form.control,
+    name: 'currency',
+  })
+  const watchedExpr = useWatch({
+    control: form.control,
+    name: 'custom_expr',
+  })
+
+  const [debouncedExpr, setDebouncedExpr] = useState('')
 
   useEffect(() => {
     if (props.open) {
       form.reset(props.defaultValues)
+      setDebouncedExpr(props.defaultValues.custom_expr.trim())
     }
   }, [form, props.defaultValues, props.open])
 
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedExpr((watchedExpr ?? '').trim())
+    }, 300)
+    return () => window.clearTimeout(timer)
+  }, [watchedExpr])
+
+  const trimmedModel = (watchedModelName ?? '').trim()
+  const officialEntry = trimmedModel
+    ? props.officialPricingMap[trimmedModel]
+    : undefined
+
+  const exprPreviewQuery = useQuery({
+    queryKey: [
+      'mozia',
+      'expr-preview',
+      trimmedModel,
+      watchedCurrency,
+      debouncedExpr,
+    ],
+    queryFn: () =>
+      previewMoziaBillingExpression({
+        model_name: trimmedModel || 'preview-model',
+        billing_expr: debouncedExpr,
+        currency: watchedCurrency,
+        compare_target: officialEntry ? 'official' : '',
+      }),
+    enabled: props.open && mode === 'custom_expr' && debouncedExpr.length > 0,
+    staleTime: 15_000,
+  })
+
+  const formatUsdAmount = (amount?: number) => {
+    if (amount == null || !Number.isFinite(amount)) return '—'
+    return `$${new Intl.NumberFormat(locale, {
+      maximumFractionDigits: 6,
+    }).format(amount)}`
+  }
+
+  const renderExprPreviewBody = () => {
+    const preview = exprPreviewQuery.data
+    if (!preview) return null
+    if (!preview.valid) {
+      return (
+        <div className='text-destructive flex items-start gap-1.5'>
+          <AlertCircle className='mt-0.5 size-3.5 shrink-0' />
+          <span className='break-all'>
+            {preview.error || t('Invalid billing expression')}
+          </span>
+        </div>
+      )
+    }
+
+    let comparisonText = ''
+    if (preview.comparison?.matched && preview.comparison.min_discount) {
+      comparisonText = preview.comparison.uniform
+        ? `${preview.comparison.min_discount} ${t('of official')}`
+        : `${preview.comparison.min_discount} ~ ${preview.comparison.max_discount} ${t('of official')}`
+    }
+
+    return (
+      <div className='space-y-2'>
+        <div className='flex flex-wrap items-center gap-2 text-emerald-600 dark:text-emerald-400'>
+          <CheckCircle2 className='size-3.5 shrink-0' />
+          <span>{t('Expression syntax is valid')}</span>
+          {comparisonText ? (
+            <Badge variant='secondary' className='text-xs'>
+              {comparisonText}
+            </Badge>
+          ) : null}
+        </div>
+        {preview.items.length > 0 ? (
+          <div className='grid gap-1 sm:grid-cols-2'>
+            {preview.items.slice(0, 6).map((item) => (
+              <div
+                key={item.key}
+                className='bg-background flex items-center justify-between rounded border px-2 py-1'
+              >
+                <span className='text-muted-foreground truncate'>
+                  {item.item}
+                </span>
+                <span className='ml-2 shrink-0 font-mono'>
+                  {formatUsdAmount(item.our_amount_usd)} / {item.unit}
+                </span>
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </div>
+    )
+  }
+
   return (
     <Dialog open={props.open} onOpenChange={props.onOpenChange}>
-      <DialogContent className='sm:max-w-lg'>
+      <DialogContent className='sm:max-w-xl'>
         <DialogHeader>
           <DialogTitle>
             {props.editing
@@ -256,9 +398,14 @@ export function PriceBookItemDialog(props: PriceBookItemDialogProps) {
               : t('Add model price rule')}
           </DialogTitle>
           <DialogDescription>
-            {t(
-              'Override one model inside this price book using an official discount factor or a custom billing expression.'
-            )}
+            {props.bookName
+              ? t('Configure a model rule inside price book "{{book}}".', {
+                  book: props.bookName,
+                  interpolation: { escapeValue: false },
+                })
+              : t(
+                  'Override one model inside this price book using an official discount factor or a custom billing expression.'
+                )}
           </DialogDescription>
         </DialogHeader>
         <Form {...form}>
@@ -271,49 +418,72 @@ export function PriceBookItemDialog(props: PriceBookItemDialogProps) {
                   <FormItem>
                     <FormLabel>{t('Model')}</FormLabel>
                     <FormControl>
-                      <Input
-                        {...field}
+                      <MoziaModelPicker
+                        id='mozia-price-book-item-model'
+                        value={field.value}
                         disabled={props.editing || props.pending}
-                        placeholder='deepseek-v3'
+                        models={props.models}
+                        officialPricingMap={props.officialPricingMap}
+                        showOfficialBaseline
+                        onChange={(val) => field.onChange(val)}
                       />
                     </FormControl>
                     <FormMessage />
                   </FormItem>
                 )}
               />
+
               <FormField
                 control={form.control}
                 name='mode'
                 render={({ field }) => (
                   <FormItem>
                     <FormLabel>{t('Pricing Mode')}</FormLabel>
-                    <FormControl>
-                      <Select<MoziaPriceBookItemMode>
-                        value={field.value}
+                    <div className='grid gap-2 sm:grid-cols-2'>
+                      <button
+                        type='button'
                         disabled={props.pending}
-                        onValueChange={(val) => {
-                          if (val) field.onChange(val)
-                        }}
+                        onClick={() => field.onChange('official_discount')}
+                        className={`rounded-lg border p-3 text-left transition-colors ${
+                          field.value === 'official_discount'
+                            ? 'border-primary bg-primary/5 ring-primary/20 ring-2'
+                            : 'hover:bg-muted/50'
+                        }`}
                       >
-                        <SelectTrigger className='w-full'>
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectGroup>
-                            <SelectItem value='official_discount'>
-                              {t('Official Discount Factor')}
-                            </SelectItem>
-                            <SelectItem value='custom_expr'>
-                              {t('Custom Billing Expression')}
-                            </SelectItem>
-                          </SelectGroup>
-                        </SelectContent>
-                      </Select>
-                    </FormControl>
+                        <div className='text-sm font-medium'>
+                          {t('Official Discount Factor')}
+                        </div>
+                        <p className='text-muted-foreground mt-0.5 text-xs'>
+                          {t(
+                            'Auto-tracks 1.0x vendor official pricing by multiplier.'
+                          )}
+                        </p>
+                      </button>
+                      <button
+                        type='button'
+                        disabled={props.pending}
+                        onClick={() => field.onChange('custom_expr')}
+                        className={`rounded-lg border p-3 text-left transition-colors ${
+                          field.value === 'custom_expr'
+                            ? 'border-primary bg-primary/5 ring-primary/20 ring-2'
+                            : 'hover:bg-muted/50'
+                        }`}
+                      >
+                        <div className='text-sm font-medium'>
+                          {t('Custom Billing Expression')}
+                        </div>
+                        <p className='text-muted-foreground mt-0.5 text-xs'>
+                          {t(
+                            'Fixed contract formula in CNY or USD (e.g. KA negotiated rate).'
+                          )}
+                        </p>
+                      </button>
+                    </div>
                     <FormMessage />
                   </FormItem>
                 )}
               />
+
               {mode === 'official_discount' ? (
                 <FormField
                   control={form.control}
@@ -335,46 +505,77 @@ export function PriceBookItemDialog(props: PriceBookItemDialogProps) {
                           }
                         />
                       </FormControl>
-                      <FormDescription>
-                        {t(
-                          '1 = 100% of vendor official price, 0.85 = 85% (8.5 fold).'
-                        )}
-                      </FormDescription>
+                      <DiscountPresetChips
+                        value={field.value}
+                        disabled={props.pending}
+                        onSelect={(factor) =>
+                          form.setValue('official_discount', factor, {
+                            shouldDirty: true,
+                            shouldValidate: true,
+                          })
+                        }
+                      />
                       <FormMessage />
                     </FormItem>
                   )}
                 />
               ) : (
-                <>
-                  <FormField
-                    control={form.control}
-                    name='currency'
-                    render={({ field }) => (
-                      <FormItem>
-                        <FormLabel>{t('Currency')}</FormLabel>
-                        <FormControl>
-                          <Select<'CNY' | 'USD'>
-                            value={field.value}
-                            disabled={props.pending}
-                            onValueChange={(val) => {
-                              if (val) field.onChange(val)
-                            }}
-                          >
-                            <SelectTrigger className='w-full'>
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectGroup>
-                                <SelectItem value='CNY'>CNY</SelectItem>
-                                <SelectItem value='USD'>USD</SelectItem>
-                              </SelectGroup>
-                            </SelectContent>
-                          </Select>
-                        </FormControl>
-                        <FormMessage />
-                      </FormItem>
-                    )}
-                  />
+                <div className='space-y-4'>
+                  <div className='flex flex-wrap items-end justify-between gap-3'>
+                    <FormField
+                      control={form.control}
+                      name='currency'
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>{t('Currency')}</FormLabel>
+                          <div className='flex gap-2'>
+                            {(['CNY', 'USD'] as const).map((curr) => (
+                              <Button
+                                key={curr}
+                                type='button'
+                                size='sm'
+                                variant={
+                                  field.value === curr ? 'default' : 'outline'
+                                }
+                                disabled={props.pending}
+                                onClick={() => field.onChange(curr)}
+                              >
+                                {curr}
+                              </Button>
+                            ))}
+                          </div>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                    {officialEntry ? (
+                      <Button
+                        type='button'
+                        size='xs'
+                        variant='outline'
+                        disabled={props.pending}
+                        onClick={() => {
+                          const nextCurrency =
+                            officialEntry.currency === 'USD' ? 'USD' : 'CNY'
+                          form.setValue('currency', nextCurrency, {
+                            shouldDirty: true,
+                          })
+                          form.setValue(
+                            'custom_expr',
+                            officialEntry.billing_expr,
+                            {
+                              shouldDirty: true,
+                              shouldValidate: true,
+                            }
+                          )
+                        }}
+                      >
+                        <Copy className='mr-1.5 size-3.5' />
+                        {t('Copy official expression as template')}
+                      </Button>
+                    ) : null}
+                  </div>
+
                   <FormField
                     control={form.control}
                     name='custom_expr'
@@ -385,6 +586,10 @@ export function PriceBookItemDialog(props: PriceBookItemDialogProps) {
                           <Textarea
                             {...field}
                             rows={3}
+                            autoCorrect='off'
+                            autoCapitalize='none'
+                            spellCheck={false}
+                            className='font-mono text-xs'
                             disabled={props.pending}
                             placeholder='tier("ka", p * 2 + c * 8)'
                           />
@@ -393,8 +598,23 @@ export function PriceBookItemDialog(props: PriceBookItemDialogProps) {
                       </FormItem>
                     )}
                   />
-                </>
+
+                  {debouncedExpr ? (
+                    <div className='bg-muted/30 rounded-lg border p-3 text-xs'>
+                      <div className='mb-1.5 flex items-center justify-between gap-2'>
+                        <span className='font-medium'>
+                          {t('Live Expression Preview')}
+                        </span>
+                        {exprPreviewQuery.isFetching ? (
+                          <Spinner className='size-3.5' />
+                        ) : null}
+                      </div>
+                      {renderExprPreviewBody()}
+                    </div>
+                  ) : null}
+                </div>
               )}
+
               <FormField
                 control={form.control}
                 name='note'
@@ -402,7 +622,11 @@ export function PriceBookItemDialog(props: PriceBookItemDialogProps) {
                   <FormItem>
                     <FormLabel>{t('Note')}</FormLabel>
                     <FormControl>
-                      <Input {...field} disabled={props.pending} />
+                      <Input
+                        {...field}
+                        disabled={props.pending}
+                        placeholder={t('Optional contract or operator remark')}
+                      />
                     </FormControl>
                     <FormMessage />
                   </FormItem>
@@ -432,6 +656,8 @@ export function PriceBookItemDialog(props: PriceBookItemDialogProps) {
 
 type UserBindingDialogProps = {
   open: boolean
+  editing?: boolean
+  initialUsername?: string
   pending: boolean
   books: MoziaPriceBook[]
   defaultValues: UserPriceBookBindingFormValues
@@ -457,7 +683,11 @@ export function UserPriceBookBindingDialog(props: UserBindingDialogProps) {
     <Dialog open={props.open} onOpenChange={props.onOpenChange}>
       <DialogContent className='sm:max-w-md'>
         <DialogHeader>
-          <DialogTitle>{t('Bind User to Price Book')}</DialogTitle>
+          <DialogTitle>
+            {props.editing
+              ? t('Update customer price book binding')
+              : t('Bind User to Price Book')}
+          </DialogTitle>
           <DialogDescription>
             {t(
               'Assign a direct customer to a dedicated KA price book instead of the platform default.'
@@ -472,22 +702,14 @@ export function UserPriceBookBindingDialog(props: UserBindingDialogProps) {
                 name='user_id'
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>{t('User ID')}</FormLabel>
+                    <FormLabel>{t('Customer')}</FormLabel>
                     <FormControl>
-                      <Input
-                        {...field}
-                        type='number'
-                        min={1}
-                        step={1}
-                        value={
-                          field.value === 0 || Number.isNaN(field.value)
-                            ? ''
-                            : field.value
-                        }
-                        disabled={props.pending}
-                        onChange={(event) =>
-                          field.onChange(event.target.valueAsNumber)
-                        }
+                      <MoziaUserPicker
+                        id='mozia-binding-user-picker'
+                        userId={field.value}
+                        initialUsername={props.initialUsername}
+                        disabled={Boolean(props.editing) || props.pending}
+                        onChange={(userId) => field.onChange(userId)}
                       />
                     </FormControl>
                     <FormMessage />
@@ -515,7 +737,10 @@ export function UserPriceBookBindingDialog(props: UserBindingDialogProps) {
                           <SelectGroup>
                             {props.books.map((book) => (
                               <SelectItem key={book.id} value={String(book.id)}>
-                                {book.name} ({book.code})
+                                {book.name} ({book.code}) —{' '}
+                                {formatOfficialDiscountPercentage(
+                                  book.default_official_discount
+                                )}
                               </SelectItem>
                             ))}
                           </SelectGroup>
@@ -533,7 +758,11 @@ export function UserPriceBookBindingDialog(props: UserBindingDialogProps) {
                   <FormItem>
                     <FormLabel>{t('Note')}</FormLabel>
                     <FormControl>
-                      <Input {...field} disabled={props.pending} />
+                      <Input
+                        {...field}
+                        disabled={props.pending}
+                        placeholder={t('Optional KA account or contract note')}
+                      />
                     </FormControl>
                     <FormMessage />
                   </FormItem>
@@ -564,7 +793,10 @@ export function UserPriceBookBindingDialog(props: UserBindingDialogProps) {
 type UserPriceOverrideDialogProps = {
   open: boolean
   editing: boolean
+  initialUsername?: string
   pending: boolean
+  models: readonly MoziaCatalogModelOption[]
+  officialPricingMap: Record<string, MoziaOfficialPricingEntry>
   defaultValues: UserPriceOverrideFormValues
   onOpenChange: (open: boolean) => void
   onSubmit: (values: UserPriceOverrideFormValues) => Promise<void>
@@ -586,7 +818,7 @@ export function UserPriceOverrideDialog(props: UserPriceOverrideDialogProps) {
 
   return (
     <Dialog open={props.open} onOpenChange={props.onOpenChange}>
-      <DialogContent className='sm:max-w-lg'>
+      <DialogContent className='sm:max-w-xl'>
         <DialogHeader>
           <DialogTitle>
             {props.editing
@@ -602,77 +834,84 @@ export function UserPriceOverrideDialog(props: UserPriceOverrideDialogProps) {
         <Form {...form}>
           <form onSubmit={form.handleSubmit(props.onSubmit)}>
             <FieldGroup>
+              <FormField
+                control={form.control}
+                name='user_id'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Customer')}</FormLabel>
+                    <FormControl>
+                      <MoziaUserPicker
+                        id='mozia-override-user-picker'
+                        userId={field.value}
+                        initialUsername={props.initialUsername}
+                        disabled={props.editing || props.pending}
+                        onChange={(userId) => field.onChange(userId)}
+                      />
+                    </FormControl>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+
+              <FormField
+                control={form.control}
+                name='model_name'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Model')}</FormLabel>
+                    <FormControl>
+                      <MoziaModelPicker
+                        id='mozia-override-model-picker'
+                        value={field.value}
+                        disabled={props.editing || props.pending}
+                        models={props.models}
+                        officialPricingMap={props.officialPricingMap}
+                        showOfficialBaseline
+                        onChange={(val) => field.onChange(val)}
+                      />
+                    </FormControl>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+
+              <FormField
+                control={form.control}
+                name='official_discount'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Official Discount')}</FormLabel>
+                    <FormControl>
+                      <Input
+                        {...field}
+                        type='number'
+                        min={0.000001}
+                        max={10}
+                        step='any'
+                        value={Number.isNaN(field.value) ? '' : field.value}
+                        disabled={props.pending}
+                        onChange={(event) =>
+                          field.onChange(event.target.valueAsNumber)
+                        }
+                      />
+                    </FormControl>
+                    <DiscountPresetChips
+                      value={field.value}
+                      disabled={props.pending}
+                      onSelect={(factor) =>
+                        form.setValue('official_discount', factor, {
+                          shouldDirty: true,
+                          shouldValidate: true,
+                        })
+                      }
+                    />
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+
               <div className='grid gap-4 sm:grid-cols-2'>
-                <FormField
-                  control={form.control}
-                  name='user_id'
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>{t('User ID')}</FormLabel>
-                      <FormControl>
-                        <Input
-                          {...field}
-                          type='number'
-                          min={1}
-                          step={1}
-                          value={
-                            field.value === 0 || Number.isNaN(field.value)
-                              ? ''
-                              : field.value
-                          }
-                          disabled={props.editing || props.pending}
-                          onChange={(event) =>
-                            field.onChange(event.target.valueAsNumber)
-                          }
-                        />
-                      </FormControl>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
-                <FormField
-                  control={form.control}
-                  name='model_name'
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>{t('Model')}</FormLabel>
-                      <FormControl>
-                        <Input
-                          {...field}
-                          disabled={props.editing || props.pending}
-                          placeholder='matrix-tts-v1-hd'
-                        />
-                      </FormControl>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
-              </div>
-              <div className='grid gap-4 sm:grid-cols-2'>
-                <FormField
-                  control={form.control}
-                  name='official_discount'
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>{t('Official Discount')}</FormLabel>
-                      <FormControl>
-                        <Input
-                          {...field}
-                          type='number'
-                          min={0.000001}
-                          max={10}
-                          step='any'
-                          value={Number.isNaN(field.value) ? '' : field.value}
-                          disabled={props.pending}
-                          onChange={(event) =>
-                            field.onChange(event.target.valueAsNumber)
-                          }
-                        />
-                      </FormControl>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
                 <FormField
                   control={form.control}
                   name='source'
@@ -682,16 +921,42 @@ export function UserPriceOverrideDialog(props: UserPriceOverrideDialogProps) {
                       <FormControl>
                         <Input
                           {...field}
+                          autoCorrect='off'
+                          autoCapitalize='none'
+                          spellCheck={false}
                           disabled={props.editing || props.pending}
                           placeholder='scenario_pack'
                         />
                       </FormControl>
+                      {!props.editing ? (
+                        <div className='flex flex-wrap gap-1 pt-1'>
+                          {OVERRIDE_SOURCE_PRESETS.map((preset) => (
+                            <Button
+                              key={preset}
+                              type='button'
+                              size='xs'
+                              variant={
+                                field.value === preset ? 'default' : 'outline'
+                              }
+                              disabled={props.pending}
+                              className='font-mono text-[11px]'
+                              onClick={() =>
+                                form.setValue('source', preset, {
+                                  shouldDirty: true,
+                                  shouldValidate: true,
+                                })
+                              }
+                            >
+                              {preset}
+                            </Button>
+                          ))}
+                        </div>
+                      ) : null}
                       <FormMessage />
                     </FormItem>
                   )}
                 />
-              </div>
-              <div className='grid gap-4 sm:grid-cols-2'>
+
                 <FormField
                   control={form.control}
                   name='expires_at_input'
@@ -705,24 +970,62 @@ export function UserPriceOverrideDialog(props: UserPriceOverrideDialogProps) {
                           disabled={props.pending}
                         />
                       </FormControl>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
-                <FormField
-                  control={form.control}
-                  name='note'
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>{t('Note')}</FormLabel>
-                      <FormControl>
-                        <Input {...field} disabled={props.pending} />
-                      </FormControl>
+                      <div className='flex flex-wrap gap-1 pt-1'>
+                        <Button
+                          type='button'
+                          size='xs'
+                          variant={!field.value ? 'default' : 'outline'}
+                          disabled={props.pending}
+                          onClick={() =>
+                            form.setValue('expires_at_input', '', {
+                              shouldDirty: true,
+                            })
+                          }
+                        >
+                          {t('Never')}
+                        </Button>
+                        {([7, 30, 90] as const).map((days) => (
+                          <Button
+                            key={days}
+                            type='button'
+                            size='xs'
+                            variant='outline'
+                            disabled={props.pending}
+                            onClick={() =>
+                              form.setValue(
+                                'expires_at_input',
+                                addDaysToLocalDateTimeInput(days),
+                                { shouldDirty: true }
+                              )
+                            }
+                          >
+                            {t('+{{days}} days', { days })}
+                          </Button>
+                        ))}
+                      </div>
                       <FormMessage />
                     </FormItem>
                   )}
                 />
               </div>
+
+              <FormField
+                control={form.control}
+                name='note'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Note')}</FormLabel>
+                    <FormControl>
+                      <Input
+                        {...field}
+                        disabled={props.pending}
+                        placeholder={t('Optional promo or ticket reference')}
+                      />
+                    </FormControl>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
             </FieldGroup>
             <DialogFooter className='mt-6'>
               <Button

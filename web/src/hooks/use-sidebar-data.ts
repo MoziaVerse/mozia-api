@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import {
   Activity,
+  BadgePercent,
   Box,
   ClipboardList,
   CreditCard,
@@ -32,6 +33,7 @@ import {
   ServerCog,
   Settings,
   ShieldCheck,
+  SlidersHorizontal,
   Ticket,
   User,
   Users,
@@ -159,6 +161,18 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             icon: CreditCard,
           },
           {
+            title: t('Price Books & Discounts'),
+            url: '/price-books',
+            activeUrls: ['/mozia-settings/price-books'],
+            icon: BadgePercent,
+          },
+          {
+            title: t('Mozia Model Quota Policies'),
+            url: '/quota-policies',
+            activeUrls: ['/mozia-settings/model-quota-policies'],
+            icon: SlidersHorizontal,
+          },
+          {
             title: t('System Info'),
             url: '/system-info',
             icon: ServerCog,
@@ -187,10 +201,9 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
           },
           {
             title: t('Mozia Settings'),
-            url: '/mozia-settings/model-quota-policies',
+            url: '/mozia-settings',
             activeUrls: ['/mozia-settings'],
             icon: Wallet,
-            requiredRole: ROLE.SUPER_ADMIN,
           },
         ],
       },

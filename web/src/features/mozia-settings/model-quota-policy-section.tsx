@@ -16,69 +16,29 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
-/*
-Copyright (C) 2023-2026 QuantumNous
-
-This program is free software: you can redistribute it and/or modify
-it under the terms of the GNU Affero General Public License as
-published by the Free Software Foundation, either version 3 of the
-License, or (at your option) any later version.
-
-This program is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
-GNU Affero General Public License for more details.
-
-You should have received a copy of the GNU Affero General Public License
-along with this program. If not, see <https://www.gnu.org/licenses/>.
-
-For commercial licensing, please contact support@quantumnous.com
-*/
-import { useEffect, useMemo, useState } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  Copy,
+  FlaskConical,
+  Info,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Trash2,
+} from 'lucide-react'
+import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog'
+import { ConfirmDialog } from '@/components/confirm-dialog'
+import { EmptyState } from '@/components/empty-state'
+import { SectionPageLayout } from '@/components/layout/components/section-page-layout'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Checkbox } from '@/components/ui/checkbox'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
-import {
-  Empty,
-  EmptyContent,
-  EmptyDescription,
-  EmptyHeader,
-  EmptyTitle,
-} from '@/components/ui/empty'
-import {
-  Field,
-  FieldContent,
-  FieldDescription,
-  FieldGroup,
-  FieldLabel,
-  FieldLegend,
-  FieldSet,
-} from '@/components/ui/field'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
-import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
 import {
@@ -89,89 +49,78 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { SettingsCard } from '@/features/system-settings/components/settings-card'
-import { SettingsSection } from '@/features/system-settings/components/settings-section'
-import { api } from '@/lib/api'
+import {
+  SettingsPageActionsPortal,
+  SettingsPageProvider,
+  SettingsPageTitleStatusPortal,
+} from '@/features/system-settings/components/settings-page-context'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  hasPermission,
+} from '@/lib/admin-permissions'
+import { handleServerError } from '@/lib/handle-server-error'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
-type QuotaSource = 'gift' | 'paid'
-type MatchType = 'exact' | 'prefix' | 'wildcard'
-type ConsumeOrder = 'gift_first' | 'paid_first'
+import {
+  createMoziaQuotaPolicy,
+  deleteMoziaQuotaPolicy,
+  getMoziaPublicModelCatalog,
+  getMoziaQuotaPolicies,
+  updateMoziaQuotaPolicy,
+} from './api'
+import { MoziaModelPicker } from './components/mozia-model-picker'
+import {
+  QuotaPolicyDialog,
+  type QuotaPolicyFormState,
+} from './components/quota-policy-dialog'
+import {
+  evaluateQuotaPolicyForModel,
+  isPaidOnlyPolicy,
+  normalizeQuotaConsumeOrder,
+  normalizeQuotaMatchType,
+  parseQuotaSources,
+  sortQuotaPoliciesByPrecedence,
+} from './lib/quota-policy-matcher'
+import type {
+  MoziaCatalogModelOption,
+  MoziaQuotaConsumeOrder,
+  MoziaQuotaMatchType,
+  MoziaQuotaPolicy,
+  MoziaQuotaPolicyPayload,
+  MoziaQuotaSource,
+} from './types'
 
-type MoziaQuotaPolicy = {
-  id: number
-  model_pattern: string
-  match_type: MatchType
-  allowed_sources: string
-  consume_order: ConsumeOrder
-  enabled: boolean
-  priority: number
-  created_time?: number
-  updated_time?: number
-}
+type PolicySourceFilter = 'all' | 'paid_only' | 'gift_allowed'
+type PolicyMatchFilter = 'all' | MoziaQuotaMatchType
+type PolicyStatusFilter = 'all' | 'enabled' | 'disabled'
 
-type ApiEnvelope<T> = {
-  success: boolean
-  message?: string
-  data: T
-}
+const quotaPoliciesQueryKey = ['mozia', 'quota-policies'] as const
+const publicCatalogQueryKey = ['mozia', 'public-model-catalog'] as const
 
-type PolicyFormState = {
-  id?: number
-  model_pattern: string
-  match_type: MatchType
-  allowed_sources: QuotaSource[]
-  consume_order: ConsumeOrder
-  enabled: boolean
-  priority: number
-}
-
-const sourceOptions: Array<{ value: QuotaSource; labelKey: string }> = [
-  { value: 'gift', labelKey: 'Gift quota' },
-  { value: 'paid', labelKey: 'Paid quota' },
-]
-
-const matchTypeOptions: Array<{ value: MatchType; labelKey: string }> = [
-  { value: 'exact', labelKey: 'Exact match' },
-  { value: 'prefix', labelKey: 'Prefix match' },
-  { value: 'wildcard', labelKey: 'Wildcard match' },
-]
-
-const consumeOrderOptions: Array<{ value: ConsumeOrder; labelKey: string }> = [
-  { value: 'gift_first', labelKey: 'Gift first' },
-  { value: 'paid_first', labelKey: 'Paid first' },
-]
-
-const emptyPolicyForm: PolicyFormState = {
+const emptyPolicyForm: QuotaPolicyFormState = {
   model_pattern: '',
   match_type: 'exact',
-  allowed_sources: ['gift', 'paid'],
-  consume_order: 'gift_first',
+  allowed_sources: ['paid'],
+  consume_order: 'paid_first',
   enabled: true,
-  priority: 0,
+  priority: 100,
 }
 
-function parseSources(value: string): QuotaSource[] {
-  const allowed = new Set<QuotaSource>(['gift', 'paid'])
-  const parsed = value
-    .split(',')
-    .map((item) => item.trim())
-    .filter((item): item is QuotaSource => allowed.has(item as QuotaSource))
-  return parsed.length > 0 ? parsed : ['gift', 'paid']
-}
-
-function policyToForm(policy: MoziaQuotaPolicy): PolicyFormState {
+function policyToForm(policy: MoziaQuotaPolicy): QuotaPolicyFormState {
   return {
     id: policy.id,
     model_pattern: policy.model_pattern,
-    match_type: policy.match_type,
-    allowed_sources: parseSources(policy.allowed_sources),
-    consume_order: policy.consume_order,
+    match_type: normalizeQuotaMatchType(policy.match_type),
+    allowed_sources: parseQuotaSources(policy.allowed_sources),
+    consume_order: normalizeQuotaConsumeOrder(policy.consume_order),
     enabled: policy.enabled,
     priority: policy.priority,
   }
 }
 
-function formToPayload(form: PolicyFormState) {
+function formToPayload(form: QuotaPolicyFormState): MoziaQuotaPolicyPayload {
   return {
     model_pattern: form.model_pattern.trim(),
     match_type: form.match_type,
@@ -182,288 +131,168 @@ function formToPayload(form: PolicyFormState) {
   }
 }
 
-function formatSources(value: string) {
-  return parseSources(value)
-}
-
-async function fetchPolicies() {
-  const res = await api.get<ApiEnvelope<MoziaQuotaPolicy[]>>(
-    '/api/mozia/quota-policy/'
-  )
-  return res.data
-}
-
-async function savePolicy(form: PolicyFormState) {
-  const payload = formToPayload(form)
-  if (form.id) {
-    const res = await api.put<ApiEnvelope<MoziaQuotaPolicy>>(
-      `/api/mozia/quota-policy/${form.id}`,
-      payload
-    )
-    return res.data
-  }
-  const res = await api.post<ApiEnvelope<MoziaQuotaPolicy>>(
-    '/api/mozia/quota-policy/',
-    payload
-  )
-  return res.data
-}
-
-async function deletePolicy(id: number) {
-  const res = await api.delete<ApiEnvelope<null>>(
-    `/api/mozia/quota-policy/${id}`
-  )
-  return res.data
-}
-
-function sourceLabelKey(source: QuotaSource) {
-  return sourceOptions.find((item) => item.value === source)?.labelKey ?? source
-}
-
-function SourceBadges({ sources }: { sources: QuotaSource[] }) {
-  const { t } = useTranslation()
-  return (
-    <div className='flex flex-wrap gap-1.5'>
-      {sources.map((source) => (
-        <Badge
-          key={source}
-          variant={source === 'paid' ? 'default' : 'secondary'}
-        >
-          {t(sourceLabelKey(source))}
-        </Badge>
-      ))}
-    </div>
-  )
-}
-
-type PolicyDialogProps = {
-  open: boolean
-  form: PolicyFormState
-  saving: boolean
-  onOpenChange: (open: boolean) => void
-  onFormChange: (form: PolicyFormState) => void
-  onSubmit: () => void
-}
-
-function PolicyDialog(props: PolicyDialogProps) {
-  const { t } = useTranslation()
-  const isEditing = Boolean(props.form.id)
-
-  const setSource = (source: QuotaSource, checked: boolean) => {
-    const next = checked
-      ? [...new Set([...props.form.allowed_sources, source])]
-      : props.form.allowed_sources.filter((item) => item !== source)
-    props.onFormChange({
-      ...props.form,
-      allowed_sources: next,
-    })
-  }
-
-  return (
-    <Dialog open={props.open} onOpenChange={props.onOpenChange}>
-      <DialogContent className='sm:max-w-xl'>
-        <DialogHeader>
-          <DialogTitle>
-            {isEditing ? t('Edit quota policy') : t('Create quota policy')}
-          </DialogTitle>
-          <DialogDescription>
-            {t(
-              'Policies restrict which wallet quota sources can be used by matched models.'
-            )}
-          </DialogDescription>
-        </DialogHeader>
-
-        <FieldGroup className='gap-4'>
-          <Field>
-            <FieldLabel htmlFor='mozia-policy-pattern'>
-              {t('Model pattern')}
-            </FieldLabel>
-            <Input
-              id='mozia-policy-pattern'
-              value={props.form.model_pattern}
-              placeholder='gpt-4o-mini'
-              onChange={(event) =>
-                props.onFormChange({
-                  ...props.form,
-                  model_pattern: event.target.value,
-                })
-              }
-            />
-            <FieldDescription>
-              {t('Use a literal model name, prefix, or wildcard pattern.')}
-            </FieldDescription>
-          </Field>
-
-          <div className='grid gap-4 md:grid-cols-2'>
-            <Field>
-              <FieldLabel htmlFor='mozia-policy-match-type'>
-                {t('Match type')}
-              </FieldLabel>
-              <NativeSelect
-                id='mozia-policy-match-type'
-                value={props.form.match_type}
-                onChange={(event) =>
-                  props.onFormChange({
-                    ...props.form,
-                    match_type: event.target.value as MatchType,
-                  })
-                }
-              >
-                {matchTypeOptions.map((option) => (
-                  <NativeSelectOption key={option.value} value={option.value}>
-                    {t(option.labelKey)}
-                  </NativeSelectOption>
-                ))}
-              </NativeSelect>
-            </Field>
-
-            <Field>
-              <FieldLabel htmlFor='mozia-policy-consume-order'>
-                {t('Consume order')}
-              </FieldLabel>
-              <NativeSelect
-                id='mozia-policy-consume-order'
-                value={props.form.consume_order}
-                onChange={(event) =>
-                  props.onFormChange({
-                    ...props.form,
-                    consume_order: event.target.value as ConsumeOrder,
-                  })
-                }
-              >
-                {consumeOrderOptions.map((option) => (
-                  <NativeSelectOption key={option.value} value={option.value}>
-                    {t(option.labelKey)}
-                  </NativeSelectOption>
-                ))}
-              </NativeSelect>
-            </Field>
-          </div>
-
-          <FieldSet>
-            <FieldLegend variant='label'>
-              {t('Allowed quota sources')}
-            </FieldLegend>
-            <FieldDescription>
-              {t(
-                'A request can use the model only when at least one selected source has available balance.'
-              )}
-            </FieldDescription>
-            <FieldGroup data-slot='checkbox-group' className='gap-2'>
-              {sourceOptions.map((source) => (
-                <Field key={source.value} orientation='horizontal'>
-                  <Checkbox
-                    id={`mozia-policy-source-${source.value}`}
-                    checked={props.form.allowed_sources.includes(source.value)}
-                    onCheckedChange={(checked) =>
-                      setSource(source.value, Boolean(checked))
-                    }
-                  />
-                  <FieldContent>
-                    <FieldLabel htmlFor={`mozia-policy-source-${source.value}`}>
-                      {t(source.labelKey)}
-                    </FieldLabel>
-                  </FieldContent>
-                </Field>
-              ))}
-            </FieldGroup>
-          </FieldSet>
-
-          <div className='grid gap-4 md:grid-cols-2'>
-            <Field>
-              <FieldLabel htmlFor='mozia-policy-priority'>
-                {t('Priority')}
-              </FieldLabel>
-              <Input
-                id='mozia-policy-priority'
-                type='number'
-                value={props.form.priority}
-                onChange={(event) =>
-                  props.onFormChange({
-                    ...props.form,
-                    priority: Number(event.target.value),
-                  })
-                }
-              />
-            </Field>
-
-            <Field orientation='horizontal' className='items-center md:pt-6'>
-              <Switch
-                checked={props.form.enabled}
-                onCheckedChange={(checked) =>
-                  props.onFormChange({
-                    ...props.form,
-                    enabled: Boolean(checked),
-                  })
-                }
-              />
-              <FieldContent>
-                <FieldLabel>{t('Enabled')}</FieldLabel>
-              </FieldContent>
-            </Field>
-          </div>
-        </FieldGroup>
-
-        <DialogFooter>
-          <Button
-            variant='outline'
-            type='button'
-            onClick={() => props.onOpenChange(false)}
-          >
-            {t('Cancel')}
-          </Button>
-          <Button
-            type='button'
-            disabled={props.saving}
-            onClick={props.onSubmit}
-          >
-            {props.saving && <Spinner data-icon='inline-start' />}
-            {isEditing ? t('Save changes') : t('Create policy')}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
 export function MoziaQuotaPolicySection() {
   const { t } = useTranslation()
-  const [policies, setPolicies] = useState<MoziaQuotaPolicy[]>([])
-  const [loading, setLoading] = useState(true)
-  const [saving, setSaving] = useState(false)
+  const queryClient = useQueryClient()
+  const user = useAuthStore((s) => s.auth.user)
+
+  const canWrite =
+    user?.role === ROLE.SUPER_ADMIN ||
+    hasPermission(
+      user,
+      ADMIN_PERMISSION_RESOURCES.QUOTA_POLICY,
+      ADMIN_PERMISSION_ACTIONS.WRITE
+    )
+
   const [dialogOpen, setDialogOpen] = useState(false)
-  const [form, setForm] = useState<PolicyFormState>(emptyPolicyForm)
+  const [form, setForm] = useState<QuotaPolicyFormState>(emptyPolicyForm)
   const [deleteTarget, setDeleteTarget] = useState<MoziaQuotaPolicy | null>(
     null
   )
+  const [togglingPolicyId, setTogglingPolicyId] = useState<number | null>(null)
 
-  const sortedPolicies = useMemo(
-    () =>
-      [...policies].sort((a, b) => {
-        if (a.priority !== b.priority) return b.priority - a.priority
-        return b.id - a.id
-      }),
-    [policies]
+  const [searchQuery, setSearchQuery] = useState('')
+  const [sourceFilter, setSourceFilter] = useState<PolicySourceFilter>('all')
+  const [matchFilter, setMatchFilter] = useState<PolicyMatchFilter>('all')
+  const [statusFilter, setStatusFilter] = useState<PolicyStatusFilter>('all')
+  const [simulatorModel, setSimulatorModel] = useState('')
+
+  const policiesQuery = useQuery({
+    queryKey: quotaPoliciesQueryKey,
+    queryFn: getMoziaQuotaPolicies,
+  })
+  const catalogQuery = useQuery({
+    queryKey: publicCatalogQueryKey,
+    queryFn: getMoziaPublicModelCatalog,
+    staleTime: 60_000,
+  })
+
+  const catalogModels = useMemo<MoziaCatalogModelOption[]>(() => {
+    const seen = new Set<string>()
+    const list: MoziaCatalogModelOption[] = []
+    for (const item of catalogQuery.data ?? []) {
+      if (seen.has(item.model_name)) continue
+      seen.add(item.model_name)
+      list.push({
+        model_name: item.model_name,
+        vendor_name: item.vendor_name,
+      })
+    }
+    return list.sort((a, b) => a.model_name.localeCompare(b.model_name))
+  }, [catalogQuery.data])
+
+  const orderedPolicies = useMemo(
+    () => sortQuotaPoliciesByPrecedence(policiesQuery.data ?? []),
+    [policiesQuery.data]
   )
 
-  const loadPolicies = async () => {
-    setLoading(true)
-    try {
-      const res = await fetchPolicies()
-      if (res.success) {
-        setPolicies(res.data ?? [])
-      } else {
-        toast.error(res.message || t('Request failed'))
+  const activeEvaluationRankById = useMemo(() => {
+    const rankMap = new Map<number, number>()
+    let rank = 1
+    for (const policy of orderedPolicies) {
+      if (policy.enabled) {
+        rankMap.set(policy.id, rank)
+        rank += 1
       }
-    } finally {
-      setLoading(false)
     }
-  }
+    return rankMap
+  }, [orderedPolicies])
 
-  useEffect(() => {
-    void loadPolicies()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  const stats = useMemo(() => {
+    let enabledCount = 0
+    let paidOnlyCount = 0
+    let giftAllowedCount = 0
+    for (const policy of orderedPolicies) {
+      if (!policy.enabled) continue
+      enabledCount += 1
+      if (isPaidOnlyPolicy(policy)) {
+        paidOnlyCount += 1
+      } else {
+        giftAllowedCount += 1
+      }
+    }
+    return {
+      total: orderedPolicies.length,
+      enabledCount,
+      paidOnlyCount,
+      giftAllowedCount,
+    }
+  }, [orderedPolicies])
+
+  const simulation = useMemo(
+    () => evaluateQuotaPolicyForModel(orderedPolicies, simulatorModel),
+    [orderedPolicies, simulatorModel]
+  )
+
+  const filteredPolicies = useMemo(() => {
+    const term = searchQuery.trim().toLowerCase()
+    return orderedPolicies.filter((policy) => {
+      if (statusFilter === 'enabled' && !policy.enabled) return false
+      if (statusFilter === 'disabled' && policy.enabled) return false
+      if (
+        matchFilter !== 'all' &&
+        normalizeQuotaMatchType(policy.match_type) !== matchFilter
+      ) {
+        return false
+      }
+      if (sourceFilter === 'paid_only' && !isPaidOnlyPolicy(policy)) {
+        return false
+      }
+      if (sourceFilter === 'gift_allowed' && isPaidOnlyPolicy(policy)) {
+        return false
+      }
+      if (!term) return true
+      return policy.model_pattern.toLowerCase().includes(term)
+    })
+  }, [matchFilter, orderedPolicies, searchQuery, sourceFilter, statusFilter])
+
+  const savePolicyMutation = useMutation({
+    mutationFn: async (nextForm: QuotaPolicyFormState) => {
+      const payload = formToPayload(nextForm)
+      if (nextForm.id) {
+        return updateMoziaQuotaPolicy(nextForm.id, payload)
+      }
+      return createMoziaQuotaPolicy(payload)
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: quotaPoliciesQueryKey })
+      setDialogOpen(false)
+      toast.success(t('Saved successfully'))
+    },
+    onError: (err) => handleServerError(err),
+  })
+
+  const togglePolicyMutation = useMutation({
+    mutationFn: async (params: {
+      policy: MoziaQuotaPolicy
+      enabled: boolean
+    }) => {
+      setTogglingPolicyId(params.policy.id)
+      return updateMoziaQuotaPolicy(params.policy.id, {
+        model_pattern: params.policy.model_pattern,
+        match_type: normalizeQuotaMatchType(params.policy.match_type),
+        allowed_sources: params.policy.allowed_sources,
+        consume_order: normalizeQuotaConsumeOrder(params.policy.consume_order),
+        enabled: params.enabled,
+        priority: params.policy.priority,
+      })
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: quotaPoliciesQueryKey })
+    },
+    onError: (err) => handleServerError(err),
+    onSettled: () => setTogglingPolicyId(null),
+  })
+
+  const deletePolicyMutation = useMutation({
+    mutationFn: (id: number) => deleteMoziaQuotaPolicy(id),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: quotaPoliciesQueryKey })
+      setDeleteTarget(null)
+      toast.success(t('Deleted successfully'))
+    },
+    onError: (err) => handleServerError(err),
+  })
 
   const openCreateDialog = () => {
     setForm(emptyPolicyForm)
@@ -475,7 +304,14 @@ export function MoziaQuotaPolicySection() {
     setDialogOpen(true)
   }
 
-  const submitPolicy = async () => {
+  const openDuplicateDialog = (policy: MoziaQuotaPolicy) => {
+    const cloned = policyToForm(policy)
+    delete cloned.id
+    setForm(cloned)
+    setDialogOpen(true)
+  }
+
+  const submitPolicy = () => {
     if (!form.model_pattern.trim()) {
       toast.error(t('Model pattern is required'))
       return
@@ -484,122 +320,343 @@ export function MoziaQuotaPolicySection() {
       toast.error(t('Select at least one quota source'))
       return
     }
-    setSaving(true)
-    try {
-      const res = await savePolicy(form)
-      if (res.success) {
-        toast.success(t('Saved successfully'))
-        setDialogOpen(false)
-        await loadPolicies()
-      } else {
-        toast.error(res.message || t('Save failed'))
-      }
-    } finally {
-      setSaving(false)
-    }
+    savePolicyMutation.mutate(form)
   }
 
-  const confirmDelete = async () => {
-    if (!deleteTarget) return
-    setSaving(true)
-    try {
-      const res = await deletePolicy(deleteTarget.id)
-      if (res.success) {
-        toast.success(t('Deleted successfully'))
-        setDeleteTarget(null)
-        await loadPolicies()
-      } else {
-        toast.error(res.message || t('Delete failed'))
-      }
-    } finally {
-      setSaving(false)
-    }
+  const formatMatchTypeLabel = (matchType: string) => {
+    const normalized = normalizeQuotaMatchType(matchType)
+    if (normalized === 'prefix') return t('Prefix match')
+    if (normalized === 'wildcard') return t('Wildcard match')
+    return t('Exact match')
   }
 
-  let policyContent = (
-    <div className='text-muted-foreground flex min-h-32 items-center justify-center gap-2 text-sm'>
-      <Spinner />
-      {t('Loading policies...')}
-    </div>
-  )
+  const formatConsumeBehaviorLabel = (
+    sources: readonly MoziaQuotaSource[],
+    order: MoziaQuotaConsumeOrder
+  ) => {
+    if (sources.length === 1) {
+      return sources[0] === 'paid' ? t('Paid quota only') : t('Gift quota only')
+    }
+    return order === 'paid_first' ? t('Paid → Gift') : t('Gift → Paid')
+  }
 
-  if (!loading && sortedPolicies.length === 0) {
-    policyContent = (
-      <Empty>
-        <EmptyHeader>
-          <EmptyTitle>{t('No quota policies')}</EmptyTitle>
-          <EmptyDescription>
-            {t(
-              'Create a policy when a model should require paid or restricted quota sources.'
-            )}
-          </EmptyDescription>
-        </EmptyHeader>
-        <EmptyContent>
-          <Button onClick={openCreateDialog}>
-            <Plus data-icon='inline-start' />
-            {t('Create policy')}
-          </Button>
-        </EmptyContent>
-      </Empty>
+  const renderSourceBadges = (sources: readonly MoziaQuotaSource[]) => {
+    return (
+      <div className='flex flex-wrap items-center gap-1.5'>
+        {sources.map((source) => (
+          <Badge
+            key={source}
+            variant={source === 'paid' ? 'default' : 'secondary'}
+          >
+            {source === 'paid' ? t('Paid quota') : t('Gift quota')}
+          </Badge>
+        ))}
+      </div>
     )
   }
 
-  if (!loading && sortedPolicies.length > 0) {
-    policyContent = (
-      <div className='overflow-x-auto'>
-        <Table className='min-w-[900px]'>
+  const samplePatternForSimulator = (policy: MoziaQuotaPolicy): string => {
+    const raw = policy.model_pattern.trim()
+    const matchType = normalizeQuotaMatchType(policy.match_type)
+    if (matchType === 'exact') return raw
+    const catalogHit = catalogModels.find((m) =>
+      matchType === 'prefix'
+        ? m.model_name.startsWith(raw)
+        : raw.replaceAll('*', '') !== '' &&
+          m.model_name.includes(raw.replaceAll('*', ''))
+    )
+    if (catalogHit) return catalogHit.model_name
+    if (matchType === 'prefix') return `${raw}example`
+    return raw.replaceAll('*', 'demo')
+  }
+
+  const renderSimulatorResult = () => {
+    if (!simulatorModel.trim()) {
+      return (
+        <p className='text-muted-foreground text-xs'>
+          {t(
+            'Pick or type a model name to test which enabled policy wins under priority and tie-break rules.'
+          )}
+        </p>
+      )
+    }
+
+    if (simulation.matchedPolicy) {
+      const winner = simulation.matchedPolicy
+      const rank = activeEvaluationRankById.get(winner.id)
+      const shadowedCount = simulation.matchedCandidates.length - 1
+      return (
+        <div className='bg-primary/5 border-primary/30 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs'>
+          <div className='flex flex-wrap items-center gap-2'>
+            <Badge variant='default'>
+              {rank
+                ? t('Matched Rule #{{rank}}', { rank })
+                : t('Matched Policy')}
+            </Badge>
+            <code className='bg-background rounded border px-1.5 py-0.5 font-mono'>
+              {winner.model_pattern}
+            </code>
+            <span className='text-muted-foreground'>
+              ({formatMatchTypeLabel(winner.match_type)} · {t('Priority')}{' '}
+              {winner.priority})
+            </span>
+            <span>→</span>
+            {renderSourceBadges(simulation.allowedSources)}
+            <Badge variant='outline'>
+              {formatConsumeBehaviorLabel(
+                simulation.allowedSources,
+                simulation.consumeOrder
+              )}
+            </Badge>
+            {shadowedCount > 0 ? (
+              <span className='text-muted-foreground'>
+                {t('({{count}} lower-priority matches shadowed)', {
+                  count: shadowedCount,
+                })}
+              </span>
+            ) : null}
+          </div>
+          {canWrite ? (
+            <Button
+              type='button'
+              size='xs'
+              variant='outline'
+              onClick={() => openEditDialog(winner)}
+            >
+              <Pencil className='mr-1 size-3' />
+              {t('Edit rule')}
+            </Button>
+          ) : null}
+        </div>
+      )
+    }
+
+    return (
+      <div className='bg-muted/40 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs'>
+        <div className='flex flex-wrap items-center gap-2'>
+          <Badge variant='secondary'>{t('Default Fallback')}</Badge>
+          <span>
+            {t(
+              'No active policy matched — both Gift and Paid quota are allowed (Gift consumed first).'
+            )}
+          </span>
+          {simulation.disabledMatches.length > 0 ? (
+            <span className='text-amber-600 dark:text-amber-400'>
+              {t('({{count}} matching policy is currently disabled)', {
+                count: simulation.disabledMatches.length,
+              })}
+            </span>
+          ) : null}
+        </div>
+        {canWrite ? (
+          <Button
+            type='button'
+            size='xs'
+            variant='outline'
+            onClick={() => {
+              setForm({
+                ...emptyPolicyForm,
+                model_pattern: simulatorModel.trim(),
+                match_type: simulatorModel.includes('*') ? 'wildcard' : 'exact',
+              })
+              setDialogOpen(true)
+            }}
+          >
+            <Plus className='mr-1 size-3' />
+            {t('Restrict this model')}
+          </Button>
+        ) : null}
+      </div>
+    )
+  }
+
+  const renderPolicyTableBody = () => {
+    if (policiesQuery.isLoading) {
+      return (
+        <div className='text-muted-foreground flex min-h-40 items-center justify-center gap-2 text-sm'>
+          <Spinner className='size-5' />
+          <span>{t('Loading policies...')}</span>
+        </div>
+      )
+    }
+
+    if (filteredPolicies.length === 0) {
+      const hasFilters =
+        Boolean(searchQuery) ||
+        sourceFilter !== 'all' ||
+        matchFilter !== 'all' ||
+        statusFilter !== 'all'
+      return (
+        <EmptyState
+          icon={ShieldCheck}
+          className='min-h-[220px]'
+          bordered
+          title={
+            hasFilters
+              ? t('No matching quota policies')
+              : t('No quota policies')
+          }
+          description={
+            hasFilters
+              ? t('Try clearing the search query or active filters.')
+              : t(
+                  'Create a policy when high-cost models should require paid quota or custom wallet deduction order.'
+                )
+          }
+          action={
+            canWrite ? (
+              <Button type='button' size='sm' onClick={openCreateDialog}>
+                <Plus className='mr-1.5 size-3.5' />
+                {t('Create policy')}
+              </Button>
+            ) : undefined
+          }
+        />
+      )
+    }
+
+    return (
+      <div
+        role='region'
+        aria-label={t('Quota policies')}
+        className='overflow-x-auto rounded-lg border'
+      >
+        <Table>
           <TableHeader>
             <TableRow className='bg-muted/40 hover:bg-muted/40'>
-              <TableHead className='px-4'>{t('Model pattern')}</TableHead>
+              <TableHead className='w-16'>{t('Order')}</TableHead>
+              <TableHead>{t('Model pattern')}</TableHead>
               <TableHead>{t('Match type')}</TableHead>
               <TableHead>{t('Allowed quota sources')}</TableHead>
               <TableHead>{t('Consume order')}</TableHead>
               <TableHead>{t('Priority')}</TableHead>
               <TableHead>{t('Status')}</TableHead>
-              <TableHead className='pr-4 text-right'>{t('Actions')}</TableHead>
+              <TableHead className='text-right'>{t('Actions')}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
-            {sortedPolicies.map((policy) => (
-              <TableRow key={policy.id}>
-                <TableCell className='px-4 font-mono text-xs'>
-                  {policy.model_pattern}
-                </TableCell>
-                <TableCell>{t(policy.match_type)}</TableCell>
-                <TableCell>
-                  <SourceBadges
-                    sources={formatSources(policy.allowed_sources)}
-                  />
-                </TableCell>
-                <TableCell>{t(policy.consume_order)}</TableCell>
-                <TableCell>{policy.priority}</TableCell>
-                <TableCell>
-                  <Badge variant={policy.enabled ? 'default' : 'secondary'}>
-                    {policy.enabled ? t('Enabled') : t('Disabled')}
-                  </Badge>
-                </TableCell>
-                <TableCell className='pr-4'>
-                  <div className='flex justify-end gap-1'>
-                    <Button
-                      variant='ghost'
-                      size='icon-sm'
-                      title={t('Edit')}
-                      onClick={() => openEditDialog(policy)}
-                    >
-                      <Pencil />
-                    </Button>
-                    <Button
-                      variant='ghost'
-                      size='icon-sm'
-                      title={t('Delete')}
-                      onClick={() => setDeleteTarget(policy)}
-                    >
-                      <Trash2 />
-                    </Button>
-                  </div>
-                </TableCell>
-              </TableRow>
-            ))}
+            {filteredPolicies.map((policy) => {
+              const sources = parseQuotaSources(policy.allowed_sources)
+              const order = normalizeQuotaConsumeOrder(policy.consume_order)
+              const evalRank = activeEvaluationRankById.get(policy.id)
+              const isSimulatedWinner =
+                simulation.matchedPolicy?.id === policy.id
+
+              return (
+                <TableRow
+                  key={policy.id}
+                  className={isSimulatedWinner ? 'bg-primary/5' : undefined}
+                >
+                  <TableCell className='font-mono text-xs'>
+                    {evalRank ? (
+                      <Badge variant='outline' className='font-mono text-xs'>
+                        #{evalRank}
+                      </Badge>
+                    ) : (
+                      <span className='text-muted-foreground'>—</span>
+                    )}
+                  </TableCell>
+                  <TableCell>
+                    <div className='flex items-center gap-2'>
+                      <code className='font-mono text-xs font-medium'>
+                        {policy.model_pattern}
+                      </code>
+                      {isSimulatedWinner ? (
+                        <Badge variant='default' className='text-[10px]'>
+                          {t('Matched')}
+                        </Badge>
+                      ) : null}
+                    </div>
+                  </TableCell>
+                  <TableCell>
+                    <Badge variant='outline' className='font-normal'>
+                      {formatMatchTypeLabel(policy.match_type)}
+                    </Badge>
+                  </TableCell>
+                  <TableCell>{renderSourceBadges(sources)}</TableCell>
+                  <TableCell className='text-xs'>
+                    {formatConsumeBehaviorLabel(sources, order)}
+                  </TableCell>
+                  <TableCell className='font-mono text-xs tabular-nums'>
+                    {policy.priority}
+                  </TableCell>
+                  <TableCell>
+                    {canWrite ? (
+                      <div className='flex items-center gap-2'>
+                        <Switch
+                          checked={policy.enabled}
+                          disabled={togglingPolicyId === policy.id}
+                          aria-label={t('Toggle policy {{pattern}}', {
+                            pattern: policy.model_pattern,
+                            interpolation: { escapeValue: false },
+                          })}
+                          onCheckedChange={(checked) =>
+                            togglePolicyMutation.mutate({
+                              policy,
+                              enabled: Boolean(checked),
+                            })
+                          }
+                        />
+                        <span className='text-muted-foreground text-xs'>
+                          {policy.enabled ? t('Enabled') : t('Disabled')}
+                        </span>
+                      </div>
+                    ) : (
+                      <Badge variant={policy.enabled ? 'default' : 'secondary'}>
+                        {policy.enabled ? t('Enabled') : t('Disabled')}
+                      </Badge>
+                    )}
+                  </TableCell>
+                  <TableCell className='text-right'>
+                    <div className='flex justify-end gap-1'>
+                      <Button
+                        type='button'
+                        variant='ghost'
+                        size='xs'
+                        title={t('Test in simulator')}
+                        onClick={() =>
+                          setSimulatorModel(samplePatternForSimulator(policy))
+                        }
+                      >
+                        <FlaskConical className='size-3.5' />
+                      </Button>
+                      {canWrite ? (
+                        <>
+                          <Button
+                            type='button'
+                            variant='ghost'
+                            size='xs'
+                            title={t('Duplicate')}
+                            onClick={() => openDuplicateDialog(policy)}
+                          >
+                            <Copy className='size-3.5' />
+                          </Button>
+                          <Button
+                            type='button'
+                            variant='ghost'
+                            size='xs'
+                            title={t('Edit')}
+                            onClick={() => openEditDialog(policy)}
+                          >
+                            <Pencil className='size-3.5' />
+                          </Button>
+                          <Button
+                            type='button'
+                            variant='ghost'
+                            size='xs'
+                            className='text-destructive hover:text-destructive'
+                            title={t('Delete')}
+                            onClick={() => setDeleteTarget(policy)}
+                          >
+                            <Trash2 className='size-3.5' />
+                          </Button>
+                        </>
+                      ) : null}
+                    </div>
+                  </TableCell>
+                </TableRow>
+              )
+            })}
           </TableBody>
         </Table>
       </div>
@@ -607,119 +664,306 @@ export function MoziaQuotaPolicySection() {
   }
 
   return (
-    <SettingsSection title={t('Mozia Model Quota Policies')}>
-      <SettingsCard
-        title={t('Configuration notes')}
-        description={t(
-          'The built-in balance remains the total wallet mirror. These policies decide which source can be spent by each model.'
-        )}
-      >
-        <div className='grid gap-4 text-sm lg:grid-cols-[minmax(0,1fr)_minmax(320px,0.8fr)]'>
-          <div className='text-muted-foreground space-y-3'>
-            <p>
-              {t(
-                'If no policy matches a model, both gift and paid quota are allowed.'
-              )}
-            </p>
-            <p>
-              {t(
-                'Higher priority policies win first; ties prefer exact, then prefix, then wildcard matches.'
-              )}
-            </p>
-            <p>
-              {t(
-                'Use paid-only policies for high-cost models to prevent registration gift abuse.'
-              )}
-            </p>
-          </div>
-          <div className='grid gap-3'>
-            <Alert>
-              <AlertTitle>{t('Example: paid-only premium models')}</AlertTitle>
-              <AlertDescription>
-                <code className='bg-muted text-foreground block rounded-md p-2 text-xs whitespace-pre-wrap'>
-                  {`model_pattern: claude-*
-match_type: wildcard
-allowed_sources: paid
-consume_order: paid_first
-priority: 100`}
-                </code>
-              </AlertDescription>
-            </Alert>
-            <Alert>
-              <AlertTitle>
-                {t('Example: trial-friendly small model')}
-              </AlertTitle>
-              <AlertDescription>
-                <code className='bg-muted text-foreground block rounded-md p-2 text-xs whitespace-pre-wrap'>
-                  {`model_pattern: gpt-4o-mini
-match_type: exact
-allowed_sources: gift,paid
-consume_order: gift_first
-priority: 10`}
-                </code>
-              </AlertDescription>
-            </Alert>
-          </div>
-        </div>
-      </SettingsCard>
+    <div className='flex flex-col gap-4'>
+      <SettingsPageTitleStatusPortal>
+        <Badge variant='outline' className='font-normal'>
+          {t('{{active}} / {{total}} active', {
+            active: stats.enabledCount,
+            total: stats.total,
+          })}
+        </Badge>
+      </SettingsPageTitleStatusPortal>
 
-      <SettingsCard
-        title={t('Quota policies')}
-        description={t('Manage model access by wallet quota source.')}
-      >
-        <div className='mb-3 flex flex-wrap items-center justify-between gap-2'>
-          <Button variant='outline' onClick={loadPolicies} disabled={loading}>
-            {loading ? (
-              <Spinner data-icon='inline-start' />
-            ) : (
-              <RefreshCw data-icon='inline-start' />
-            )}
-            {t('Refresh')}
-          </Button>
-          <Button onClick={openCreateDialog}>
-            <Plus data-icon='inline-start' />
+      <SettingsPageActionsPortal>
+        <Button
+          type='button'
+          variant='outline'
+          size='sm'
+          disabled={policiesQuery.isFetching}
+          onClick={() => {
+            void policiesQuery.refetch()
+          }}
+        >
+          {policiesQuery.isFetching ? (
+            <Spinner className='mr-1.5 size-3.5' />
+          ) : (
+            <RefreshCw className='mr-1.5 size-3.5' />
+          )}
+          {t('Refresh')}
+        </Button>
+        {canWrite ? (
+          <Button type='button' size='sm' onClick={openCreateDialog}>
+            <Plus className='mr-1.5 size-4' />
             {t('Create policy')}
           </Button>
-        </div>
+        ) : null}
+      </SettingsPageActionsPortal>
 
-        {policyContent}
-      </SettingsCard>
+      <div className='grid gap-3 sm:grid-cols-2 xl:grid-cols-4'>
+        <Card className='py-3'>
+          <CardContent className='px-4 py-0'>
+            <div className='text-muted-foreground text-xs'>
+              {t('Active Policies')}
+            </div>
+            <div className='mt-1 flex items-baseline gap-1.5'>
+              <span className='font-mono text-xl font-semibold'>
+                {stats.enabledCount}
+              </span>
+              <span className='text-muted-foreground text-xs'>
+                / {stats.total} {t('configured')}
+              </span>
+            </div>
+          </CardContent>
+        </Card>
 
-      <PolicyDialog
+        <Card className='py-3'>
+          <CardContent className='px-4 py-0'>
+            <div className='text-muted-foreground text-xs'>
+              {t('Paid-Only Protected Rules')}
+            </div>
+            <div className='mt-1 flex items-baseline gap-1.5'>
+              <span className='font-mono text-xl font-semibold'>
+                {stats.paidOnlyCount}
+              </span>
+              <span className='text-muted-foreground text-xs'>
+                {t('blocks gift abuse')}
+              </span>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card className='py-3'>
+          <CardContent className='px-4 py-0'>
+            <div className='text-muted-foreground text-xs'>
+              {t('Gift-Enabled Rules')}
+            </div>
+            <div className='mt-1 flex items-baseline gap-1.5'>
+              <span className='font-mono text-xl font-semibold'>
+                {stats.giftAllowedCount}
+              </span>
+              <span className='text-muted-foreground text-xs'>
+                {t('allows trial credits')}
+              </span>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card className='py-3'>
+          <CardContent className='px-4 py-0'>
+            <div className='text-muted-foreground text-xs'>
+              {t('Unmatched Model Fallback')}
+            </div>
+            <div className='mt-1.5 flex items-center gap-1.5'>
+              <Badge variant='secondary' className='text-xs'>
+                {t('Gift + Paid')}
+              </Badge>
+              <span className='text-muted-foreground text-xs'>
+                ({t('Gift first')})
+              </span>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+
+      <Card>
+        <CardHeader className='gap-3 border-b pb-3'>
+          <div className='flex flex-wrap items-center justify-between gap-2'>
+            <div className='flex items-center gap-2'>
+              <FlaskConical className='text-primary size-4' />
+              <CardTitle className='text-sm font-semibold'>
+                {t('Effective Policy Simulator')}
+              </CardTitle>
+            </div>
+            <details className='text-xs'>
+              <summary className='text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center gap-1 select-none'>
+                <Info className='size-3.5' />
+                <span>{t('Precedence & tie-break rules')}</span>
+              </summary>
+              <div className='bg-muted/40 text-muted-foreground mt-2 max-w-xl space-y-1 rounded-md border p-2.5 text-xs'>
+                <p>
+                  {t(
+                    '1. Only enabled policies participate. Higher priority number always wins first.'
+                  )}
+                </p>
+                <p>
+                  {t(
+                    '2. Equal priority prefers Exact match > Prefix match > Wildcard match, then longer pattern length.'
+                  )}
+                </p>
+                <p>
+                  {t(
+                    '3. Unmatched models default to allowing Gift + Paid quota, consuming Gift first.'
+                  )}
+                </p>
+              </div>
+            </details>
+          </div>
+
+          <div className='grid gap-3 lg:grid-cols-[minmax(260px,360px)_minmax(0,1fr)] lg:items-start'>
+            <MoziaModelPicker
+              id='mozia-quota-policy-simulator-input'
+              value={simulatorModel}
+              models={catalogModels}
+              placeholder={t('Pick or enter a model ID to test resolution...')}
+              onChange={setSimulatorModel}
+            />
+            {renderSimulatorResult()}
+          </div>
+        </CardHeader>
+
+        <CardContent className='space-y-4 pt-4'>
+          <div
+            role='search'
+            className='flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between'
+          >
+            <div className='flex flex-wrap items-center gap-2'>
+              <div className='bg-muted inline-flex rounded-lg p-0.5'>
+                {(
+                  [
+                    { value: 'all', label: t('All Sources') },
+                    { value: 'paid_only', label: t('Paid Only') },
+                    { value: 'gift_allowed', label: t('Gift Allowed') },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.value}
+                    type='button'
+                    onClick={() => setSourceFilter(item.value)}
+                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                      sourceFilter === item.value
+                        ? 'bg-background text-foreground shadow-xs'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className='flex flex-wrap items-center gap-1'>
+                {(
+                  [
+                    { value: 'all', label: t('All Types') },
+                    { value: 'exact', label: t('Exact') },
+                    { value: 'prefix', label: t('Prefix') },
+                    { value: 'wildcard', label: t('Wildcard') },
+                  ] as const
+                ).map((item) => (
+                  <Button
+                    key={item.value}
+                    type='button'
+                    size='xs'
+                    variant={matchFilter === item.value ? 'secondary' : 'ghost'}
+                    onClick={() => setMatchFilter(item.value)}
+                  >
+                    {item.label}
+                  </Button>
+                ))}
+              </div>
+
+              <div className='flex flex-wrap items-center gap-1'>
+                {(
+                  [
+                    { value: 'all', label: t('All Status') },
+                    { value: 'enabled', label: t('Enabled') },
+                    { value: 'disabled', label: t('Disabled') },
+                  ] as const
+                ).map((item) => (
+                  <Button
+                    key={item.value}
+                    type='button'
+                    size='xs'
+                    variant={
+                      statusFilter === item.value ? 'secondary' : 'ghost'
+                    }
+                    onClick={() => setStatusFilter(item.value)}
+                  >
+                    {item.label}
+                  </Button>
+                ))}
+              </div>
+            </div>
+
+            <div className='relative w-full xl:w-72'>
+              <Search className='text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2' />
+              <Input
+                type='search'
+                value={searchQuery}
+                autoCorrect='off'
+                autoCapitalize='none'
+                spellCheck={false}
+                className='h-8 pl-8 text-xs'
+                placeholder={t('Filter by model pattern...')}
+                aria-label={t('Filter by model pattern...')}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+            </div>
+          </div>
+
+          {renderPolicyTableBody()}
+        </CardContent>
+      </Card>
+
+      <QuotaPolicyDialog
         open={dialogOpen}
         form={form}
-        saving={saving}
+        saving={savePolicyMutation.isPending}
+        models={catalogModels}
         onOpenChange={setDialogOpen}
         onFormChange={setForm}
         onSubmit={submitPolicy}
       />
 
-      <AlertDialog
-        open={Boolean(deleteTarget)}
+      <ConfirmDialog
+        open={deleteTarget !== null}
         onOpenChange={(open) => {
           if (!open) setDeleteTarget(null)
         }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t('Delete quota policy?')}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {t('This policy will stop affecting model quota source checks.')}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t('Cancel')}</AlertDialogCancel>
-            <AlertDialogAction
-              variant='destructive'
-              disabled={saving}
-              onClick={confirmDelete}
-            >
-              {saving && <Spinner data-icon='inline-start' />}
-              {t('Delete')}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-    </SettingsSection>
+        destructive
+        isLoading={deletePolicyMutation.isPending}
+        title={t('Delete quota policy?')}
+        desc={t('This policy will stop affecting model quota source checks.')}
+        confirmText={t('Delete')}
+        handleConfirm={() => {
+          if (deleteTarget) deletePolicyMutation.mutate(deleteTarget.id)
+        }}
+      />
+    </div>
+  )
+}
+
+export function MoziaQuotaPoliciesPage() {
+  const { t } = useTranslation()
+  const [actionsContainer, setActionsContainer] =
+    useState<HTMLDivElement | null>(null)
+  const [titleStatusContainer, setTitleStatusContainer] =
+    useState<HTMLSpanElement | null>(null)
+
+  return (
+    <SettingsPageProvider
+      actionsContainer={actionsContainer}
+      titleStatusContainer={titleStatusContainer}
+    >
+      <SectionPageLayout>
+        <SectionPageLayout.Title>
+          <span className='inline-flex max-w-full min-w-0 items-center gap-2 align-middle'>
+            <span className='truncate'>{t('Mozia Model Quota Policies')}</span>
+            <span
+              ref={setTitleStatusContainer}
+              className='inline-flex min-w-0 shrink-0 items-center'
+            />
+          </span>
+        </SectionPageLayout.Title>
+        <SectionPageLayout.Actions>
+          <div
+            ref={setActionsContainer}
+            className='flex flex-wrap items-center justify-end gap-2'
+          />
+        </SectionPageLayout.Actions>
+        <SectionPageLayout.Content>
+          <MoziaQuotaPolicySection />
+        </SectionPageLayout.Content>
+      </SectionPageLayout>
+    </SettingsPageProvider>
   )
 }

@@ -119,7 +119,13 @@ const URL_TO_CONFIG_MAP: Record<string, { section: string; module: string }> = {
   '/users': { section: 'admin', module: 'user' },
   '/redemption-codes': { section: 'admin', module: 'redemption' },
   '/subscriptions': { section: 'admin', module: 'subscription' },
+  '/price-books': { section: 'admin', module: 'mozia' },
+  '/quota-policies': { section: 'admin', module: 'mozia' },
   '/mozia-settings': { section: 'admin', module: 'mozia' },
+  '/mozia-settings/price-books': {
+    section: 'admin',
+    module: 'mozia',
+  },
   '/mozia-settings/model-quota-policies': {
     section: 'admin',
     module: 'mozia',

@@ -104,6 +104,90 @@ export type MoziaUserPriceOverridePayload = {
   note: string
 }
 
+export type MoziaOfficialPricingEntry = {
+  currency: string
+  billing_expr: string
+  source_url?: string
+  verified_at?: string
+  note_markdown?: string
+}
+
+export type MoziaOfficialPricingSnapshot = {
+  entries: Record<string, MoziaOfficialPricingEntry>
+  usdRate: number
+}
+
+export type MoziaPricingDisplayItem = {
+  key: string
+  item: string
+  unit: string
+  condition?: string
+  note?: string
+  free_count?: number
+  our_amount_usd?: number
+  official_amount_usd?: number
+}
+
+export type MoziaBillingExprDiscountSummary = {
+  matched: boolean
+  complete: boolean
+  uniform: boolean
+  min_discount?: string
+  max_discount?: string
+  method?: string
+}
+
+export type MoziaBillingExprPreviewResult = {
+  valid: boolean
+  error?: string
+  currency: string
+  usd_exchange_rate: number
+  items: MoziaPricingDisplayItem[]
+  is_dynamic_fallback: boolean
+  comparison?: MoziaBillingExprDiscountSummary
+  comparison_items?: MoziaPricingDisplayItem[]
+}
+
+export type MoziaCatalogModelOption = {
+  model_name: string
+  vendor_name?: string
+  official?: MoziaOfficialPricingEntry
+}
+
+export type MoziaUserSearchItem = {
+  id: number
+  username: string
+  display_name: string
+  email?: string
+  group?: string
+  status: number
+}
+
+export type MoziaQuotaSource = 'gift' | 'paid'
+export type MoziaQuotaMatchType = 'exact' | 'prefix' | 'wildcard'
+export type MoziaQuotaConsumeOrder = 'gift_first' | 'paid_first'
+
+export type MoziaQuotaPolicy = {
+  id: number
+  model_pattern: string
+  match_type: MoziaQuotaMatchType
+  allowed_sources: string
+  consume_order: MoziaQuotaConsumeOrder
+  enabled: boolean
+  priority: number
+  created_time?: number
+  updated_time?: number
+}
+
+export type MoziaQuotaPolicyPayload = {
+  model_pattern: string
+  match_type: MoziaQuotaMatchType
+  allowed_sources: string
+  consume_order: MoziaQuotaConsumeOrder
+  enabled: boolean
+  priority: number
+}
+
 export type ApiEnvelope<T> = {
   success: boolean
   message?: string

@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { PricingData, PricingModel } from '@/features/pricing/types'
 import type {
   AdminPermissionMatrix,
   PermissionCatalog,
@@ -25,19 +26,27 @@ import { api } from '@/lib/api'
 import type {
   ApiEnvelope,
   ManagedAdminPage,
+  MoziaBillingExprPreviewResult,
+  MoziaOfficialPricingEntry,
+  MoziaOfficialPricingSnapshot,
   MoziaPriceBook,
   MoziaPriceBookItem,
   MoziaPriceBookItemPayload,
   MoziaPriceBookPayload,
+  MoziaQuotaPolicy,
+  MoziaQuotaPolicyPayload,
   MoziaTaskPluginChannelMigrationResult,
   MoziaUserPriceBookBinding,
   MoziaUserPriceBookBindingPayload,
   MoziaUserPriceOverride,
   MoziaUserPriceOverridePayload,
+  MoziaUserSearchItem,
 } from './types'
 
 const PRICE_BOOKS_ENDPOINT = '/api/mozia/price-books'
 const USER_PRICE_OVERRIDES_ENDPOINT = '/api/mozia/user-price-overrides'
+const QUOTA_POLICIES_ENDPOINT = '/api/mozia/quota-policy'
+const MODEL_PRICING_ENDPOINT = '/api/mozia/model-pricing'
 
 function unwrapResponse<T>(response: ApiEnvelope<T>): T {
   if (!response.success) {
@@ -204,6 +213,148 @@ export async function deleteMoziaUserPriceOverride(
         model_name: override.model_name,
         source: override.source,
       },
+      skipBusinessError: true,
+      skipErrorHandler: true,
+    }
+  )
+  return unwrapResponse(response.data)
+}
+
+export async function getMoziaOfficialPricingSnapshot(): Promise<MoziaOfficialPricingSnapshot> {
+  const response = await api.get<
+    ApiEnvelope<Array<{ key: string; value: string }>>
+  >(`${MODEL_PRICING_ENDPOINT}/`, {
+    skipBusinessError: true,
+    skipErrorHandler: true,
+  })
+  const rows = unwrapResponse(response.data) ?? []
+  let entries: Record<string, MoziaOfficialPricingEntry> = {}
+  let usdRate = 7.3
+
+  for (const row of rows) {
+    if (row.key === 'billing_setting.official_pricing' && row.value.trim()) {
+      try {
+        const parsed = JSON.parse(row.value) as Record<
+          string,
+          MoziaOfficialPricingEntry
+        >
+        if (parsed && typeof parsed === 'object') {
+          entries = parsed
+        }
+      } catch {
+        entries = {}
+      }
+    } else if (
+      row.key === 'billing_setting.official_usd_rate' &&
+      row.value.trim()
+    ) {
+      const parsedRate = Number(row.value)
+      if (Number.isFinite(parsedRate) && parsedRate > 0) {
+        usdRate = parsedRate
+      }
+    }
+  }
+
+  return { entries, usdRate }
+}
+
+export async function previewMoziaBillingExpression(payload: {
+  model_name: string
+  billing_expr: string
+  currency: 'CNY' | 'USD'
+  compare_target?: 'official' | 'platform' | ''
+}): Promise<MoziaBillingExprPreviewResult> {
+  const response = await api.post<ApiEnvelope<MoziaBillingExprPreviewResult>>(
+    `${MODEL_PRICING_ENDPOINT}/preview-expr`,
+    payload,
+    {
+      skipBusinessError: true,
+      skipErrorHandler: true,
+    }
+  )
+  return unwrapResponse(response.data)
+}
+
+export async function getMoziaPublicModelCatalog(): Promise<PricingModel[]> {
+  try {
+    const response = await api.get<PricingData>('/api/pricing', {
+      skipBusinessError: true,
+      skipErrorHandler: true,
+    })
+    return response.data?.data ?? []
+  } catch {
+    return []
+  }
+}
+
+export async function searchMoziaUsers(
+  keyword: string
+): Promise<MoziaUserSearchItem[]> {
+  const trimmed = keyword.trim()
+  if (!trimmed) return []
+  try {
+    const response = await api.get<
+      ApiEnvelope<{ items?: MoziaUserSearchItem[] }>
+    >('/api/user/search', {
+      params: {
+        keyword: trimmed,
+        p: 1,
+        page_size: 20,
+      },
+      skipBusinessError: true,
+      skipErrorHandler: true,
+    })
+    if (!response.data?.success) return []
+    return response.data.data?.items ?? []
+  } catch {
+    return []
+  }
+}
+
+export async function getMoziaQuotaPolicies(): Promise<MoziaQuotaPolicy[]> {
+  const response = await api.get<ApiEnvelope<MoziaQuotaPolicy[]>>(
+    `${QUOTA_POLICIES_ENDPOINT}/`,
+    {
+      skipBusinessError: true,
+      skipErrorHandler: true,
+    }
+  )
+  return unwrapResponse(response.data) ?? []
+}
+
+export async function createMoziaQuotaPolicy(
+  payload: MoziaQuotaPolicyPayload
+): Promise<MoziaQuotaPolicy> {
+  const response = await api.post<ApiEnvelope<MoziaQuotaPolicy>>(
+    `${QUOTA_POLICIES_ENDPOINT}/`,
+    payload,
+    {
+      skipBusinessError: true,
+      skipErrorHandler: true,
+    }
+  )
+  return unwrapResponse(response.data)
+}
+
+export async function updateMoziaQuotaPolicy(
+  id: number,
+  payload: MoziaQuotaPolicyPayload
+): Promise<MoziaQuotaPolicy> {
+  const response = await api.put<ApiEnvelope<MoziaQuotaPolicy>>(
+    `${QUOTA_POLICIES_ENDPOINT}/${id}`,
+    payload,
+    {
+      skipBusinessError: true,
+      skipErrorHandler: true,
+    }
+  )
+  return unwrapResponse(response.data)
+}
+
+export async function deleteMoziaQuotaPolicy(id: number): Promise<null> {
+  const response = await api.delete<ApiEnvelope<null>>(
+    `${QUOTA_POLICIES_ENDPOINT}/${id}`,
+    {
       skipBusinessError: true,
       skipErrorHandler: true,
     }

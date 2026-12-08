@@ -22,8 +22,46 @@ type Translate = (key: string) => string
 
 export const PRICE_BOOK_CODE_PATTERN = /^[a-z0-9][a-z0-9_-]{1,126}$/
 
+export const OFFICIAL_DISCOUNT_PRESETS = [
+  1, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.5,
+] as const
+
+export const OVERRIDE_SOURCE_PRESETS = [
+  'manual',
+  'scenario_pack',
+  'promo_campaign',
+  'vip_trial',
+] as const
+
 export function formatOfficialDiscountPercentage(factor: number): string {
   return `${Number((factor * 100).toFixed(4))}%`
+}
+
+export function formatOfficialDiscountSavingsPercentage(
+  factor: number
+): string | null {
+  if (!Number.isFinite(factor) || factor >= 1 || factor <= 0) return null
+  return `${Number(((1 - factor) * 100).toFixed(2))}%`
+}
+
+export function addDaysToLocalDateTimeInput(
+  days: number,
+  nowMs = Date.now()
+): string {
+  const target = new Date(nowMs + days * 24 * 60 * 60 * 1000)
+  const offsetMs = target.getTimezoneOffset() * 60 * 1000
+  return new Date(target.getTime() - offsetMs).toISOString().slice(0, 16)
+}
+
+export type OverrideExpiryStatus = 'permanent' | 'expiring_soon' | 'active'
+
+export function getOverrideExpiryStatus(
+  expiresAtUnixSec: number,
+  nowUnixSec = Math.floor(Date.now() / 1000)
+): OverrideExpiryStatus {
+  if (!expiresAtUnixSec || expiresAtUnixSec <= 0) return 'permanent'
+  if (expiresAtUnixSec - nowUnixSec <= 7 * 24 * 3600) return 'expiring_soon'
+  return 'active'
 }
 
 export function createPriceBookSchema(t: Translate) {

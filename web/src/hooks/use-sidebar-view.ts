@@ -26,6 +26,10 @@ import type {
   ResolvedSidebarView,
   SidebarBadges,
 } from '@/components/layout/types'
+import {
+  canAccessMoziaSettingsSection,
+  getDefaultMoziaSettingsSection,
+} from '@/features/mozia-settings/section-registry'
 import { useModelPricingIssueBadge } from '@/features/system-settings/models/pricing-issues'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
@@ -52,7 +56,8 @@ const ROOT_VIEW_KEY = '__root'
 export function useSidebarView(): ResolvedSidebarView {
   const { t } = useTranslation()
   const pathname = useLocation({ select: (l) => l.pathname })
-  const userRole = useAuthStore((s) => s.auth.user?.role)
+  const user = useAuthStore((s) => s.auth.user)
+  const userRole = user?.role
   const modelPricingBadge = useModelPricingIssueBadge()
   const badges: SidebarBadges = { modelPricing: modelPricingBadge }
   const rootSidebarData = useSidebarData(badges)
@@ -64,12 +69,26 @@ export function useSidebarView(): ResolvedSidebarView {
     return configFilteredRoot
       .filter((group) => (group.id === 'admin' ? isAdmin : true))
       .map((group) => {
-        const items = group.items.filter(
-          (item) => item.requiredRole === undefined || role >= item.requiredRole
-        )
+        const items = group.items.filter((item) => {
+          if (item.requiredRole !== undefined && role < item.requiredRole) {
+            return false
+          }
+          if ('url' in item) {
+            if (item.url === '/price-books') {
+              return canAccessMoziaSettingsSection('price-books', user)
+            }
+            if (item.url === '/quota-policies') {
+              return canAccessMoziaSettingsSection('model-quota-policies', user)
+            }
+            if (item.url === '/mozia-settings') {
+              return getDefaultMoziaSettingsSection(user) !== null
+            }
+          }
+          return true
+        })
         return items.length === group.items.length ? group : { ...group, items }
       })
-  }, [configFilteredRoot, userRole])
+  }, [configFilteredRoot, user, userRole])
 
   const view = resolveSidebarView(pathname)
 
