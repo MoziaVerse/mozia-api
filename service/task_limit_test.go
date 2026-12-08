@@ -34,7 +34,7 @@ func tlSetup(t *testing.T, userId int) (now time.Time, insert func(status string
 	insert = func(status string, ageSec int64, quota int, opts ...func(*model.Task)) {
 		seq++
 		tk := &model.Task{
-			TaskID: model.GenerateTaskID(), Platform: constant.TaskPlatform("207"), ChannelId: 1, UserId: userId,
+			TaskID: model.GenerateTaskID(), Platform: constant.TaskPlatform("moziah3"), ChannelId: 1, UserId: userId,
 			Status: model.TaskStatus(status), SubmitTime: now.Unix() - ageSec, Quota: quota,
 			Properties: model.Properties{OriginModelName: tlModel},
 		}
@@ -172,21 +172,6 @@ func TestTaskLimit_QueueView(t *testing.T) {
 		tk.PrivateData.UpstreamTaskID = "run"
 		tk.StartTime = now.Unix() - 100
 	})
-	base := float64(now.Unix())
-	storeWorkerSnapshot(&WorkerQueueSnapshot{
-		ChannelId: 951, SampledAt: now.Unix(), Running: 1, Queued: 3, HasTimeline: true, P50RunSeconds: 400,
-		Active: map[string]WorkerAuditEntry{
-			"run":   {ID: "run", State: "running", DequeuedAt: base - 100},
-			"early": {ID: "early", State: "queued", QueuedAt: base - 60},
-			"mine":  {ID: "mine", State: "queued", QueuedAt: base - 30},
-			"late":  {ID: "late", State: "queued", QueuedAt: base - 5},
-		},
-	})
-	t.Cleanup(func() {
-		h3SnapshotMu.Lock()
-		delete(h3SnapshotStore, 951)
-		h3SnapshotMu.Unlock()
-	})
 
 	view := BuildTaskQueueView(7008, "default", "auto", "")
 	assert.Equal(t, "default", view.Group)
@@ -195,17 +180,15 @@ func TestTaskLimit_QueueView(t *testing.T) {
 	assert.Equal(t, 1, view.Limits.Running)
 	assert.Equal(t, 1, view.Running)
 	assert.Equal(t, 1, view.Queued)
-	assert.Equal(t, 1, view.Pool.Workers)
-	assert.Equal(t, 3, view.Pool.Queued)
+	assert.Equal(t, 0, view.Pool.Workers)
 	require.Len(t, view.Tasks, 2)
 	running, queued := view.Tasks[0], view.Tasks[1]
 	assert.Equal(t, string(model.TaskStatusInProgress), running.Status)
+	assert.Equal(t, now.Unix()-100, running.StartTime)
 	require.NotNil(t, running.Ahead)
 	assert.Equal(t, 0, *running.Ahead)
-	require.NotNil(t, queued.Ahead)
-	assert.Equal(t, 1, *queued.Ahead, "只有 early 排在我前面")
-	require.NotNil(t, queued.EtaSeconds)
-	assert.Equal(t, 600, *queued.EtaSeconds, "1×p50 + 当前 running 剩余半个 p50")
+	assert.Nil(t, queued.Ahead)
+	assert.Nil(t, queued.EtaSeconds)
 	assert.Nil(t, view.Blocked, "1 运行 1 排队未达上限")
 }
 

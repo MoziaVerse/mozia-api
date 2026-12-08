@@ -31,9 +31,9 @@ func GetVideoQueueStatus(c *gin.Context) {
 
 // ---- 管理端：/api/mozia/task-limit ----
 
-// GetMoziaTaskLimitWorkers 各 worker 的队列画像（看板 / 假活列表）。
+// GetMoziaTaskLimitWorkers 保留兼容接口；worker 探活已解耦出网关，返回空列表。
 func GetMoziaTaskLimitWorkers(c *gin.Context) {
-	common.ApiSuccess(c, service.ListWorkerQueueSnapshots())
+	common.ApiSuccess(c, []any{})
 }
 
 type taskLimitOverrideView struct {
