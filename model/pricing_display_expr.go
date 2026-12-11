@@ -174,13 +174,8 @@ func isSinglePricingTerm(node ast.Node) bool {
 	if ident, ok := binary.Right.(*ast.IdentifierNode); ok && ident.Value != "image_count" {
 		return true
 	}
-	if call, ok := binary.Left.(*ast.CallNode); ok && call.Callee.String() == "u" {
-		return true
-	}
-	if call, ok := binary.Right.(*ast.CallNode); ok && call.Callee.String() == "u" {
-		return true
-	}
-	return false
+	_, ok = parseUsageMul(binary)
+	return ok
 }
 
 func flattenExprBranches(node ast.Node) ([]exprBranch, bool) {
@@ -605,6 +600,7 @@ type usageTerm struct {
 	key        string
 	unitPrice  float64
 	perMillion bool
+	roundUp    bool
 }
 
 func extractUsageLeafItems(
@@ -651,18 +647,23 @@ func extractUsageLeafItems(
 		))
 	}
 
-	// Merge duplicate keys preserving first-seen order.
+	// Merge duplicate usage terms only when they measure the same quantity.
+	type usageKey struct {
+		field   string
+		roundUp bool
+	}
 	merged := make([]usageTerm, 0, len(terms))
-	indexByKey := make(map[string]int, len(terms))
+	indexByKey := make(map[usageKey]int, len(terms))
 	for _, term := range terms {
-		if idx, exists := indexByKey[term.key]; exists {
+		key := usageKey{field: term.key, roundUp: term.roundUp}
+		if idx, exists := indexByKey[key]; exists {
 			if merged[idx].perMillion != term.perMillion {
 				return nil, false
 			}
 			merged[idx].unitPrice += term.unitPrice
 			continue
 		}
-		indexByKey[term.key] = len(merged)
+		indexByKey[key] = len(merged)
 		merged = append(merged, term)
 	}
 
@@ -672,9 +673,20 @@ func extractUsageLeafItems(
 			return nil, false
 		}
 		unit, baseLabel := describeUsageKey(term.key, term.perMillion, usageSchema)
-		key := appendKeySuffix("task:usage:"+strings.ToLower(strings.TrimSpace(term.key)), branch.keySuffix)
+		key := "task:usage:" + strings.ToLower(strings.TrimSpace(term.key))
+		note := branch.note
+		if term.roundUp {
+			if unit != "second" {
+				return nil, false
+			}
+			key += ":round_up"
+			if note != "" {
+				note += "。"
+			}
+			note += "不足一秒的部分按一秒计"
+		}
 		items = append(items, pricingAmountItem(
-			key, joinTierItemLabel(labelPrefix, baseLabel), unit, branch.condition, branch.note, amount,
+			appendKeySuffix(key, branch.keySuffix), joinTierItemLabel(labelPrefix, baseLabel), unit, branch.condition, note, amount,
 		))
 	}
 	return items, len(items) > 0
@@ -702,29 +714,35 @@ func parseUsageMul(node ast.Node) (usageTerm, bool) {
 	if !ok || binary.Operator != "*" {
 		return usageTerm{}, false
 	}
-	if key, ok := extractUsageCallKey(binary.Left); ok {
+	if key, roundUp, ok := parseUsageOperand(binary.Left); ok {
 		if price, valid := pricingNumber(binary.Right); valid {
-			return usageTerm{key: key, unitPrice: price}, true
+			return usageTerm{key: key, unitPrice: price, roundUp: roundUp}, true
 		}
 	}
-	if key, ok := extractUsageCallKey(binary.Right); ok {
+	if key, roundUp, ok := parseUsageOperand(binary.Right); ok {
 		if price, valid := pricingNumber(binary.Left); valid {
-			return usageTerm{key: key, unitPrice: price}, true
+			return usageTerm{key: key, unitPrice: price, roundUp: roundUp}, true
 		}
 	}
 	return usageTerm{}, false
 }
 
-func extractUsageCallKey(node ast.Node) (string, bool) {
+func parseUsageOperand(node ast.Node) (key string, roundUp bool, ok bool) {
+	if builtin, isBuiltin := node.(*ast.BuiltinNode); isBuiltin {
+		if builtin.Name != "ceil" || len(builtin.Arguments) != 1 {
+			return "", false, false
+		}
+		node, roundUp = builtin.Arguments[0], true
+	}
 	call, ok := node.(*ast.CallNode)
 	if !ok || call.Callee.String() != "u" || len(call.Arguments) != 1 {
-		return "", false
+		return "", false, false
 	}
 	str, ok := call.Arguments[0].(*ast.StringNode)
 	if !ok || strings.TrimSpace(str.Value) == "" {
-		return "", false
+		return "", false, false
 	}
-	return str.Value, true
+	return str.Value, roundUp, true
 }
 
 func containsUsageCall(node ast.Node) bool {
