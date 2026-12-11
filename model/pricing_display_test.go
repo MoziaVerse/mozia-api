@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -139,6 +141,87 @@ func TestBuildPricingDisplayContextTiersAndTaskUsage(t *testing.T) {
 	require.NotNil(t, videoRef)
 	assert.True(t, videoRef.Editable)
 	assert.Equal(t, "0.8", videoRef.BaseMin)
+}
+
+func TestBuildPricingDisplayTaskSecondsRounding(t *testing.T) {
+	t.Run("simple rounded rate", func(t *testing.T) {
+		display := BuildPricingDisplay(Pricing{
+			BillingMode: billing_setting.BillingModeTieredExpr,
+			BillingExpr: `ceil(u("seconds")) * 0.5`,
+		}, 1)
+		require.Len(t, display.Items, 1)
+		item := display.Items[0]
+		assert.Equal(t, "second", item.Unit)
+		assert.Contains(t, item.Note, "不足一秒的部分按一秒计")
+		require.NotNil(t, item.OurAmountUSD)
+		assert.InDelta(t, 0.5, *item.OurAmountUSD, 1e-9)
+	})
+
+	t.Run("rounded and measured seconds are separate charges", func(t *testing.T) {
+		expression := `tier("base", u("seconds") * 0.25 + ceil(u("seconds")) * 0.5)`
+		display := BuildPricingDisplay(Pricing{
+			BillingMode: billing_setting.BillingModeTieredExpr,
+			BillingExpr: expression,
+		}, 1)
+		require.Len(t, display.Items, 2)
+		measured, rounded := display.Items[0], display.Items[1]
+		assert.NotEqual(t, measured.Key, rounded.Key)
+		assert.Equal(t, "second", measured.Unit)
+		assert.Equal(t, "second", rounded.Unit)
+		assert.Empty(t, measured.Note)
+		assert.Contains(t, rounded.Note, "不足一秒的部分按一秒计")
+		require.NotNil(t, measured.OurAmountUSD)
+		require.NotNil(t, rounded.OurAmountUSD)
+		assert.InDelta(t, 0.25, *measured.OurAmountUSD, 1e-9)
+		assert.InDelta(t, 0.5, *rounded.OurAmountUSD, 1e-9)
+
+		cost, _, err := billingexpr.RunExprWithRequest(expression, billingexpr.TokenParams{}, billingexpr.RequestInput{
+			Usage: map[string]any{"seconds": 8.2},
+		})
+		require.NoError(t, err)
+		assert.InDelta(t, 6.55, cost, 1e-9) // 8.2 × 0.25 + 9 × 0.5
+
+		attachOfficialItemsFromExpr(display.Items, `tier("base", u("seconds") * 0.4)`, 1, nil)
+		require.NotNil(t, display.Items[0].OfficialAmountUSD)
+		assert.InDelta(t, 0.4, *display.Items[0].OfficialAmountUSD, 1e-9)
+		assert.Nil(t, display.Items[1].OfficialAmountUSD)
+	})
+
+	t.Run("resolution tiers use a plugin duration field", func(t *testing.T) {
+		display := BuildPricingDisplay(Pricing{
+			BillingMode: billing_setting.BillingModeTieredExpr,
+			BillingExpr: `u("resolution") == "1080p" ? tier("1080p", 0.8 * ceil(u("clip_length"))) : tier("720p", ceil(u("clip_length")) * 0.4)`,
+			BillingUsageSchema: map[string]jsplugin.UsageFieldSchema{
+				"clip_length": {Type: "number", Unit: "second"},
+			},
+		}, 1)
+		require.Len(t, display.Items, 2)
+		assert.Equal(t, "resolution = 1080p", display.Items[0].Condition)
+		assert.Equal(t, "其他参数", display.Items[1].Condition)
+		for _, item := range display.Items {
+			assert.Equal(t, "second", item.Unit)
+			assert.Contains(t, item.Note, "不足一秒的部分按一秒计")
+			require.NotNil(t, item.OurAmountUSD)
+		}
+		assert.InDelta(t, 0.8, *display.Items[0].OurAmountUSD, 1e-9)
+		assert.InDelta(t, 0.4, *display.Items[1].OurAmountUSD, 1e-9)
+	})
+
+	for _, expression := range []string{
+		`tier("base", ceil(u("seconds") * 0.5))`,
+		`tier("base", ceil(u("credits")) * 0.5)`,
+		`tier("base", ceil(u("seconds")) * 0.5 + max(0, u("input_images") - 5) * 0.2)`,
+	} {
+		t.Run(expression, func(t *testing.T) {
+			display := BuildPricingDisplay(Pricing{
+				BillingMode: billing_setting.BillingModeTieredExpr,
+				BillingExpr: expression,
+			}, 1)
+			require.Len(t, display.Items, 1)
+			assert.Equal(t, "dynamic", display.Items[0].Unit)
+			assert.Nil(t, display.Items[0].OurAmountUSD)
+		})
+	}
 }
 
 func TestOfficialPriceToUSDUsesConfiguredExchangeRate(t *testing.T) {
