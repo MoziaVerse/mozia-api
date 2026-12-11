@@ -736,9 +736,10 @@ func containsUsageCall(node ast.Node) bool {
 
 func describeUsageKey(key string, perMillion bool, schema map[string]jsplugin.UsageFieldSchema) (unit string, label string) {
 	lower := strings.ToLower(strings.TrimSpace(key))
+	field, hasField := schema[key]
 	if perMillion {
 		unit = "million_tokens"
-	} else if field, ok := schema[key]; ok {
+	} else if hasField {
 		switch field.Unit {
 		case "second":
 			unit = "second"
@@ -762,6 +763,10 @@ func describeUsageKey(key string, perMillion bool, schema map[string]jsplugin.Us
 		default:
 			unit = "item"
 		}
+	}
+
+	if description := strings.TrimSpace(field.Description.Text("zh")); description != "" {
+		return unit, description
 	}
 
 	switch lower {
