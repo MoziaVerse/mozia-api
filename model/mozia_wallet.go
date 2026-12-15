@@ -12,7 +12,6 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 
-	"github.com/bytedance/gopkg/util/gopool"
 	"gorm.io/gorm"
 )
 
@@ -283,17 +282,18 @@ func updateMoziaUserQuotaCache(userId int, delta int) {
 	if delta == 0 {
 		return
 	}
-	gopool.Go(func() {
-		var err error
-		if delta > 0 {
-			err = cacheIncrUserQuota(userId, int64(delta))
-		} else {
-			err = cacheDecrUserQuota(userId, int64(-delta))
-		}
-		if err != nil {
-			common.SysLog("failed to update mozia wallet user quota cache: " + err.Error())
-		}
-	})
+	var err error
+	if delta > 0 {
+		err = cacheIncrUserQuota(userId, int64(delta))
+	} else {
+		err = cacheDecrUserQuota(userId, int64(-delta))
+	}
+	if err != nil {
+		common.SysLog("failed to update mozia wallet user quota cache: " + err.Error())
+	}
+	if delta > 0 {
+		rearmWalletQuotaReminderIfRecovered(userId)
+	}
 }
 
 // lockMoziaWalletUserTx gives every wallet mutation the same lock order:
