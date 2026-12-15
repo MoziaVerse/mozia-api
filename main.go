@@ -340,6 +340,9 @@ func main() {
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		common.SysError(common.LogText("server forced to shutdown: %v", err))
 	} else {
+		if err := controller.WaitForAccountEmails(shutdownCtx); err != nil {
+			common.SysError(common.LogText("Timed out waiting for account emails during shutdown"))
+		}
 		common.SysLog("HTTP server stopped cleanly")
 	}
 
