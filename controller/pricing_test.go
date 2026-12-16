@@ -1,9 +1,9 @@
 package controller
 
 import (
+	"math"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -255,8 +255,9 @@ func TestGetPricingProjectsRetailWithoutLeakingResellerMetadataOrMutatingCache(t
 	assert.InDelta(t, 3.0, projected["m3-ratio-model"].ModelRatio, 0.000001)
 	assert.InDelta(t, 0.006, projected["m3-price-model"].ModelPrice, 0.000001)
 	assert.InDelta(t, 3.0, projected["m3-tiered-model"].ModelRatio, 0.000001)
-	assert.True(t, strings.HasPrefix(projected["m3-tiered-model"].BillingExpr, "v1:"))
-	assert.True(t, strings.Contains(projected["m3-tiered-model"].BillingExpr, ") * 1.5|||"))
+	assert.Empty(t, projected["m3-tiered-model"].BillingExpr)
+	assert.NotContains(t, recorder.Body.String(), `header(`)
+	assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store")
 	body := recorder.Body.String()
 	for _, forbidden := range []string{`"wholesale`, `"retail_multiplier"`, `"reseller_id"`, `"customer_id"`, `"rule_id"`, `"settlement"`} {
 		assert.NotContains(t, body, forbidden)
@@ -265,4 +266,17 @@ func TestGetPricingProjectsRetailWithoutLeakingResellerMetadataOrMutatingCache(t
 	assert.Equal(t, globalBefore["m3-ratio-model"].ModelRatio, globalAfter["m3-ratio-model"].ModelRatio)
 	assert.Equal(t, globalBefore["m3-price-model"].ModelPrice, globalAfter["m3-price-model"].ModelPrice)
 	assert.Equal(t, globalBefore["m3-tiered-model"].BillingExpr, globalAfter["m3-tiered-model"].BillingExpr)
+}
+
+func TestCatalogGroupPriceIgnoresWildcardAndUnavailableGroups(t *testing.T) {
+	ratios := map[string]float64{"auto": 0, "all": 0, "a": 0.5, "b": 0.8, "c": 0.5}
+	rate, note := catalogGroupPrice([]string{"all"}, ratios)
+	assert.Equal(t, 0.5, rate)
+	assert.Contains(t, note, "a、c")
+	assert.Contains(t, note, "起价")
+	rate, note = catalogGroupPrice([]string{"b"}, ratios)
+	assert.Equal(t, 0.8, rate)
+	assert.Empty(t, note)
+	rate, _ = catalogGroupPrice([]string{"missing"}, ratios)
+	assert.True(t, math.IsInf(rate, 1))
 }

@@ -1,12 +1,17 @@
 package model
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"math"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
@@ -48,10 +53,10 @@ type lenConstraint struct {
 	value float64
 }
 
-type enumConstraint struct {
-	key     string
-	value   string
-	negated bool
+type displayPredicate struct {
+	key, label string
+	// Simple equality checks can display a compact "other resolution" else path.
+	excludesResolution bool
 }
 
 type BillingExprDiscountSummary struct {
@@ -110,7 +115,7 @@ func extractExprPricingItems(expression string, scale float64, usageSchema map[s
 		return nil
 	}
 
-	branches, ok := flattenExprBranches(node)
+	branches, ok := flattenExprBranches(node, usageSchema)
 	if !ok || len(branches) == 0 {
 		return nil
 	}
@@ -119,7 +124,12 @@ func extractExprPricingItems(expression string, scale float64, usageSchema map[s
 	for _, branch := range branches {
 		branchItems, ok := extractLeafPricingItems(branch, totalScale, perImage, usageSchema)
 		if !ok || len(branchItems) == 0 {
-			return nil
+			if len(branches) == 1 {
+				return nil
+			}
+			common.SysLog("pricing_display reason=unsupported_expression scope=tier")
+			items = append(items, PricingDisplayItem{Key: appendKeySuffix("dynamic", branch.keySuffix), Item: "此档暂时无法完整报价", Unit: "dynamic", Condition: branch.condition, Note: "该条件下的费用待确认"})
+			continue
 		}
 		items = append(items, branchItems...)
 	}
@@ -178,7 +188,7 @@ func isSinglePricingTerm(node ast.Node) bool {
 	return ok
 }
 
-func flattenExprBranches(node ast.Node) ([]exprBranch, bool) {
+func flattenExprBranches(node ast.Node, schema map[string]jsplugin.UsageFieldSchema) ([]exprBranch, bool) {
 	cond, isCond := node.(*ast.ConditionalNode)
 	if !isCond {
 		return []exprBranch{{
@@ -218,7 +228,7 @@ func flattenExprBranches(node ast.Node) ([]exprBranch, bool) {
 	}
 
 	// 3. Task usage enum/bool (`u(...)`) conditional tree.
-	if branches, ok := flattenEnumBranches(node, nil); ok {
+	if branches, ok := flattenEnumBranches(node, nil, schema); ok {
 		return branches, true
 	}
 
@@ -261,16 +271,6 @@ func parseLenCondition(node ast.Node) (pos []lenConstraint, neg []lenConstraint,
 	binary, isBinary := node.(*ast.BinaryNode)
 	if !isBinary {
 		return nil, nil, false
-	}
-	if binary.Operator == "&&" || binary.Operator == "and" {
-		p1, _, ok1 := parseLenCondition(binary.Left)
-		p2, _, ok2 := parseLenCondition(binary.Right)
-		if !ok1 || !ok2 {
-			return nil, nil, false
-		}
-		// Negation of a conjunction is a disjunction; for chained else branches we
-		// only need exact negation for single-clause conditions.
-		return append(p1, p2...), nil, true
 	}
 
 	op := binary.Operator
@@ -397,68 +397,147 @@ func formatTokenThreshold(value float64) string {
 	return strconv.FormatFloat(value, 'f', -1, 64)
 }
 
-func flattenEnumBranches(node ast.Node, inherited []enumConstraint) ([]exprBranch, bool) {
-	cond, isCond := node.(*ast.ConditionalNode)
-	if !isCond {
-		key, label := formatEnumConstraints(inherited)
-		return []exprBranch{{
-			keySuffix: key,
-			condition: label,
-			leaf:      node,
-		}}, true
+// Keep path predicates (including false edges) in source order. Never infer the
+// default tier from a user-assigned tier name, or compare differently scoped rates.
+func flattenEnumBranches(node ast.Node, path []displayPredicate, schema map[string]jsplugin.UsageFieldSchema) ([]exprBranch, bool) {
+	cond, ok := node.(*ast.ConditionalNode)
+	if !ok {
+		keys, labels := []string{}, []string{}
+		onlyOther := len(path) > 0
+		for _, p := range path {
+			keys = append(keys, p.key)
+			labels = append(labels, p.label)
+			onlyOther = onlyOther && p.excludesResolution
+		}
+		label := strings.Join(labels, " 且 ")
+		if onlyOther {
+			label = "其他分辨率"
+		}
+		sum := sha256.Sum256([]byte(strings.Join(keys, "\x00")))
+		key := fmt.Sprintf("condition-%x", sum[:12])
+		if len(path) == 1 && strings.HasPrefix(path[0].key, "resolution=") {
+			key = path[0].key
+		}
+		return []exprBranch{{keySuffix: key, condition: label, leaf: node}}, true
 	}
-	pos, neg, ok := parseEnumCondition(cond.Cond)
+	pos, neg, ok := displayCondition(cond.Cond, schema)
 	if !ok {
 		return nil, false
 	}
-	leftBranches, ok := flattenEnumBranches(cond.Exp1, append(slices.Clone(inherited), pos...))
+	left, ok := flattenEnumBranches(cond.Exp1, append(slices.Clone(path), pos), schema)
 	if !ok {
 		return nil, false
 	}
-	rightBranches, ok := flattenEnumBranches(cond.Exp2, append(slices.Clone(inherited), neg...))
+	right, ok := flattenEnumBranches(cond.Exp2, append(slices.Clone(path), neg), schema)
 	if !ok {
 		return nil, false
 	}
-	return append(leftBranches, rightBranches...), true
+	return append(left, right...), true
 }
 
-func parseEnumCondition(node ast.Node) (pos []enumConstraint, neg []enumConstraint, ok bool) {
-	binary, isBinary := node.(*ast.BinaryNode)
-	if !isBinary {
-		return nil, nil, false
-	}
-	if binary.Operator == "&&" || binary.Operator == "and" {
-		p1, _, ok1 := parseEnumCondition(binary.Left)
-		p2, _, ok2 := parseEnumCondition(binary.Right)
-		if !ok1 || !ok2 {
-			return nil, nil, false
-		}
-		return append(p1, p2...), nil, true
-	}
-	if binary.Operator != "==" && binary.Operator != "!=" {
-		return nil, nil, false
-	}
+var resolutionValue = regexp.MustCompile(`(?i)^([0-9]{2,5}p|[0-9]+(\.[0-9]+)?k|[0-9]{2,5}[x×][0-9]{2,5})$`)
 
-	key, val, isBool, matched := extractUsageComparison(binary.Left, binary.Right)
-	if !matched {
-		key, val, isBool, matched = extractUsageComparison(binary.Right, binary.Left)
+func displayCondition(node ast.Node, schema map[string]jsplugin.UsageFieldSchema) (displayPredicate, displayPredicate, bool) {
+	empty := displayPredicate{}
+	if un, ok := node.(*ast.UnaryNode); ok && (un.Operator == "!" || un.Operator == "not") {
+		pos, neg, ok := displayCondition(un.Node, schema)
+		return neg, pos, ok
 	}
-	if !matched {
-		return nil, nil, false
-	}
-	negated := binary.Operator == "!="
-	posC := enumConstraint{key: key, value: val, negated: negated}
-	var negC enumConstraint
-	if isBool {
-		flipped := "false"
-		if val == "false" {
-			flipped = "true"
+	// A direct boolean selector is equivalent to a comparison with true only
+	// when the field is known to be boolean.
+	if call, ok := node.(*ast.CallNode); ok {
+		truth := &ast.BoolNode{Value: true}
+		k, _, _, known := extractUsageComparison(call, truth)
+		if !known || (schema[k].Type != "boolean" && k != "layer_decomposition" && k != "has_audio") {
+			return empty, empty, false
 		}
-		negC = enumConstraint{key: key, value: flipped, negated: negated}
-	} else {
-		negC = enumConstraint{key: key, value: val, negated: !negated}
+		node = &ast.BinaryNode{Operator: "==", Left: call, Right: truth}
 	}
-	return []enumConstraint{posC}, []enumConstraint{negC}, true
+	bin, ok := node.(*ast.BinaryNode)
+	if !ok {
+		return empty, empty, false
+	}
+	switch bin.Operator {
+	case "&&", "and", "||", "or":
+		lp, ln, lok := displayCondition(bin.Left, schema)
+		rp, rn, rok := displayCondition(bin.Right, schema)
+		if !lok || !rok {
+			return empty, empty, false
+		}
+		op, inv := " 且 ", " 或 "
+		if bin.Operator == "||" || bin.Operator == "or" {
+			op, inv = inv, op
+		}
+		combine := func(l, r displayPredicate, join string) displayPredicate {
+			return displayPredicate{key: "(" + l.key + join + r.key + ")", label: "（" + l.label + join + r.label + "）"}
+		}
+		return combine(lp, rp, op), combine(ln, rn, inv), true
+	case "==", "!=":
+		k, v, isBool, ok := extractUsageComparison(bin.Left, bin.Right)
+		if !ok {
+			k, v, isBool, ok = extractUsageComparison(bin.Right, bin.Left)
+		}
+		if !ok {
+			return empty, empty, false
+		}
+		name := shortPricingLabel(schema[k].Description)
+		if name == "" {
+			switch k {
+			case "resolution":
+				name = "分辨率"
+			case "layer_decomposition":
+				name = "图层拆分"
+			case "has_audio":
+				name = "音频"
+			case "video_input":
+				name = "参考视频输入"
+			default:
+				logPricingField(k)
+				return empty, empty, false
+			}
+		}
+		val := shortPricingLabel(schema[k].EnumLabels[v])
+		if val == "" {
+			switch {
+			case isBool:
+				if v == "true" {
+					val = "是"
+				} else {
+					val = "否"
+				}
+			case k == "video_input" && (v == "none" || v == "video"):
+				if v == "none" {
+					val = "无参考视频"
+				} else {
+					val = "有参考视频"
+				}
+			case k == "resolution" && resolutionValue.MatchString(v):
+				val = v
+			default:
+				logPricingField(k)
+				return empty, empty, false
+			}
+		}
+		// Identity uses original case-sensitive values, not localized text.
+		id := strconv.Quote(k) + ":" + strconv.FormatBool(isBool) + ":" + strconv.Quote(v)
+		pos := displayPredicate{key: "eq:" + id, label: name + "为 " + val}
+		neg := displayPredicate{key: "ne:" + id, label: name + "不为 " + val, excludesResolution: k == "resolution" && !isBool}
+		if k == "resolution" && resolutionValue.MatchString(v) {
+			pos.key = "resolution=" + v
+		}
+		if bin.Operator == "!=" {
+			return neg, pos, true
+		}
+		return pos, neg, true
+	default:
+		pos, neg, ok := parseLenCondition(node)
+		if !ok {
+			return empty, empty, false
+		}
+		pk, pl := formatLenConstraints(pos)
+		nk, nl := formatLenConstraints(neg)
+		return displayPredicate{key: pk, label: pl}, displayPredicate{key: nk, label: nl}, true
+	}
 }
 
 func extractUsageComparison(callSide, litSide ast.Node) (key string, val string, isBool bool, ok bool) {
@@ -475,36 +554,9 @@ func extractUsageComparison(callSide, litSide ast.Node) (key string, val string,
 		return keyNode.Value, lit.Value, false, true
 	case *ast.BoolNode:
 		return keyNode.Value, strconv.FormatBool(lit.Value), true, true
-	case *ast.IntegerNode:
-		return keyNode.Value, strconv.FormatInt(int64(lit.Value), 10), false, true
 	default:
 		return "", "", false, false
 	}
-}
-
-func formatEnumConstraints(constraints []enumConstraint) (key string, label string) {
-	positives := make([]enumConstraint, 0, len(constraints))
-	for _, c := range constraints {
-		if !c.negated {
-			positives = append(positives, c)
-		}
-	}
-	if len(positives) == 0 {
-		return "default", "其他参数"
-	}
-	slices.SortFunc(positives, func(a, b enumConstraint) int {
-		if a.key != b.key {
-			return strings.Compare(a.key, b.key)
-		}
-		return strings.Compare(a.value, b.value)
-	})
-	keyParts := make([]string, 0, len(positives))
-	labelParts := make([]string, 0, len(positives))
-	for _, c := range positives {
-		keyParts = append(keyParts, strings.ToLower(strings.TrimSpace(c.key))+"="+strings.ToLower(strings.TrimSpace(c.value)))
-		labelParts = append(labelParts, fmt.Sprintf("%s = %s", c.key, c.value))
-	}
-	return strings.Join(keyParts, ","), strings.Join(labelParts, "；")
 }
 
 func extractLeafPricingItems(
@@ -520,6 +572,9 @@ func extractLeafPricingItems(
 	// Allow leaf-level multiplication like `tier("image", fixed(0.04)) * image_count`
 	// or `tier("base", ...) * 0.5`.
 	if unwrapped, mult, img, ok := unwrapOuterMultipliers(leaf); ok {
+		if img && leafPerImage {
+			return nil, false
+		}
 		leaf = unwrapped
 		leafScale *= mult
 		leafPerImage = leafPerImage || img
@@ -571,9 +626,19 @@ func extractLeafPricingItems(
 		return nil, false
 	}
 	rates := make(map[string]float64)
-	if !collectPricingTokenRates(leaf, rates) {
-		return nil, false
+	partial := false
+	var collect func(ast.Node)
+	collect = func(term ast.Node) {
+		if add, ok := term.(*ast.BinaryNode); ok && add.Operator == "+" {
+			collect(add.Left)
+			collect(add.Right)
+			return
+		}
+		if !collectPricingTokenRates(term, rates) {
+			partial = true
+		}
 	}
+	collect(leaf)
 	items := make([]PricingDisplayItem, 0, len(rates))
 	for _, dim := range tokenDimensions {
 		rate, exists := rates[dim.variable]
@@ -589,9 +654,8 @@ func extractLeafPricingItems(
 		items = append(items, pricingAmountItem(key, label, "million_tokens", branch.condition, branch.note, amount))
 		delete(rates, dim.variable)
 	}
-	if len(rates) > 0 {
-		// Reject unknown variables such as `len * 3`.
-		return nil, false
+	if len(items) > 0 && (partial || len(rates) > 0) {
+		items = append(items, partialPricingItem(branch))
 	}
 	return items, len(items) > 0
 }
@@ -601,6 +665,8 @@ type usageTerm struct {
 	unitPrice  float64
 	perMillion bool
 	roundUp    bool
+	overage    bool
+	included   float64
 }
 
 func extractUsageLeafItems(
@@ -614,23 +680,28 @@ func extractUsageLeafItems(
 	hasBaseCost := false
 	terms := make([]usageTerm, 0, 3)
 
-	var collect func(ast.Node) bool
-	collect = func(n ast.Node) bool {
+	partial := false
+	var collect func(ast.Node)
+	collect = func(n ast.Node) {
 		if binary, ok := n.(*ast.BinaryNode); ok && binary.Operator == "+" {
-			return collect(binary.Left) && collect(binary.Right)
+			collect(binary.Left)
+			collect(binary.Right)
+			return
 		}
 		if num, ok := pricingNumber(n); ok {
 			baseCost += num
 			hasBaseCost = true
-			return true
+			return
 		}
 		if term, ok := parseUsageTerm(n); ok {
 			terms = append(terms, term)
-			return true
+			return
 		}
-		return false
+		partial = true
+		return
 	}
-	if !collect(leaf) || (len(terms) == 0 && !hasBaseCost) {
+	collect(leaf)
+	if len(terms) == 0 && !hasBaseCost {
 		return nil, false
 	}
 
@@ -649,17 +720,17 @@ func extractUsageLeafItems(
 
 	// Merge duplicate usage terms only when they measure the same quantity.
 	type usageKey struct {
-		field   string
-		roundUp bool
+		field      string
+		roundUp    bool
+		overage    bool
+		included   float64
+		perMillion bool
 	}
 	merged := make([]usageTerm, 0, len(terms))
 	indexByKey := make(map[usageKey]int, len(terms))
 	for _, term := range terms {
-		key := usageKey{field: term.key, roundUp: term.roundUp}
+		key := usageKey{field: term.key, roundUp: term.roundUp, overage: term.overage, included: term.included, perMillion: term.perMillion}
 		if idx, exists := indexByKey[key]; exists {
-			if merged[idx].perMillion != term.perMillion {
-				return nil, false
-			}
 			merged[idx].unitPrice += term.unitPrice
 			continue
 		}
@@ -673,11 +744,19 @@ func extractUsageLeafItems(
 			return nil, false
 		}
 		unit, baseLabel := describeUsageKey(term.key, term.perMillion, usageSchema)
-		key := "task:usage:" + strings.ToLower(strings.TrimSpace(term.key))
+		if unit == "" || baseLabel == "" {
+			partial = true
+			continue
+		}
+		key := "task:usage:" + term.key
+		if term.perMillion {
+			key += ":million"
+		}
 		note := branch.note
 		if term.roundUp {
 			if unit != "second" {
-				return nil, false
+				partial = true
+				continue
 			}
 			key += ":round_up"
 			if note != "" {
@@ -685,11 +764,54 @@ func extractUsageLeafItems(
 			}
 			note += "不足一秒的部分按一秒计"
 		}
-		items = append(items, pricingAmountItem(
-			appendKeySuffix(key, branch.keySuffix), joinTierItemLabel(labelPrefix, baseLabel), unit, branch.condition, note, amount,
-		))
+		item := pricingAmountItem(appendKeySuffix(key, branch.keySuffix), joinTierItemLabel(labelPrefix, baseLabel), unit, branch.condition, note, amount)
+		if term.overage {
+			n := term.included
+			if term.perMillion || ((unit == "image" || unit == "item") && (math.Trunc(n) != n || n >= float64(1<<53-1) || n >= float64(math.MaxInt))) {
+				partial = true
+				continue
+			}
+			item.Key = appendKeySuffix(key+":above="+strconv.FormatFloat(n, 'f', -1, 64), branch.keySuffix)
+			if unit == "image" || unit == "item" {
+				count := int(n)
+				item.FreeCount = &count
+			} else if unit == "second" {
+				item.Note = strings.TrimSpace(item.Note + fmt.Sprintf(" 每次请求只收超过 %g 秒的部分", n))
+			} else {
+				partial = true
+				continue
+			}
+			item.Item = joinTierItemLabel(labelPrefix, strings.TrimSuffix(baseLabel, "单价")+"附加费")
+		}
+		items = append(items, item)
+	}
+	// A plugin may give two distinct quantities the same short title. For the
+	// documented image bands, preserve the distinction when both occur; a
+	// profile using just one band keeps its model-specific plugin label.
+	imageBandRows := map[string]int{}
+	for i, item := range items {
+		for _, field := range []string{"images_above_1_5k", "images_up_to_1_5k"} {
+			if item.Key == appendKeySuffix("task:usage:"+field, branch.keySuffix) {
+				imageBandRows[field] = i
+			}
+		}
+	}
+	if len(imageBandRows) == 2 {
+		lo, hi := imageBandRows["images_up_to_1_5k"], imageBandRows["images_above_1_5k"]
+		if items[lo].Item == items[hi].Item {
+			items[lo].Condition += " · 生成图规格为 1.5K 及以下"
+			items[hi].Condition += " · 生成图规格超过 1.5K"
+		}
+	}
+	if partial && len(items) > 0 {
+		items = append(items, partialPricingItem(branch))
 	}
 	return items, len(items) > 0
+}
+
+func partialPricingItem(branch exprBranch) PricingDisplayItem {
+	common.SysLog("pricing_display reason=unsupported_expression scope=addend")
+	return PricingDisplayItem{Key: appendKeySuffix("partial", branch.keySuffix), Item: "另有费用待确认", Unit: "dynamic", Condition: branch.condition, Note: "以上仅为已确认的独立费用，暂时无法完整报价"}
 }
 
 func parseUsageTerm(node ast.Node) (usageTerm, bool) {
@@ -714,35 +836,67 @@ func parseUsageMul(node ast.Node) (usageTerm, bool) {
 	if !ok || binary.Operator != "*" {
 		return usageTerm{}, false
 	}
-	if key, roundUp, ok := parseUsageOperand(binary.Left); ok {
-		if price, valid := pricingNumber(binary.Right); valid {
-			return usageTerm{key: key, unitPrice: price, roundUp: roundUp}, true
+	for _, pair := range [][2]ast.Node{{binary.Left, binary.Right}, {binary.Right, binary.Left}} {
+		price, ok := pricingNumber(pair[1])
+		if !ok {
+			continue
 		}
-	}
-	if key, roundUp, ok := parseUsageOperand(binary.Right); ok {
-		if price, valid := pricingNumber(binary.Left); valid {
-			return usageTerm{key: key, unitPrice: price, roundUp: roundUp}, true
+		term, ok := parseUsageOperand(pair[0])
+		if ok {
+			term.unitPrice = price
+			return term, true
 		}
 	}
 	return usageTerm{}, false
 }
 
-func parseUsageOperand(node ast.Node) (key string, roundUp bool, ok bool) {
-	if builtin, isBuiltin := node.(*ast.BuiltinNode); isBuiltin {
-		if builtin.Name != "ceil" || len(builtin.Arguments) != 1 {
-			return "", false, false
+func parseUsageOperand(node ast.Node) (usageTerm, bool) {
+	term := usageTerm{}
+	if builtin, ok := node.(*ast.BuiltinNode); ok {
+		switch builtin.Name {
+		case "ceil":
+			if len(builtin.Arguments) != 1 {
+				return usageTerm{}, false
+			}
+			node = builtin.Arguments[0]
+			term.roundUp = true
+		case "max":
+			if len(builtin.Arguments) != 2 {
+				return usageTerm{}, false
+			}
+			left, right := builtin.Arguments[0], builtin.Arguments[1]
+			if z, ok := pricingNumber(right); ok && z == 0 {
+				left, right = right, left
+			}
+			z, ok := pricingNumber(left)
+			if !ok || z != 0 {
+				return usageTerm{}, false
+			}
+			diff, ok := right.(*ast.BinaryNode)
+			if !ok || diff.Operator != "-" {
+				return usageTerm{}, false
+			}
+			count, ok := pricingNumber(diff.Right)
+			if !ok {
+				return usageTerm{}, false
+			}
+			term.overage = true
+			term.included = count
+			node = diff.Left
+		default:
+			return usageTerm{}, false
 		}
-		node, roundUp = builtin.Arguments[0], true
 	}
 	call, ok := node.(*ast.CallNode)
 	if !ok || call.Callee.String() != "u" || len(call.Arguments) != 1 {
-		return "", false, false
+		return usageTerm{}, false
 	}
 	str, ok := call.Arguments[0].(*ast.StringNode)
-	if !ok || strings.TrimSpace(str.Value) == "" {
-		return "", false, false
+	if !ok || str.Value == "" {
+		return usageTerm{}, false
 	}
-	return str.Value, roundUp, true
+	term.key = str.Value
+	return term, true
 }
 
 func containsUsageCall(node ast.Node) bool {
@@ -752,52 +906,71 @@ func containsUsageCall(node ast.Node) bool {
 	}) != nil
 }
 
+func shortPricingLabel(text jsplugin.LocalizedText) string {
+	label := strings.TrimSpace(text.Text("zh"))
+	if label == "" || utf8.RuneCountInString(label) > 32 || strings.ContainsAny(label, "\r\n{};；。`_<>\\") || strings.IndexFunc(label, func(r rune) bool { return unicode.Is(unicode.Han, r) }) < 0 {
+		return ""
+	}
+	return label
+}
+
+func logPricingField(field string) {
+	common.SysLog(fmt.Sprintf("pricing_display reason=plugin_metadata_missing field=%.96q", field))
+}
+
 func describeUsageKey(key string, perMillion bool, schema map[string]jsplugin.UsageFieldSchema) (unit string, label string) {
-	lower := strings.ToLower(strings.TrimSpace(key))
-	field, hasField := schema[key]
-	if perMillion {
-		unit = "million_tokens"
-	} else if hasField {
-		switch field.Unit {
-		case "second":
-			unit = "second"
-		case "count":
-			if strings.Contains(lower, "image") {
-				unit = "image"
-			} else {
-				unit = "item"
-			}
-		case "credit":
-			unit = "item"
-		default:
-			unit = "item"
-		}
-	} else {
-		switch {
-		case lower == "seconds" || lower == "duration" || strings.HasSuffix(lower, "_seconds"):
-			unit = "second"
-		case lower == "image_count" || lower == "images":
-			unit = "image"
-		default:
-			unit = "item"
-		}
-	}
-
-	if description := strings.TrimSpace(field.Description.Text("zh")); description != "" {
-		return unit, description
-	}
-
-	switch lower {
+	field := schema[key]
+	switch key {
 	case "seconds", "duration":
-		label = "视频时长"
-	case "image_count", "images":
-		label = "图片生成"
-	case "tokens":
+		unit, label = "second", "视频时长"
+	case "images", "image_count", "output_images":
+		unit, label = "image", "图片生成"
+	case "input_images":
+		unit, label = "image", "输入图片"
+	case "images_above_1_5k":
+		unit, label = "image", "图片生成单价（1.5K 以上）"
+	case "images_up_to_1_5k":
+		unit, label = "image", "图片生成单价（1.5K 及以下）"
+	case "tokens", "total_tokens":
 		label = "任务 Token"
+	case "completion_tokens":
+		label = "输出 Token"
 	case "units", "credits":
-		label = "资源点"
-	default:
-		label = key
+		unit, label = "item", "资源点"
+	}
+	if descr := shortPricingLabel(field.Description); descr != "" {
+		label = descr
+	}
+	switch field.Unit {
+	case "second":
+		unit = "second"
+		if label == "" {
+			label = "计费时长"
+		}
+	case "count":
+		if field.UnitLabel.Text("zh") == "张" || field.UnitLabel["en"] == "image" {
+			unit = "image"
+		} else if unit != "image" {
+			unit = "item"
+		}
+	case "credit":
+		unit = "item"
+	case "token":
+		if !perMillion {
+			logPricingField(key)
+			return "", ""
+		}
+	}
+	if perMillion {
+		if field.Unit != "token" && (field.Unit != "" || (key != "tokens" && key != "completion_tokens" && key != "total_tokens")) {
+			logPricingField(key)
+			return "", ""
+		}
+		unit = "million_tokens"
+	}
+	if label == "" || unit == "" {
+		logPricingField(key)
+		return "", ""
 	}
 	return unit, label
 }
@@ -822,7 +995,7 @@ func formatTierLabelPrefix(tierName string, keySuffix string) string {
 	case "base":
 		return ""
 	default:
-		return strings.TrimSpace(tierName)
+		return ""
 	}
 }
 

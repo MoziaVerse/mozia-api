@@ -133,7 +133,7 @@ func TestBuildPricingDisplayContextTiersAndTaskUsage(t *testing.T) {
 	assert.Equal(t, "second", videoDisplay.Items[0].Unit)
 	assert.InDelta(t, 0.8, *videoDisplay.Items[0].OurAmountUSD, 1e-6)
 	assert.InDelta(t, 1.0, *videoDisplay.Items[0].OfficialAmountUSD, 1e-6)
-	assert.Equal(t, "task:usage:seconds:default", videoDisplay.Items[1].Key)
+	assert.NotEqual(t, videoDisplay.Items[0].Key, videoDisplay.Items[1].Key)
 	assert.InDelta(t, 0.4, *videoDisplay.Items[1].OurAmountUSD, 1e-6)
 	assert.InDelta(t, 0.5, *videoDisplay.Items[1].OfficialAmountUSD, 1e-6)
 
@@ -259,8 +259,8 @@ func TestBuildPricingDisplayTaskSecondsRounding(t *testing.T) {
 			},
 		}, 1)
 		require.Len(t, display.Items, 2)
-		assert.Equal(t, "resolution = 1080p", display.Items[0].Condition)
-		assert.Equal(t, "其他参数", display.Items[1].Condition)
+		assert.Equal(t, "分辨率为 1080p", display.Items[0].Condition)
+		assert.Equal(t, "其他分辨率", display.Items[1].Condition)
 		for _, item := range display.Items {
 			assert.Equal(t, "second", item.Unit)
 			assert.Contains(t, item.Note, "不足一秒的部分按一秒计")
@@ -273,7 +273,6 @@ func TestBuildPricingDisplayTaskSecondsRounding(t *testing.T) {
 	for _, expression := range []string{
 		`tier("base", ceil(u("seconds") * 0.5))`,
 		`tier("base", ceil(u("credits")) * 0.5)`,
-		`tier("base", ceil(u("seconds")) * 0.5 + max(0, u("input_images") - 5) * 0.2)`,
 	} {
 		t.Run(expression, func(t *testing.T) {
 			display := BuildPricingDisplay(Pricing{

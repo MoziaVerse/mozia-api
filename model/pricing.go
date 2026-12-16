@@ -72,7 +72,18 @@ type Pricing struct {
 	DisplayPricing          *PricingDisplay                        `json:"display_pricing,omitempty"`
 	Performance             *PricingPerformance                    `json:"performance,omitempty"`
 	customerPriceMultiplier float64
+	unprojectedExpr         string // original base expression before reseller rate projection; retains currency
+	taskPricing             bool
+	missingRatio            bool
+	exprModelName           string
 	customExprCurrency      string
+}
+
+func (p Pricing) displayExprModel() string {
+	if p.exprModelName != "" {
+		return p.exprModelName
+	}
+	return p.ModelName
 }
 
 // PricingPerformance contains aggregate public metrics, without request counts
@@ -425,7 +436,8 @@ func updatePricing() {
 			pricing.ModelPrice = modelPrice
 			pricing.QuotaType = 1
 		} else {
-			modelRatio, _, _ := ratio_setting.GetModelRatio(model)
+			modelRatio, valid, _ := ratio_setting.GetModelRatio(model)
+			pricing.missingRatio = !valid
 			pricing.ModelRatio = modelRatio
 			pricing.CompletionRatio = ratio_setting.GetCompletionRatio(model)
 			pricing.QuotaType = 0
@@ -448,13 +460,14 @@ func updatePricing() {
 			pricing.AudioCompletionRatio = &audioCompletionRatio
 		}
 		if billingMode := billing_setting.GetBillingMode(model); billingMode == "tiered_expr" {
+			pricing.BillingMode = billingMode
 			if expr, ok := billing_setting.GetBillingExpr(model); ok && strings.TrimSpace(expr) != "" {
-				pricing.BillingMode = billingMode
 				pricing.BillingExpr = expr
 			}
 		} else if target, resolved := ResolveTaskModelAlias(pluginGeneration, model); resolved && target.Declared != "" {
 			if tailMode := billing_setting.GetBillingMode(target.Declared); tailMode == "tiered_expr" {
 				if expr, ok := billing_setting.GetBillingExpr(target.Declared); ok && strings.TrimSpace(expr) != "" {
+					pricing.exprModelName = target.Declared
 					pricing.BillingMode = tailMode
 					pricing.BillingExpr = expr
 				}
@@ -469,6 +482,12 @@ func updatePricing() {
 			}
 		}
 		if ok && plugin != nil {
+			pricing.taskPricing = !plugin.Meta.RelaysModel(usageModel) && !ordinaryChannelModels[model]
+			if usageModel != model {
+				if expr, overridden, found := billing_setting.ResolveTaskBillingExpr(plugin.Meta.Key, model, usageModel); found && overridden {
+					pricing.BillingMode, pricing.BillingExpr, pricing.exprModelName = billing_setting.BillingModeTieredExpr, expr, model
+				}
+			}
 			usageSchema, usageExamples := plugin.Meta.UsageForModel(usageModel)
 			pricing.BillingUsageSchema = jsplugin.CloneUsageSchema(usageSchema)
 			pricing.BillingUsageExamples = jsplugin.CloneUsageExamples(usageExamples)
