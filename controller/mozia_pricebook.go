@@ -170,6 +170,15 @@ func DeleteMoziaPriceBookItem(c *gin.Context) {
 }
 
 func GetMoziaUserPriceBookBindings(c *gin.Context) {
+	if c.Query("view") == "options" {
+		options, err := model.ListMoziaBindingOptions()
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		common.ApiSuccess(c, options)
+		return
+	}
 	bindings, err := model.ListMoziaUserPriceBookBindings()
 	if err != nil {
 		common.ApiError(c, err)

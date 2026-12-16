@@ -10,7 +10,6 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
@@ -32,11 +31,11 @@ func attachPricingDisplay(pricing []model.Pricing, groupRatio map[string]float64
 			baseGroupRatio = 1
 		}
 		resolved := model.ResolveMoziaCustomerPricing(userId, result[i].ModelName, result[i].ModelName, isResellerCustomer)
-		result[i].DisplayPricing = model.BuildPricingDisplayWithResolved(result[i], baseGroupRatio, resolved)
-		if resolved.Mode == model.MoziaPriceBookItemModeCustomExpr && resolved.CustomExpr != "" && !isResellerCustomer {
-			result[i].BillingMode = billing_setting.BillingModeTieredExpr
-			result[i].BillingExpr = resolved.CustomExpr
+		if isResellerCustomer {
+			result[i].DisplayPricing = model.BuildPricingDisplay(result[i], baseGroupRatio)
+			continue
 		}
+		result[i].DisplayPricing = result[i].CustomerPricingDisplay(groupRatio, baseGroupRatio, resolved)
 	}
 	return result
 }
@@ -143,6 +142,7 @@ func GetPricing(c *gin.Context) {
 		}
 	}
 
+	c.Header("Cache-Control", "private, no-store")
 	c.JSON(200, gin.H{
 		"success":            true,
 		"data":               pricing,

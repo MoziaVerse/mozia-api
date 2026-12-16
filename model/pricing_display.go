@@ -41,6 +41,43 @@ type PricingOfficialDiscount struct {
 	BaseMax  string `json:"base_max"`
 }
 
+func (pricing *Pricing) ApplyCustomerPricing(groups map[string]float64, resolved MoziaResolvedCustomerPricing) float64 {
+	factor := resolved.OfficialFactor * platformExprBaseUnitScale(*pricing)
+	if resolved.Mode == MoziaPriceBookItemModeCustomExpr && resolved.CustomExpr != "" {
+		factor, _ = billing_setting.CurrencyToBaseUnitScale(resolved.CustomCurrency)
+		if factor <= 0 {
+			factor = 1
+		}
+		pricing.BillingMode = billing_setting.BillingModeTieredExpr
+		pricing.BillingExpr = resolved.CustomExpr
+		pricing.BillingPluginVariants = nil
+		if resolved.HasOverride && resolved.OverrideDiscount > 0 {
+			base, scale, err := ActivePriceBookBaseline(pricing.ModelName, false, nil)
+			if err == nil && base != "" {
+				offerFactor := scale * resolved.OverrideDiscount
+				contract := extractExprPricingItems(resolved.CustomExpr, factor, pricing.BillingUsageSchema)
+				offer := extractExprPricingItems(base, offerFactor, pricing.BillingUsageSchema)
+				if len(contract) == 1 && len(offer) == 1 && contract[0].Key == offer[0].Key &&
+					(contract[0].Key == "task:request" || contract[0].Key == "task:image") &&
+					contract[0].OurAmountUSD != nil && offer[0].OurAmountUSD != nil {
+					if *offer[0].OurAmountUSD < *contract[0].OurAmountUSD {
+						pricing.BillingExpr, factor = base, offerFactor
+					}
+				} else {
+					pricing.CompareWholeRequest = true
+				}
+			}
+		}
+	}
+	if factor != 1 && len(groups) > 0 {
+		pricing.GroupRatio = make(map[string]float64, len(groups))
+		for group, ratio := range groups {
+			pricing.GroupRatio[group] = ratio * factor
+		}
+	}
+	return factor
+}
+
 func platformExprBaseUnitScale(pricing Pricing) float64 {
 	if pricing.BillingMode == billing_setting.BillingModeTieredExpr && strings.TrimSpace(pricing.BillingExpr) != "" {
 		return billing_setting.GetExprBaseUnitScaleForModel(pricing.ModelName, pricing.BillingExpr)
@@ -84,17 +121,18 @@ func BuildPricingDisplay(pricing Pricing, customerRatio float64) *PricingDisplay
 }
 
 func BuildPricingDisplayWithResolved(pricing Pricing, baseGroupRatio float64, resolved MoziaResolvedCustomerPricing) *PricingDisplay {
+	return pricing.CustomerPricingDisplay(nil, baseGroupRatio, resolved)
+}
+
+func (pricing *Pricing) CustomerPricingDisplay(groups map[string]float64, baseGroupRatio float64, resolved MoziaResolvedCustomerPricing) *PricingDisplay {
 	if baseGroupRatio < 0 {
 		baseGroupRatio = 0
 	}
+	factor := pricing.ApplyCustomerPricing(groups, resolved)
 	if resolved.Mode != MoziaPriceBookItemModeCustomExpr || strings.TrimSpace(resolved.CustomExpr) == "" {
-		return BuildPricingDisplay(pricing, baseGroupRatio*resolved.OfficialFactor)
+		return BuildPricingDisplay(*pricing, baseGroupRatio*resolved.OfficialFactor)
 	}
-	customScale, ok := billing_setting.CurrencyToBaseUnitScale(resolved.CustomCurrency)
-	if !ok || customScale <= 0 {
-		customScale = 1.0
-	}
-	items := extractExprPricingItems(resolved.CustomExpr, customScale*baseGroupRatio, pricing.BillingUsageSchema)
+	items := extractExprPricingItems(pricing.BillingExpr, factor*baseGroupRatio, pricing.BillingUsageSchema)
 	if len(items) == 0 {
 		items = []PricingDisplayItem{{
 			Key: "dynamic", Item: "动态计费", Unit: "dynamic",
@@ -105,17 +143,10 @@ func BuildPricingDisplayWithResolved(pricing Pricing, baseGroupRatio float64, re
 		Version: PricingDisplayVersion,
 		Items:   items,
 	}
-	attachOfficialPricing(display, pricing)
-	if resolved.HasOverride && resolved.OverrideDiscount > 0 {
-		for i := range display.Items {
-			item := &display.Items[i]
-			if item.OurAmountUSD == nil || item.OfficialAmountUSD == nil {
-				continue
-			}
-			overridePrice := *item.OfficialAmountUSD * resolved.OverrideDiscount * baseGroupRatio
-			if overridePrice < *item.OurAmountUSD {
-				item.OurAmountUSD = &overridePrice
-			}
+	attachOfficialPricing(display, *pricing)
+	if pricing.CompareWholeRequest {
+		for index := range display.Items {
+			display.Items[index].Note = strings.TrimSpace(display.Items[index].Note + " 展示合同价，结算时按整笔请求与用户优惠价取低")
 		}
 	}
 	return display

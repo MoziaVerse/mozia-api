@@ -213,6 +213,29 @@ func TestMoziaPriceBookFoundationMigrationSingleTrackAndMinOverride(t *testing.T
 	assert.InDelta(t, 21.9*0.9, *projected[0].DisplayPricing.Items[0].OurAmountUSD, 1e-6)
 }
 
+func TestCustomerCatalogChoosesOneWholeQuote(t *testing.T) {
+	setupMoziaPriceBookControllerTest(t)
+	operation_setting.USDExchangeRate = 7.3
+	const official = `tier("official", fixed(0.02))`
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"billing_setting.billing_mode": `{"flat":"tiered_expr","tokens":"tiered_expr"}`,
+		"billing_setting.billing_expr": `{"flat":"tier(\"official\", fixed(0.02))","tokens":"tier(\"official\", p * 10 + c * 2)"}`,
+	}))
+	groups := map[string]float64{"default": 1, "free": 0}
+	resolved := model.MoziaResolvedCustomerPricing{Mode: model.MoziaPriceBookItemModeCustomExpr, CustomExpr: `tier("contract", fixed(0.016))`, CustomCurrency: "USD", HasOverride: true, OverrideDiscount: 0.5}
+	flat := model.Pricing{ModelName: "flat"}
+	flat.ApplyCustomerPricing(groups, resolved)
+	assert.Equal(t, official, flat.BillingExpr)
+	assert.Equal(t, 0.5, flat.GroupRatio["default"])
+	assert.Zero(t, flat.GroupRatio["free"])
+	assert.Equal(t, 1.0, groups["default"])
+	resolved.CustomExpr = `tier("contract", p * 2 + c * 8)`
+	tokens := model.Pricing{ModelName: "tokens"}
+	tokens.ApplyCustomerPricing(groups, resolved)
+	assert.True(t, tokens.CompareWholeRequest)
+	assert.Equal(t, resolved.CustomExpr, tokens.BillingExpr)
+}
+
 func TestMoziaPriceBookControllerCRUDAndScenarioPackCompatAlias(t *testing.T) {
 	db := setupMoziaPriceBookControllerTest(t)
 	require.NoError(t, db.Create(&model.User{Id: 396, Username: "customer396", Group: "default", Status: common.UserStatusEnabled, AffCode: "U396"}).Error)
@@ -228,6 +251,13 @@ func TestMoziaPriceBookControllerCRUDAndScenarioPackCompatAlias(t *testing.T) {
 	require.Len(t, listResp.Data, 1)
 	defaultBookID := listResp.Data[0].Id
 	assert.True(t, listResp.Data[0].IsDefault)
+	options := performJSONRequest(t, http.MethodGet, "/api/mozia/price-books/bindings?view=options", nil, nil, GetMoziaUserPriceBookBindings)
+	var choices struct {
+		Data []map[string]any `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(options.Body.Bytes(), &choices))
+	require.Len(t, choices.Data, 1)
+	assert.Equal(t, map[string]any{"id": float64(defaultBookID), "name": listResp.Data[0].Name, "code": listResp.Data[0].Code, "is_default": true}, choices.Data[0])
 
 	// Default price book cannot be deleted.
 	delDefault := performJSONRequest(t, http.MethodDelete, "/api/mozia/price-books/1", gin.Params{{Key: "id", Value: strconv.FormatInt(defaultBookID, 10)}}, nil, DeleteMoziaPriceBook)
