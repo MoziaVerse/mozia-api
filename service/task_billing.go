@@ -132,7 +132,8 @@ func taskAdjustFunding(task *model.Task, delta int) error {
 		return nil
 	}
 	if taskIsSubscription(task) {
-		return model.PostConsumeUserSubscriptionDelta(task.PrivateData.SubscriptionId, int64(delta))
+		_, err := model.SettleUserSubscriptionDelta(task.PrivateData.SubscriptionId, int64(delta))
+		return err
 	}
 	if task.PrivateData.WalletReservationRequestId != "" {
 		actualQuota := task.Quota + delta
