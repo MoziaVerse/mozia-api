@@ -54,6 +54,7 @@ const imageChannel: Channel = {
   key: '',
   status: 1,
   name: 'prod',
+  deployment_type: 'unknown',
   created_time: 0,
   test_time: 0,
   response_time: 0,
