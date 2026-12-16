@@ -156,12 +156,12 @@ func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 			return err
 		}
 
-		// 发送额度通知（订阅计费使用订阅剩余额度）
+		// 发送额度通知（订阅计费使用订阅剩余额度；自带资金令牌不触发钱包低余额提醒）
 		if customerActualQuota != 0 {
 			if relayInfo.BillingSource == BillingSourceSubscription {
 				checkAndSendSubscriptionQuotaNotify(relayInfo)
-			} else {
-				checkAndSendQuotaNotify(relayInfo, customerActualQuota-preConsumed, preConsumed)
+			} else if relayInfo.BillingSource != BillingSourceToken {
+				checkAndSendQuotaNotify(relayInfo)
 			}
 		}
 		return nil
