@@ -59,13 +59,18 @@ func NewStreamScanner(reader io.Reader, maxBytes ...int) *bufio.Scanner {
 	return scanner
 }
 
-func copyCodexSSEHeaders(c *gin.Context, resp *http.Response) {
+func copyUpstreamSSEHeaders(c *gin.Context, resp *http.Response) {
 	if c == nil || c.Writer == nil || resp == nil {
 		return
 	}
-	// codex
-	for _, name := range []string{"X-Reasoning-Included", "X-Codex-Turn-State"} {
-		values := resp.Header.Values(name)
+	for name, values := range resp.Header {
+		lower := strings.ToLower(name)
+		if lower != "x-reasoning-included" &&
+			lower != "x-codex-turn-state" &&
+			!strings.HasPrefix(lower, "msh-usage-") &&
+			!strings.HasPrefix(lower, "x-msh-usage-") {
+			continue
+		}
 		if !service.ShouldCopyUpstreamHeader(c, name, values) {
 			continue
 		}
@@ -257,7 +262,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	defer cleanup()
 
 	scanner.Split(bufio.ScanLines)
-	copyCodexSSEHeaders(c, resp)
+	copyUpstreamSSEHeaders(c, resp)
 	SetEventStreamHeaders(c)
 
 	ctx = context.WithValue(ctx, "stop_chan", stopChan)
