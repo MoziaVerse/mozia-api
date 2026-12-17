@@ -81,6 +81,21 @@ export async function createMoziaPriceBook(
   return unwrapResponse(response.data)
 }
 
+export async function cloneMoziaPriceBook(
+  sourceId: number,
+  payload: MoziaPriceBookPayload
+): Promise<MoziaPriceBook> {
+  const response = await api.post<ApiEnvelope<MoziaPriceBook>>(
+    `${PRICE_BOOKS_ENDPOINT}/${sourceId}/clone`,
+    payload,
+    {
+      skipBusinessError: true,
+      skipErrorHandler: true,
+    }
+  )
+  return unwrapResponse(response.data)
+}
+
 export async function updateMoziaPriceBook(
   id: number,
   payload: MoziaPriceBookPayload
@@ -124,12 +139,16 @@ export async function saveMoziaPriceBookItem(
 
 export async function deleteMoziaPriceBookItem(
   priceBookId: number,
-  modelName: string
+  modelName: string,
+  groupName = ''
 ): Promise<{ deleted: boolean }> {
   const response = await api.delete<ApiEnvelope<{ deleted: boolean }>>(
     `${PRICE_BOOKS_ENDPOINT}/${priceBookId}/items`,
     {
-      params: { model_name: modelName },
+      params: {
+        group_name: groupName,
+        model_name: modelName,
+      },
       skipBusinessError: true,
       skipErrorHandler: true,
     }
@@ -212,12 +231,16 @@ export async function saveMoziaUserPriceOverride(
 }
 
 export async function deleteMoziaUserPriceOverride(
-  override: Pick<MoziaUserPriceOverride, 'user_id' | 'model_name' | 'source'>
+  override: Pick<
+    MoziaUserPriceOverride,
+    'user_id' | 'group_name' | 'model_name' | 'source'
+  >
 ): Promise<null> {
   const response = await api.delete<ApiEnvelope<null>>(
     `${USER_PRICE_OVERRIDES_ENDPOINT}/${override.user_id}`,
     {
       params: {
+        group_name: override.group_name ?? '',
         model_name: override.model_name,
         source: override.source,
       },
@@ -281,6 +304,15 @@ export async function previewMoziaBillingExpression(payload: {
     }
   )
   return unwrapResponse(response.data)
+}
+
+export async function getMoziaGroups(): Promise<string[]> {
+  const response = await api.get<ApiEnvelope<string[]>>('/api/group/', {
+    skipBusinessError: true,
+    skipErrorHandler: true,
+  })
+  const data = unwrapResponse(response.data)
+  return Array.isArray(data) ? data : []
 }
 
 export async function getMoziaPublicModelCatalog(): Promise<PricingModel[]> {

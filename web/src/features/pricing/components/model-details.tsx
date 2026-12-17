@@ -68,6 +68,15 @@ import type { ParsedTaskTier, ParsedTier } from '../lib/billing-expr'
 import { formatBillingCondition } from '../lib/billing-expression/condition-display'
 import { getTierCachePricingMode } from '../lib/cache-pricing'
 import {
+  formatRatioMultiplier,
+  getEffectiveCustomerDiscountFactor,
+  getEffectiveCustomerDiscountSource,
+  getOriginalDisplayGroupRatio,
+  hasCustomerDiscount,
+  hasVaryingGroupDiscounts,
+  isDiscountFactor,
+} from '../lib/discount'
+import {
   formatTaskUsageUnitPrice,
   getDynamicPriceEntries,
   getDynamicPriceUnitLabelKey,
@@ -79,7 +88,14 @@ import {
   type DynamicPriceEntry,
 } from '../lib/dynamic-price'
 import { parseTags } from '../lib/filters'
-import { getAvailableGroups, isTokenBasedModel } from '../lib/model-helpers'
+import {
+  getAvailableGroups,
+  getConfiguredGroupRatio,
+  getDisplayGroupRatio,
+  getEffectiveDisplayGroup,
+  isTokenBasedModel,
+  withGroupBillingOverride,
+} from '../lib/model-helpers'
 import {
   withBasePricing,
   withOrdinaryPricing,
@@ -105,6 +121,7 @@ import type {
   PricingModel,
   TokenUnit,
 } from '../types'
+import { CustomerDiscountBadge } from './customer-discount-badge'
 import { DynamicPricingBreakdown } from './dynamic-pricing-breakdown'
 import { ModelBillingModeBadge } from './model-billing-mode-badge'
 import { ModelDetailsApi } from './model-details-api'
@@ -632,7 +649,7 @@ function ModelBackendDetailsSection(props: { model: PricingModel }) {
 // Model header (always visible above the detail sections)
 // ----------------------------------------------------------------------------
 
-function ModelHeader(props: { model: PricingModel }) {
+function ModelHeader(props: { model: PricingModel; selectedGroup?: string }) {
   const { t } = useTranslation()
   const model = props.model
   const modelIconKey = model.icon || model.vendor_icon
@@ -661,6 +678,10 @@ function ModelHeader(props: { model: PricingModel }) {
         )}
         <span className='text-muted-foreground/30'>·</span>
         <ModelBillingModeBadge model={model} />
+        <CustomerDiscountBadge
+          model={model}
+          selectedGroup={props.selectedGroup}
+        />
       </div>
       {description && (
         <p className='text-muted-foreground mt-2 text-sm leading-relaxed'>
@@ -677,40 +698,107 @@ function ModelHeader(props: { model: PricingModel }) {
 
 function PriceSection(props: {
   model: PricingModel
+  selectedGroup?: string
   priceRate: number
   usdExchangeRate: number
   tokenUnit: TokenUnit
   showRechargePrice: boolean
 }) {
   const { t, i18n } = useTranslation()
-  const isTokenBased = isTokenBasedModel(props.model)
+  const effectiveGroup = getEffectiveDisplayGroup(
+    props.model,
+    props.selectedGroup
+  )
+  const displayModel = useMemo(
+    () => withGroupBillingOverride(props.model, effectiveGroup),
+    [props.model, effectiveGroup]
+  )
+  const isTokenBased = isTokenBasedModel(displayModel)
   const tokenUnitLabel = props.tokenUnit === 'K' ? '1K' : '1M'
   const baseGroupKey = '_base'
-  const baseGroupRatioMap = { [baseGroupKey]: 1 }
+  const effectiveRatio = getDisplayGroupRatio(props.model, props.selectedGroup)
+  const discounted = hasCustomerDiscount(props.model, props.selectedGroup)
+  const discountSource = getEffectiveCustomerDiscountSource(
+    props.model,
+    props.selectedGroup
+  )
+  const originalRatio = getOriginalDisplayGroupRatio(
+    props.model,
+    props.selectedGroup
+  )
+  const effectiveGroupRatioMap = { [baseGroupKey]: effectiveRatio }
+  const originalGroupRatioMap =
+    originalRatio != null ? { [baseGroupKey]: originalRatio } : null
+  const hasPersonalizedPrice = discounted || discountSource === 'custom_expr'
+  const showActiveGroupBadge =
+    Boolean(effectiveGroup) && hasVaryingGroupDiscounts(props.model)
+  const sectionHeading = (
+    <div className='mb-3 flex flex-wrap items-center gap-2'>
+      <h2 className='text-muted-foreground text-xs font-semibold tracking-wider uppercase'>
+        {hasPersonalizedPrice ? t('Your Price') : t('Base Price')}
+      </h2>
+      {showActiveGroupBadge && effectiveGroup ? (
+        <GroupBadge group={effectiveGroup} size='sm' />
+      ) : null}
+      <CustomerDiscountBadge model={props.model} group={effectiveGroup} />
+    </div>
+  )
   const currency = useSystemConfigStore((state) => state.config.currency)
-  const billingTime = useBillingTime(props.model.billing_expr)
+  const billingTime = useBillingTime(displayModel.billing_expr)
   const dynamicSummary = useMemo(
     () =>
-      getDynamicPricingSummary(props.model, {
+      getDynamicPricingSummary(displayModel, {
         now: billingTime === undefined ? undefined : new Date(billingTime),
         tokenUnit: props.tokenUnit,
         showRechargePrice: props.showRechargePrice,
         priceRate: props.priceRate,
         usdExchangeRate: props.usdExchangeRate,
-        groupRatioMultiplier: 1,
+        groupRatioMultiplier: effectiveRatio,
       }),
     // Currency is read indirectly by the price formatter.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
-      props.model,
+      displayModel,
       props.tokenUnit,
       props.showRechargePrice,
       props.priceRate,
       props.usdExchangeRate,
+      effectiveRatio,
       billingTime,
       currency,
     ]
   )
+  const originalDynamicByKey = useMemo(() => {
+    if (originalRatio == null) return null
+    const originalSummary = getDynamicPricingSummary(displayModel, {
+      now: billingTime === undefined ? undefined : new Date(billingTime),
+      tokenUnit: props.tokenUnit,
+      showRechargePrice: props.showRechargePrice,
+      priceRate: props.priceRate,
+      usdExchangeRate: props.usdExchangeRate,
+      groupRatioMultiplier: originalRatio,
+    })
+    if (!originalSummary) return null
+    const map = new Map<string, string>()
+    for (const entry of [
+      ...originalSummary.primaryEntries,
+      ...originalSummary.secondaryEntries,
+    ]) {
+      map.set(entry.key, entry.formattedRange ?? entry.formatted)
+    }
+    return map
+    // Currency is read indirectly by the price formatter.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    displayModel,
+    props.tokenUnit,
+    props.showRechargePrice,
+    props.priceRate,
+    props.usdExchangeRate,
+    originalRatio,
+    billingTime,
+    currency,
+  ])
 
   const primaryPriceTypes: { label: string; type: PriceType }[] = [
     { label: t('Input'), type: 'input' },
@@ -782,7 +870,7 @@ function PriceSection(props: {
 
     return (
       <section>
-        <SectionTitle>{t('Base Price')}</SectionTitle>
+        {sectionHeading}
         {dynamicSummary.providerCount && (
           <p className='text-muted-foreground mb-2 text-xs'>
             {t('{{count}} providers', { count: dynamicSummary.providerCount })}
@@ -809,6 +897,7 @@ function PriceSection(props: {
                 i18n.language,
                 unitLabelKey ? t(unitLabelKey) : tokenUnitLabel
               )
+              const originalFormatted = originalDynamicByKey?.get(entry.key)
               return (
                 <div
                   key={entry.key}
@@ -817,11 +906,18 @@ function PriceSection(props: {
                   <div className='text-muted-foreground text-xs'>
                     <DynamicPriceEntryLabel entry={entry} />
                   </div>
-                  <div className='text-foreground mt-1 font-mono text-base font-semibold tabular-nums'>
-                    {entry.formattedRange ?? entry.formatted}
-                    <span className='text-muted-foreground/40 ml-1 text-xs font-normal'>
-                      / {unitLabel}
+                  <div className='text-foreground mt-1 flex flex-wrap items-baseline gap-x-2 font-mono text-base font-semibold tabular-nums'>
+                    <span>
+                      {entry.formattedRange ?? entry.formatted}
+                      <span className='text-muted-foreground/40 ml-1 text-xs font-normal'>
+                        / {unitLabel}
+                      </span>
                     </span>
+                    {discounted && originalFormatted && (
+                      <span className='text-muted-foreground/60 text-xs font-normal line-through'>
+                        {originalFormatted}
+                      </span>
+                    )}
                   </div>
                 </div>
               )
@@ -844,6 +940,7 @@ function PriceSection(props: {
                   i18n.language,
                   unitLabelKey ? t(unitLabelKey) : tokenUnitLabel
                 )
+                const originalFormatted = originalDynamicByKey?.get(entry.key)
                 return (
                   <div
                     key={entry.key}
@@ -852,11 +949,18 @@ function PriceSection(props: {
                     <span className='text-muted-foreground/70 text-sm'>
                       <DynamicPriceEntryLabel entry={entry} />
                     </span>
-                    <span className='text-muted-foreground font-mono text-sm tabular-nums'>
-                      {entry.formattedRange ?? entry.formatted}
-                      <span className='text-muted-foreground/40 ml-1 text-xs font-normal'>
-                        / {unitLabel}
+                    <span className='text-muted-foreground flex flex-wrap items-baseline justify-end gap-x-2 font-mono text-sm tabular-nums'>
+                      <span>
+                        {entry.formattedRange ?? entry.formatted}
+                        <span className='text-muted-foreground/40 ml-1 text-xs font-normal'>
+                          / {unitLabel}
+                        </span>
                       </span>
+                      {discounted && originalFormatted && (
+                        <span className='text-muted-foreground/50 text-xs line-through'>
+                          {originalFormatted}
+                        </span>
+                      )}
                     </span>
                   </div>
                 )
@@ -868,11 +972,11 @@ function PriceSection(props: {
     )
   }
 
-  if (isUnconfiguredTaskUsageModel(props.model)) {
+  if (isUnconfiguredTaskUsageModel(displayModel)) {
     return (
       <section>
-        <SectionTitle>{t('Base Price')}</SectionTitle>
-        <UnconfiguredTaskPricingNotice model={props.model} />
+        {sectionHeading}
+        <UnconfiguredTaskPricingNotice model={displayModel} />
       </section>
     )
   }
@@ -880,19 +984,33 @@ function PriceSection(props: {
   if (!isTokenBased) {
     return (
       <section>
-        <SectionTitle>{t('Base Price')}</SectionTitle>
-        <div className='flex items-baseline justify-between'>
+        {sectionHeading}
+        <div className='flex items-baseline justify-between gap-3'>
           <span className='text-muted-foreground text-sm'>
             {t('Per request')}
           </span>
-          <span className='text-foreground font-mono text-sm font-semibold tabular-nums'>
-            {formatFixedPrice(
-              props.model,
-              baseGroupKey,
-              props.showRechargePrice,
-              props.priceRate,
-              props.usdExchangeRate,
-              baseGroupRatioMap
+          <span className='text-foreground flex flex-wrap items-baseline justify-end gap-x-2 font-mono text-sm font-semibold tabular-nums'>
+            <span>
+              {formatFixedPrice(
+                displayModel,
+                baseGroupKey,
+                props.showRechargePrice,
+                props.priceRate,
+                props.usdExchangeRate,
+                effectiveGroupRatioMap
+              )}
+            </span>
+            {discounted && originalGroupRatioMap && (
+              <span className='text-muted-foreground/60 text-xs font-normal line-through'>
+                {formatFixedPrice(
+                  displayModel,
+                  baseGroupKey,
+                  props.showRechargePrice,
+                  props.priceRate,
+                  props.usdExchangeRate,
+                  originalGroupRatioMap
+                )}
+              </span>
             )}
           </span>
         </div>
@@ -902,26 +1020,42 @@ function PriceSection(props: {
 
   const secondaryItems = secondaryPriceTypes.filter((p) => p.available)
   const renderPrice = (type: PriceType) => (
-    <>
-      {formatGroupPrice(
-        props.model,
-        baseGroupKey,
-        type,
-        props.tokenUnit,
-        props.showRechargePrice,
-        props.priceRate,
-        props.usdExchangeRate,
-        baseGroupRatioMap
-      )}
-      <span className='text-muted-foreground/40 ml-1 text-xs font-normal'>
-        / {tokenUnitLabel}
+    <span className='inline-flex flex-wrap items-baseline gap-x-2'>
+      <span>
+        {formatGroupPrice(
+          displayModel,
+          baseGroupKey,
+          type,
+          props.tokenUnit,
+          props.showRechargePrice,
+          props.priceRate,
+          props.usdExchangeRate,
+          effectiveGroupRatioMap
+        )}
+        <span className='text-muted-foreground/40 ml-1 text-xs font-normal'>
+          / {tokenUnitLabel}
+        </span>
       </span>
-    </>
+      {discounted && originalGroupRatioMap && (
+        <span className='text-muted-foreground/60 text-xs font-normal line-through'>
+          {formatGroupPrice(
+            displayModel,
+            baseGroupKey,
+            type,
+            props.tokenUnit,
+            props.showRechargePrice,
+            props.priceRate,
+            props.usdExchangeRate,
+            originalGroupRatioMap
+          )}
+        </span>
+      )}
+    </span>
   )
 
   return (
     <section>
-      <SectionTitle>{t('Base Price')}</SectionTitle>
+      {sectionHeading}
       <div className='grid grid-cols-2 gap-2'>
         {primaryPriceTypes.map((item) => (
           <div key={item.type} className='bg-muted/20 rounded-lg border p-3'>
@@ -1036,6 +1170,7 @@ function getDynamicFormattedPricesByTier(
 type GroupPricingSectionProps = {
   model: PricingModel
   groupRatio: Record<string, number>
+  rawGroupRatio?: Record<string, number>
   usableGroup: Record<string, { desc: string; ratio: number }>
   autoGroups: string[]
   priceRate: number
@@ -1177,80 +1312,349 @@ function ProviderGroupPricingSection(
     !props.model.billing_usage_schema && 'tracking-wider uppercase'
   )
 
-  if (isDynamicPricingModel(props.model)) {
-    const dynamicTiers = props.model.billing_usage_schema
-      ? getTaskPricingDisplayTiers(
-          props.model.billing_expr,
-          props.model.billing_usage_schema
-        )
-      : getDynamicPricingTiers(props.model)
-    const hasRequestPrice = dynamicTiers.some(
-      (tier) => !('unitPrices' in tier) && tier.billingUnit === 'request'
+  const renderGroupRatioBadge = (group: string) => {
+    const ratio = getConfiguredGroupRatio(props.groupRatio, group)
+    const rawRatio = props.rawGroupRatio
+      ? getConfiguredGroupRatio(props.rawGroupRatio, group)
+      : null
+    const discountFactor = getEffectiveCustomerDiscountFactor(
+      props.model,
+      group
     )
-
-    if (dynamicTiers.length === 0) {
+    const discountSource = getEffectiveCustomerDiscountSource(
+      props.model,
+      group
+    )
+    const rawIsNeutral = rawRatio != null && Math.abs(rawRatio - 1) <= 1e-9
+    if (
+      discountSource === 'custom_expr' ||
+      (rawIsNeutral && isDiscountFactor(discountFactor))
+    ) {
+      return <CustomerDiscountBadge model={props.model} group={group} />
+    }
+    if (isDiscountFactor(discountFactor)) {
       return (
-        <section>
-          {!props.hideTitle && (
-            <SectionTitle>{t('Pricing by Group')}</SectionTitle>
-          )}
-          <AutoGroupChain model={props.model} autoGroups={props.autoGroups} />
-          <div className='rounded-lg border border-amber-200/70 bg-amber-50/70 p-3 dark:border-amber-500/20 dark:bg-amber-500/10'>
-            <div className='text-sm font-medium text-amber-800 dark:text-amber-200'>
-              {t('Special billing expression')}
+        <span className='inline-flex flex-wrap items-center gap-1.5'>
+          <span>{`${formatRatioMultiplier(ratio)}x`}</span>
+          <CustomerDiscountBadge model={props.model} group={group} />
+        </span>
+      )
+    }
+    return <span>{`${formatRatioMultiplier(ratio)}x`}</span>
+  }
+
+  const hasPerGroupBillingOverrides = Boolean(
+    props.model.group_billing_overrides &&
+    availableGroups.some((g) =>
+      Boolean(props.model.group_billing_overrides?.[g]?.billing_expr)
+    )
+  )
+
+  if (isDynamicPricingModel(props.model) || hasPerGroupBillingOverrides) {
+    const renderDynamicGroupCard = (group: string) => {
+      const groupModel = withGroupBillingOverride(props.model, group)
+      const ratio = getConfiguredGroupRatio(props.groupRatio, group)
+
+      if (!isDynamicPricingModel(groupModel)) {
+        return (
+          <div key={group} className='overflow-hidden rounded-lg border'>
+            <div className='bg-muted/20 flex items-center justify-between gap-3 border-b px-3 py-2'>
+              <GroupBadge group={group} size='sm' />
+              <span className='text-muted-foreground font-mono text-xs'>
+                {renderGroupRatioBadge(group)}
+              </span>
             </div>
-            <p className='text-muted-foreground mt-1 text-xs'>
-              {t(
-                pricingDisplayFallbackKey(
-                  props.model.billing_expr || '',
-                  props.model.billing_usage_schema
-                )
-              )}
-            </p>
-            <div className='mt-3'>
-              <div className='text-muted-foreground mb-1 text-[10px] font-medium tracking-wider uppercase'>
-                {t('Raw expression')}
+            <StaticDataTable
+              className='rounded-none border-0'
+              tableClassName='text-sm'
+              headerRowClassName='hover:bg-transparent'
+              data={[group]}
+              getRowKey={(rowGroup) => rowGroup}
+              columns={
+                isTokenBased
+                  ? [
+                      {
+                        id: 'input',
+                        header: t('Input'),
+                        className: `${thClass} text-right`,
+                        cellClassName: 'py-2.5 text-right font-mono',
+                        cell: (rowGroup: string) =>
+                          formatGroupPrice(
+                            groupModel,
+                            rowGroup,
+                            'input',
+                            props.tokenUnit,
+                            showRechargePrice,
+                            props.priceRate,
+                            props.usdExchangeRate,
+                            props.groupRatio
+                          ),
+                      },
+                      {
+                        id: 'output',
+                        header: t('Output'),
+                        className: `${thClass} text-right`,
+                        cellClassName: 'py-2.5 text-right font-mono',
+                        cell: (rowGroup: string) =>
+                          formatGroupPrice(
+                            groupModel,
+                            rowGroup,
+                            'output',
+                            props.tokenUnit,
+                            showRechargePrice,
+                            props.priceRate,
+                            props.usdExchangeRate,
+                            props.groupRatio
+                          ),
+                      },
+                      ...extraPriceTypes.map((ep) => ({
+                        id: ep.type,
+                        header: ep.label,
+                        className: `${thClass} text-right`,
+                        cellClassName: 'py-2.5 text-right font-mono',
+                        cell: (rowGroup: string) =>
+                          formatGroupPrice(
+                            groupModel,
+                            rowGroup,
+                            ep.type,
+                            props.tokenUnit,
+                            showRechargePrice,
+                            props.priceRate,
+                            props.usdExchangeRate,
+                            props.groupRatio
+                          ),
+                      })),
+                    ]
+                  : [
+                      {
+                        id: 'price',
+                        header: t('Price'),
+                        className: `${thClass} text-right`,
+                        cellClassName: 'py-2.5 text-right font-mono',
+                        cell: (rowGroup: string) =>
+                          formatFixedPrice(
+                            groupModel,
+                            rowGroup,
+                            showRechargePrice,
+                            props.priceRate,
+                            props.usdExchangeRate,
+                            props.groupRatio
+                          ),
+                      },
+                    ]
+              }
+            />
+          </div>
+        )
+      }
+
+      const dynamicTiers = groupModel.billing_usage_schema
+        ? getTaskPricingDisplayTiers(
+            groupModel.billing_expr,
+            groupModel.billing_usage_schema
+          )
+        : getDynamicPricingTiers(groupModel)
+      const hasRequestPrice = dynamicTiers.some(
+        (tier) => !('unitPrices' in tier) && tier.billingUnit === 'request'
+      )
+
+      if (dynamicTiers.length === 0) {
+        return (
+          <div key={group} className='overflow-hidden rounded-lg border'>
+            <div className='bg-muted/20 flex items-center justify-between gap-3 border-b px-3 py-2'>
+              <GroupBadge group={group} size='sm' />
+              <span className='text-muted-foreground font-mono text-xs'>
+                {renderGroupRatioBadge(group)}
+              </span>
+            </div>
+            <div className='p-3'>
+              <div className='text-sm font-medium text-amber-800 dark:text-amber-200'>
+                {t('Special billing expression')}
               </div>
-              <code className='text-muted-foreground bg-background/80 block max-h-28 overflow-auto rounded-md border px-2 py-1.5 font-mono text-xs break-all'>
-                {props.model.billing_expr}
+              <p className='text-muted-foreground mt-1 text-xs'>
+                {t(
+                  pricingDisplayFallbackKey(
+                    groupModel.billing_expr || '',
+                    groupModel.billing_usage_schema
+                  )
+                )}
+              </p>
+              <code className='text-muted-foreground bg-background/80 mt-2 block max-h-28 overflow-auto rounded-md border px-2 py-1.5 font-mono text-xs break-all'>
+                {groupModel.billing_expr}
               </code>
             </div>
           </div>
-        </section>
+        )
+      }
+
+      const usageExampleRows = evaluateTaskUsageExamples(
+        groupModel.billing_expr,
+        groupModel.billing_usage_schema,
+        groupModel.billing_usage_examples
+      )
+      const priceFields = getDynamicPriceFields(dynamicTiers, {
+        modelName: groupModel.model_name,
+        tokenUnit: props.tokenUnit,
+        showRechargePrice,
+        priceRate: props.priceRate,
+        usdExchangeRate: props.usdExchangeRate,
+        groupRatioMultiplier: 1,
+        usageSchema: groupModel.billing_usage_schema,
+      })
+      const formattedPricesByTier = getDynamicFormattedPricesByTier(
+        dynamicTiers,
+        {
+          modelName: groupModel.model_name,
+          tokenUnit: props.tokenUnit,
+          showRechargePrice,
+          priceRate: props.priceRate,
+          usdExchangeRate: props.usdExchangeRate,
+          groupRatioMultiplier: ratio,
+          usageSchema: groupModel.billing_usage_schema,
+        }
+      )
+
+      return (
+        <div key={group} className='overflow-hidden rounded-lg border'>
+          <div className='bg-muted/20 flex items-center justify-between gap-3 border-b px-3 py-2'>
+            <GroupBadge group={group} size='sm' />
+            <span className='text-muted-foreground font-mono text-xs'>
+              {renderGroupRatioBadge(group)}
+            </span>
+          </div>
+          <StaticDataTable
+            className='rounded-none border-0'
+            tableClassName='text-sm'
+            headerRowClassName='hover:bg-transparent'
+            data={dynamicTiers}
+            getRowKey={(tier, tierIndex) =>
+              `${group}-${tier.label}-${tierIndex}`
+            }
+            columns={[
+              ...(hasSimpleTaskPricing(groupModel)
+                ? []
+                : [
+                    {
+                      id: 'tier',
+                      header: groupModel.billing_usage_schema
+                        ? t('Applicable conditions')
+                        : t('Tier'),
+                      className: thClass,
+                      cellClassName:
+                        'text-muted-foreground py-2.5 whitespace-normal break-words',
+                      cell: (tier: DynamicPricingTier) => {
+                        if ('unitPrices' in tier) {
+                          return (
+                            taskTierConditions(
+                              tier as ParsedTaskTier,
+                              groupModel.billing_usage_schema,
+                              i18n.language,
+                              t
+                            ) ||
+                            t(
+                              dynamicTiers.length > 1
+                                ? 'Other cases'
+                                : 'All requests'
+                            )
+                          )
+                        }
+                        if (tier.conditionText) {
+                          return `${tier.label}: ${formatBillingCondition(tier.conditionText, t, i18n.language) ?? tier.conditionText}`
+                        }
+                        return tier.label || t('Default')
+                      },
+                    },
+                  ]),
+              ...priceFields.map((fieldEntry) => {
+                const unitLabelKey = getDynamicPriceUnitLabelKey(fieldEntry)
+                let unitLabel = taskUsageUnitLabel(
+                  fieldEntry,
+                  i18n.language,
+                  unitLabelKey ? t(unitLabelKey) : ''
+                )
+                if (!unitLabel && hasRequestPrice) {
+                  unitLabel = t('{{unit}} tokens', {
+                    unit: tokenUnitLabel,
+                  })
+                }
+                const fieldLabel =
+                  fieldEntry.labelKind === 'schema' ? (
+                    <DynamicPriceEntryLabel entry={fieldEntry} />
+                  ) : (
+                    t(fieldEntry.shortLabel)
+                  )
+                return {
+                  id: fieldEntry.field,
+                  header: unitLabel ? (
+                    <>
+                      {fieldLabel}
+                      {` / ${unitLabel}`}
+                    </>
+                  ) : (
+                    fieldLabel
+                  ),
+                  className: `${thClass} text-right`,
+                  cellClassName: 'py-2.5 text-right font-mono',
+                  cell: (tier: (typeof dynamicTiers)[number]) =>
+                    formattedPricesByTier.get(tier)?.get(fieldEntry.field) ??
+                    '-',
+                }
+              }),
+            ]}
+          />
+          {usageExampleRows.length > 0 ? (
+            <div className='border-t'>
+              <div className='text-muted-foreground px-3 pt-2 text-[10px] font-medium tracking-wider uppercase'>
+                {t('Price examples')}
+              </div>
+              <StaticDataTable
+                className='rounded-none border-0'
+                tableClassName='text-sm'
+                headerRowClassName='hover:bg-transparent'
+                data={usageExampleRows}
+                getRowKey={(row) => `${group}-${row.label}`}
+                columns={[
+                  {
+                    id: 'spec',
+                    header: t('Spec'),
+                    className: thClass,
+                    cellClassName: 'text-muted-foreground py-2.5',
+                    cell: (row) => row.label,
+                  },
+                  {
+                    id: 'price',
+                    header: t('Example price'),
+                    className: `${thClass} text-right`,
+                    cellClassName: 'py-2.5 text-right font-mono',
+                    cell: (row) =>
+                      `≈ ${formatTaskUsageUnitPrice(row.total, {
+                        tokenUnit: props.tokenUnit,
+                        showRechargePrice,
+                        priceRate: props.priceRate,
+                        usdExchangeRate: props.usdExchangeRate,
+                        groupRatioMultiplier: ratio,
+                      })}`,
+                  },
+                ]}
+              />
+              <p className='text-muted-foreground/40 px-3 pb-2 text-[10px]'>
+                {t('Approximate prices for common specs.')}
+              </p>
+            </div>
+          ) : null}
+        </div>
       )
     }
 
-    const usageExampleRows = evaluateTaskUsageExamples(
-      props.model.billing_expr,
-      props.model.billing_usage_schema,
-      props.model.billing_usage_examples
-    )
-    const priceFields = getDynamicPriceFields(dynamicTiers, {
-      modelName: props.model.model_name,
-      tokenUnit: props.tokenUnit,
-      showRechargePrice,
-      priceRate: props.priceRate,
-      usdExchangeRate: props.usdExchangeRate,
-      groupRatioMultiplier: 1,
-      usageSchema: props.model.billing_usage_schema,
-    })
-    const formattedPricesByGroup = new Map(
-      availableGroups.map((group) => {
-        const ratio = props.groupRatio[group] || 1
-        return [
-          group,
-          getDynamicFormattedPricesByTier(dynamicTiers, {
-            modelName: props.model.model_name,
-            tokenUnit: props.tokenUnit,
-            showRechargePrice,
-            priceRate: props.priceRate,
-            usdExchangeRate: props.usdExchangeRate,
-            groupRatioMultiplier: ratio,
-            usageSchema: props.model.billing_usage_schema,
-          }),
-        ] as const
-      })
-    )
+    let baseDynamicTiers: DynamicPricingTier[] = []
+    if (isDynamicPricingModel(props.model)) {
+      baseDynamicTiers = props.model.billing_usage_schema
+        ? getTaskPricingDisplayTiers(
+            props.model.billing_expr,
+            props.model.billing_usage_schema
+          )
+        : getDynamicPricingTiers(props.model)
+    }
 
     return (
       <section>
@@ -1259,147 +1663,9 @@ function ProviderGroupPricingSection(
         )}
         <AutoGroupChain model={props.model} autoGroups={props.autoGroups} />
         <div className='space-y-3'>
-          {availableGroups.map((group) => {
-            const ratio = props.groupRatio[group] || 1
-            const formattedPricesByTier =
-              formattedPricesByGroup.get(group) ??
-              new Map<DynamicPricingTier, Map<string, string>>()
-
-            return (
-              <div key={group} className='overflow-hidden rounded-lg border'>
-                <div className='bg-muted/20 flex items-center justify-between gap-3 border-b px-3 py-2'>
-                  <GroupBadge group={group} size='sm' />
-                  <span className='text-muted-foreground font-mono text-xs'>
-                    {ratio}x
-                  </span>
-                </div>
-                <StaticDataTable
-                  className='rounded-none border-0'
-                  tableClassName='text-sm'
-                  headerRowClassName='hover:bg-transparent'
-                  data={dynamicTiers}
-                  getRowKey={(tier, tierIndex) =>
-                    `${group}-${tier.label}-${tierIndex}`
-                  }
-                  columns={[
-                    ...(hasSimpleTaskPricing(props.model)
-                      ? []
-                      : [
-                          {
-                            id: 'tier',
-                            header: props.model.billing_usage_schema
-                              ? t('Applicable conditions')
-                              : t('Tier'),
-                            className: thClass,
-                            cellClassName:
-                              'text-muted-foreground py-2.5 whitespace-normal break-words',
-                            cell: (tier: DynamicPricingTier) => {
-                              if ('unitPrices' in tier) {
-                                return (
-                                  taskTierConditions(
-                                    tier as ParsedTaskTier,
-                                    props.model.billing_usage_schema,
-                                    i18n.language,
-                                    t
-                                  ) ||
-                                  t(
-                                    dynamicTiers.length > 1
-                                      ? 'Other cases'
-                                      : 'All requests'
-                                  )
-                                )
-                              }
-                              if (tier.conditionText) {
-                                return `${tier.label}: ${formatBillingCondition(tier.conditionText, t, i18n.language) ?? tier.conditionText}`
-                              }
-                              return tier.label || t('Default')
-                            },
-                          },
-                        ]),
-                    ...priceFields.map((fieldEntry) => {
-                      const unitLabelKey =
-                        getDynamicPriceUnitLabelKey(fieldEntry)
-                      let unitLabel = taskUsageUnitLabel(
-                        fieldEntry,
-                        i18n.language,
-                        unitLabelKey ? t(unitLabelKey) : ''
-                      )
-                      if (!unitLabel && hasRequestPrice) {
-                        unitLabel = t('{{unit}} tokens', {
-                          unit: tokenUnitLabel,
-                        })
-                      }
-                      const fieldLabel =
-                        fieldEntry.labelKind === 'schema' ? (
-                          <DynamicPriceEntryLabel entry={fieldEntry} />
-                        ) : (
-                          t(fieldEntry.shortLabel)
-                        )
-                      return {
-                        id: fieldEntry.field,
-                        header: unitLabel ? (
-                          <>
-                            {fieldLabel}
-                            {` / ${unitLabel}`}
-                          </>
-                        ) : (
-                          fieldLabel
-                        ),
-                        className: `${thClass} text-right`,
-                        cellClassName: 'py-2.5 text-right font-mono',
-                        cell: (tier: (typeof dynamicTiers)[number]) =>
-                          formattedPricesByTier
-                            .get(tier)
-                            ?.get(fieldEntry.field) ?? '-',
-                      }
-                    }),
-                  ]}
-                />
-                {usageExampleRows.length > 0 ? (
-                  <div className='border-t'>
-                    <div className='text-muted-foreground px-3 pt-2 text-[10px] font-medium tracking-wider uppercase'>
-                      {t('Price examples')}
-                    </div>
-                    <StaticDataTable
-                      className='rounded-none border-0'
-                      tableClassName='text-sm'
-                      headerRowClassName='hover:bg-transparent'
-                      data={usageExampleRows}
-                      getRowKey={(row) => `${group}-${row.label}`}
-                      columns={[
-                        {
-                          id: 'spec',
-                          header: t('Spec'),
-                          className: thClass,
-                          cellClassName: 'text-muted-foreground py-2.5',
-                          cell: (row) => row.label,
-                        },
-                        {
-                          id: 'price',
-                          header: t('Example price'),
-                          className: `${thClass} text-right`,
-                          cellClassName: 'py-2.5 text-right font-mono',
-                          cell: (row) =>
-                            `≈ ${formatTaskUsageUnitPrice(row.total, {
-                              tokenUnit: props.tokenUnit,
-                              showRechargePrice,
-                              priceRate: props.priceRate,
-                              usdExchangeRate: props.usdExchangeRate,
-                              groupRatioMultiplier: ratio,
-                            })}`,
-                        },
-                      ]}
-                    />
-                    <p className='text-muted-foreground/40 px-3 pb-2 text-[10px]'>
-                      {t('Approximate prices for common specs.')}
-                    </p>
-                  </div>
-                ) : null}
-              </div>
-            )
-          })}
+          {availableGroups.map(renderDynamicGroupCard)}
           <p className='text-muted-foreground/40 mt-1.5 text-[10px]'>
-            {dynamicTiers.some(
+            {baseDynamicTiers.some(
               (tier) => 'unitPrices' in tier || tier.billingUnit === 'request'
             )
               ? t('Prices shown per usage unit')
@@ -1466,7 +1732,7 @@ function ProviderGroupPricingSection(
             header: t('Ratio'),
             className: thClass,
             cellClassName: 'text-muted-foreground py-2.5 font-mono',
-            cell: (group) => `${props.groupRatio[group] || 1}x`,
+            cell: (group) => renderGroupRatioBadge(group),
           },
           ...(isTokenBased
             ? [
@@ -1529,6 +1795,8 @@ const TAB_META: Record<
 export interface ModelDetailsContentProps {
   model: PricingModel
   groupRatio: Record<string, number>
+  rawGroupRatio?: Record<string, number>
+  selectedGroup?: string
   usableGroup: Record<string, { desc: string; ratio: number }>
   endpointMap: Record<string, { path?: string; method?: string }>
   autoGroups: string[]
@@ -1543,7 +1811,15 @@ export function ModelDetailsContent(props: ModelDetailsContentProps) {
   const showRechargePrice = props.showRechargePrice ?? false
   // The group pricing tabs list a model-level base price beside the plugin
   // prices.
-  const baseModel = useMemo(() => withBasePricing(props.model), [props.model])
+  const effectiveGroup = useMemo(
+    () => getEffectiveDisplayGroup(props.model, props.selectedGroup),
+    [props.model, props.selectedGroup]
+  )
+  const baseModel = useMemo(
+    () =>
+      withGroupBillingOverride(withBasePricing(props.model), effectiveGroup),
+    [props.model, effectiveGroup]
+  )
 
   const isDynamic =
     baseModel.billing_mode === 'tiered_expr' && Boolean(baseModel.billing_expr)
@@ -1560,7 +1836,7 @@ export function ModelDetailsContent(props: ModelDetailsContentProps) {
 
   return (
     <div className='@container/details space-y-4'>
-      <ModelHeader model={props.model} />
+      <ModelHeader model={props.model} selectedGroup={props.selectedGroup} />
 
       <Tabs defaultValue='overview' className='gap-4'>
         <TabsList className='bg-muted/60 grid w-full grid-cols-3 gap-1 rounded-lg p-1 group-data-horizontal/tabs:h-auto'>
@@ -1587,6 +1863,7 @@ export function ModelDetailsContent(props: ModelDetailsContentProps) {
             {showBasePrices && (
               <PriceSection
                 model={baseModel}
+                selectedGroup={props.selectedGroup}
                 priceRate={props.priceRate}
                 usdExchangeRate={props.usdExchangeRate}
                 tokenUnit={props.tokenUnit}
@@ -1602,12 +1879,17 @@ export function ModelDetailsContent(props: ModelDetailsContentProps) {
                   showRechargePrice,
                   priceRate: props.priceRate,
                   usdExchangeRate: props.usdExchangeRate,
+                  groupRatioMultiplier: getDisplayGroupRatio(
+                    props.model,
+                    props.selectedGroup
+                  ),
                 }}
               />
             )}
             <GroupPricingSection
               model={props.model}
               groupRatio={props.groupRatio}
+              rawGroupRatio={props.rawGroupRatio}
               usableGroup={props.usableGroup}
               autoGroups={props.autoGroups}
               priceRate={props.priceRate}
@@ -1683,7 +1965,7 @@ export function ModelDetails() {
     isLoading,
     priceRate,
     usdExchangeRate,
-  } = usePricingData()
+  } = usePricingData(true, { staleTime: 0 })
 
   const tokenUnit: TokenUnit =
     search.tokenUnit === 'K' ? 'K' : DEFAULT_TOKEN_UNIT
@@ -1756,6 +2038,7 @@ export function ModelDetails() {
         <ModelDetailsContent
           model={model}
           groupRatio={model.group_ratio ?? groupRatio ?? {}}
+          rawGroupRatio={groupRatio ?? {}}
           usableGroup={usableGroup || {}}
           autoGroups={autoGroups || []}
           priceRate={priceRate ?? 1}

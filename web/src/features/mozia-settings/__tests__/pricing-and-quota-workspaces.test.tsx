@@ -17,7 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClientProvider, type QueryClient } from '@tanstack/react-query'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { AxiosAdapter, InternalAxiosRequestConfig } from 'axios'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -280,11 +286,42 @@ describe('MoziaPriceBooksPage and MoziaQuotaPoliciesPage workspaces', () => {
 
     const savedRulePayloads: unknown[] = []
     const savedBindingPayloads: unknown[] = []
+    const clonedBookPayloads: unknown[] = []
 
     const adapter: AxiosAdapter = async (config) => {
       const url = config.url ?? ''
+      if (config.method === 'get' && url === '/api/group/') {
+        return jsonResponse(config, {
+          success: true,
+          data: ['default', 'Claude优质', 'AWS Bedrock'],
+        })
+      }
       if (config.method === 'get' && url === '/api/mozia/price-books/') {
         return jsonResponse(config, { success: true, data: booksState })
+      }
+      if (
+        config.method === 'post' &&
+        url === '/api/mozia/price-books/1/clone'
+      ) {
+        const body = JSON.parse(String(config.data))
+        clonedBookPayloads.push(body)
+        const cloned: MoziaPriceBook = {
+          id: 3,
+          code: body.code,
+          name: body.name,
+          kind: 'platform_direct',
+          reseller_id: 0,
+          is_default: false,
+          default_official_discount: body.default_official_discount,
+          description: body.description,
+          enabled: body.enabled,
+          created_at: 1700000300,
+          updated_at: 1700000300,
+          items: [],
+          bound_users: 0,
+        }
+        booksState.push(cloned)
+        return jsonResponse(config, { success: true, data: cloned })
       }
       if (config.method === 'get' && url === '/api/mozia/model-pricing/') {
         return jsonResponse(config, {
@@ -397,6 +434,38 @@ describe('MoziaPriceBooksPage and MoziaQuotaPoliciesPage workspaces', () => {
       expect(screen.getByText('deepseek/deepseek-v3')).toBeInTheDocument()
     })
 
+    // Open "Add Model Rule" dialog and verify the model dropdown portals outside
+    // [role="dialog"] (avoiding transform containing-block offset/clipping) and
+    // renders & filters option descriptions while keeping the dialog open on select.
+    const addModelRuleBtn = screen.getAllByRole('button', {
+      name: /Add model price rule|添加模型规则/i,
+    })[0]
+    await user.click(addModelRuleBtn)
+    const addDialog = await screen.findByRole('dialog')
+    expect(
+      within(addDialog).getByText(/All groups \(any group\)|不限分组/)
+    ).toBeInTheDocument()
+    const modelInput = within(addDialog).getByPlaceholderText(
+      /Search catalog|Search model/i
+    )
+    await user.click(modelInput)
+    const listbox = await screen.findByRole('listbox')
+    expect(addDialog.contains(listbox)).toBe(false)
+    expect(within(listbox).getByText(/DeepSeek/)).toBeInTheDocument()
+    await user.type(modelInput, 'DeepSeek')
+    const option = within(listbox).getByRole('option', {
+      name: /deepseek\/deepseek-v3/,
+    })
+    fireEvent.mouseDown(option)
+    expect(modelInput).toHaveValue('deepseek/deepseek-v3')
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    await user.click(
+      within(addDialog).getByRole('button', { name: /^Cancel$|^取消$/i })
+    )
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    })
+
     // 1-click "Set rule" pre-fills the model and allows applying 70% preset chip
     const setRuleBtn = screen.getByRole('button', {
       name: /Set rule|设置专属价/i,
@@ -412,12 +481,31 @@ describe('MoziaPriceBooksPage and MoziaQuotaPoliciesPage workspaces', () => {
     await waitFor(() => {
       expect(savedRulePayloads).toEqual([
         {
+          group_name: '',
           model_name: 'deepseek/deepseek-v3',
           mode: 'official_discount',
           official_discount: 0.7,
           currency: '',
           custom_expr: '',
           note: '',
+        },
+      ])
+    })
+
+    // Clone the selected price book via the Clone button
+    await user.click(screen.getByRole('button', { name: /^Clone$|^克隆$/i }))
+    const cloneDialog = await screen.findByRole('dialog')
+    await user.click(
+      within(cloneDialog).getByRole('button', { name: /^Save$|^保存$/i })
+    )
+    await waitFor(() => {
+      expect(clonedBookPayloads).toEqual([
+        {
+          code: 'platform_default_copy',
+          name: 'Platform Default (Copy)',
+          default_official_discount: 1,
+          description: 'Default direct pricing',
+          enabled: true,
         },
       ])
     })

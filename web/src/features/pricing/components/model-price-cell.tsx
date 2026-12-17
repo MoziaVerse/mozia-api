@@ -25,16 +25,25 @@ import { useSystemConfigStore } from '@/stores/system-config-store'
 import { DEFAULT_TOKEN_UNIT } from '../constants'
 import { useBillingTime } from '../hooks/use-billing-time'
 import {
+  getOriginalDisplayGroupRatio,
+  hasCustomerDiscount,
+} from '../lib/discount'
+import {
   getDynamicDisplayGroupRatio,
   getDynamicPriceUnitLabelKey,
   getDynamicPricingSummary,
   isUnconfiguredTaskUsageModel,
 } from '../lib/dynamic-price'
-import { isTokenBasedModel } from '../lib/model-helpers'
+import {
+  getEffectiveDisplayGroup,
+  isTokenBasedModel,
+  withGroupBillingOverride,
+} from '../lib/model-helpers'
 import { withBasePricing } from '../lib/plugin-pricing'
 import { formatPrice, formatRequestPrice } from '../lib/price'
 import { taskUsageUnitLabel } from '../lib/task-price-display'
 import type { PricingModel, TokenUnit } from '../types'
+import { CustomerDiscountBadge } from './customer-discount-badge'
 
 export type ModelPriceCellOptions = {
   tokenUnit?: TokenUnit
@@ -50,14 +59,27 @@ export function ModelPriceCell(props: {
   showExpression?: boolean
 }) {
   const { t, i18n } = useTranslation()
-  const model = useMemo(() => withBasePricing(props.model), [props.model])
   const currency = useSystemConfigStore((state) => state.config.currency)
   const currencyLabel =
     currency.quotaDisplayType === 'TOKENS' ? 'USD' : getCurrencyLabel()
   const options = props.options ?? {}
   const tokenUnit = options.tokenUnit ?? DEFAULT_TOKEN_UNIT
   const tokenUnitLabel = tokenUnit === 'K' ? '1K' : '1M'
+  const effectiveGroup = useMemo(
+    () => getEffectiveDisplayGroup(props.model, options.selectedGroup),
+    [props.model, options.selectedGroup]
+  )
+  const model = useMemo(
+    () =>
+      withGroupBillingOverride(withBasePricing(props.model), effectiveGroup),
+    [props.model, effectiveGroup]
+  )
   const billingTime = useBillingTime(model.billing_expr)
+  const discounted = hasCustomerDiscount(props.model, options.selectedGroup)
+  const originalGroupRatio = useMemo(
+    () => getOriginalDisplayGroupRatio(props.model, options.selectedGroup),
+    [props.model, options.selectedGroup]
+  )
   const dynamic = useMemo(
     () =>
       getDynamicPricingSummary(model, {
@@ -85,7 +107,37 @@ export function ModelPriceCell(props: {
       currency,
     ]
   )
-  let metrics: Array<{ label: string; value: string }>
+  const originalDynamicByKey = useMemo(() => {
+    if (originalGroupRatio == null) return null
+    const originalSummary = getDynamicPricingSummary(model, {
+      priceRate: options.priceRate,
+      usdExchangeRate: options.usdExchangeRate,
+      showRechargePrice: options.showRechargePrice,
+      now: billingTime === undefined ? undefined : new Date(billingTime),
+      tokenUnit,
+      showCurrencySymbol: false,
+      groupRatioMultiplier: originalGroupRatio,
+    })
+    if (!originalSummary) return null
+    return new Map(
+      originalSummary.primaryEntries.map((entry) => [
+        entry.key,
+        entry.formattedRange ?? entry.formatted,
+      ])
+    )
+    // Currency is read indirectly by the price formatter.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    model,
+    tokenUnit,
+    options.priceRate,
+    options.usdExchangeRate,
+    options.showRechargePrice,
+    originalGroupRatio,
+    billingTime,
+    currency,
+  ])
+  let metrics: Array<{ label: string; value: string; originalValue?: string }>
   const providerCaption = dynamic?.providerCount
     ? t('{{count}} providers', { count: dynamic.providerCount })
     : ''
@@ -135,12 +187,16 @@ export function ModelPriceCell(props: {
         if (hasRequestPrice && entry.unit === 'token') {
           suffix = `/${t('{{unit}} tokens', { unit: tokenUnitLabel })}`
         }
+        const originalBase = discounted
+          ? originalDynamicByKey?.get(entry.key)
+          : undefined
         return {
           label:
             entry.labelKind === 'schema'
               ? entry.shortLabel
               : t(entry.shortLabel),
           value: `${entry.formattedRange ?? entry.formatted}${suffix}`,
+          originalValue: originalBase ? `${originalBase}${suffix}` : undefined,
         }
       })
     if (metrics.length === 0) {
@@ -199,6 +255,20 @@ export function ModelPriceCell(props: {
             options.selectedGroup,
             false
           ),
+          originalValue:
+            discounted && originalGroupRatio != null
+              ? formatPrice(
+                  model,
+                  'input',
+                  tokenUnit,
+                  options.showRechargePrice,
+                  options.priceRate,
+                  options.usdExchangeRate,
+                  options.selectedGroup,
+                  false,
+                  originalGroupRatio
+                )
+              : undefined,
         },
         {
           label: t('Output'),
@@ -212,6 +282,20 @@ export function ModelPriceCell(props: {
             options.selectedGroup,
             false
           ),
+          originalValue:
+            discounted && originalGroupRatio != null
+              ? formatPrice(
+                  model,
+                  'output',
+                  tokenUnit,
+                  options.showRechargePrice,
+                  options.priceRate,
+                  options.usdExchangeRate,
+                  options.selectedGroup,
+                  false,
+                  originalGroupRatio
+                )
+              : undefined,
         },
       ]
     } else {
@@ -226,6 +310,18 @@ export function ModelPriceCell(props: {
             options.selectedGroup,
             false
           ),
+          originalValue:
+            discounted && originalGroupRatio != null
+              ? formatRequestPrice(
+                  model,
+                  options.showRechargePrice,
+                  options.priceRate,
+                  options.usdExchangeRate,
+                  options.selectedGroup,
+                  false,
+                  originalGroupRatio
+                )
+              : undefined,
         },
       ]
       caption = `${currencyLabel} / ${t('request')}`
@@ -253,14 +349,25 @@ export function ModelPriceCell(props: {
             >
               {metric.value}
             </span>
+            {metric.originalValue && (
+              <span className='text-muted-foreground/60 font-mono text-xs tabular-nums line-through'>
+                {metric.originalValue}
+              </span>
+            )}
           </span>
         ))}
       </span>
-      <span
-        className='text-muted-foreground block text-xs font-normal break-words whitespace-normal sm:truncate'
-        title={caption}
-      >
-        {caption}
+      <span className='flex flex-wrap items-center gap-1.5'>
+        <CustomerDiscountBadge
+          model={props.model}
+          selectedGroup={options.selectedGroup}
+        />
+        <span
+          className='text-muted-foreground min-w-0 text-xs font-normal break-words whitespace-normal sm:truncate'
+          title={caption}
+        >
+          {caption}
+        </span>
       </span>
     </span>
   )

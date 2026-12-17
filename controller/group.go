@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"math"
 	"net/http"
 
 	"github.com/QuantumNous/new-api/model"
@@ -26,16 +27,28 @@ func GetGroups(c *gin.Context) {
 func GetUserGroups(c *gin.Context) {
 	usableGroups := make(map[string]map[string]any)
 	userGroup := ""
+	userId := c.GetInt("id")
+	isResellerCustomer := false
 	// /api/user/groups is public, so anonymous requests have no user id and use the public groups
-	if userId := c.GetInt("id"); userId > 0 {
+	if userId > 0 {
 		userGroup, _ = model.GetUserGroup(userId, false)
+		if model.DB != nil {
+			if customer, err := model.ResolveResellerBillingCustomer(userId); err == nil && customer != nil {
+				isResellerCustomer = true
+			}
+		}
 	}
 	userUsableGroups := service.GetUserUsableGroups(userGroup)
-	for groupName, _ := range ratio_setting.GetGroupRatioCopy() {
+	groupDiscounts := model.ResolveMoziaGroupDisplayDiscounts(userId, userUsableGroups, isResellerCustomer)
+	for groupName := range ratio_setting.GetGroupRatioCopy() {
 		// UserUsableGroups contains the groups that the user can use
 		if desc, ok := userUsableGroups[groupName]; ok {
+			ratio := service.GetUserGroupRatio(userGroup, groupName)
+			if discount, hasDiscount := groupDiscounts[groupName]; hasDiscount {
+				ratio = math.Round(ratio*discount*1e6) / 1e6
+			}
 			usableGroups[groupName] = map[string]any{
-				"ratio": service.GetUserGroupRatio(userGroup, groupName),
+				"ratio": ratio,
 				"desc":  desc,
 			}
 		}

@@ -432,6 +432,9 @@ func migrateDB() error {
 	if err := EnsureMoziaWalletIndexes(); err != nil {
 		return fmt.Errorf("ensure mozia wallet indexes: %w", err)
 	}
+	if err := EnsureMoziaPriceBookGroupIndexes(); err != nil {
+		return fmt.Errorf("ensure mozia price book group indexes: %w", err)
+	}
 	if common.GetEnvOrDefaultBool("MOZIA_AUTO_MIGRATE_PLUGIN_CHANNELS", false) {
 		migrationResult, err := MigrateLegacyMoziaTaskPluginChannels(nil, false)
 		if err != nil {

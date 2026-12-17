@@ -79,6 +79,7 @@ export interface PricingToolbarProps {
   vendors: PricingVendor[]
   groups: string[]
   groupRatios?: Record<string, number>
+  groupDiscountFactors?: Record<string, number>
   tags: string[]
   models: PricingModel[]
   hasActiveFilters: boolean
@@ -239,6 +240,7 @@ export function PricingToolbar(props: PricingToolbarProps) {
               vendors={props.vendors}
               groups={props.groups}
               groupRatios={props.groupRatios}
+              groupDiscountFactors={props.groupDiscountFactors}
               tags={props.tags}
               models={props.models}
               hasActiveFilters={props.hasActiveFilters}

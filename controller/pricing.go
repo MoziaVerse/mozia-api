@@ -30,12 +30,14 @@ func attachPricingDisplay(pricing []model.Pricing, groupRatio map[string]float64
 		if math.IsInf(baseGroupRatio, 1) {
 			baseGroupRatio = 1
 		}
-		resolved := model.ResolveMoziaCustomerPricing(userId, result[i].ModelName, result[i].ModelName, isResellerCustomer)
 		if isResellerCustomer {
 			result[i].DisplayPricing = model.BuildPricingDisplay(result[i], baseGroupRatio)
 			continue
 		}
-		result[i].DisplayPricing = result[i].CustomerPricingDisplay(groupRatio, baseGroupRatio, resolved)
+		modelName := result[i].ModelName
+		result[i].DisplayPricing = result[i].CustomerPricingDisplayByGroup(groupRatio, baseGroupRatio, func(group string) model.MoziaResolvedCustomerPricing {
+			return model.ResolveMoziaCustomerPricingForGroup(userId, group, modelName, modelName, false)
+		})
 	}
 	return result
 }
@@ -142,8 +144,7 @@ func GetPricing(c *gin.Context) {
 		}
 	}
 
-	c.Header("Cache-Control", "private, no-store")
-	c.JSON(200, gin.H{
+	payload := gin.H{
 		"success":            true,
 		"data":               pricing,
 		"vendors":            model.GetVendors(),
@@ -153,7 +154,15 @@ func GetPricing(c *gin.Context) {
 		"auto_groups":        service.GetUserAutoGroup(userGroup),
 		"model_order":        service.BuildModelSquareOrder(pricing),
 		"pricing_version":    "a42d372ccf0b5dd13ecf71203521f9d2",
-	})
+	}
+	if !isResellerCustomer {
+		if groupDiscounts := model.ResolveMoziaGroupDisplayDiscounts(displayUserId, usableGroup, false); len(groupDiscounts) > 0 {
+			payload["group_discount_factors"] = groupDiscounts
+		}
+	}
+
+	c.Header("Cache-Control", "private, no-store")
+	c.JSON(200, payload)
 }
 
 type modelSquareUsage struct {

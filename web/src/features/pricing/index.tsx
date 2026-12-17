@@ -32,7 +32,7 @@ import {
   ModelCardGrid,
   ModelDetailsDrawer,
 } from './components'
-import { EXCLUDED_GROUPS, VIEW_MODES } from './constants'
+import { EXCLUDED_GROUPS, FILTER_ALL, VIEW_MODES } from './constants'
 import { useFilters } from './hooks/use-filters'
 import { usePricingData } from './hooks/use-pricing-data'
 
@@ -46,6 +46,7 @@ export function Pricing() {
     models,
     vendors,
     groupRatio,
+    groupDiscountFactors,
     usableGroup,
     endpointMap,
     autoGroups,
@@ -53,7 +54,7 @@ export function Pricing() {
     isLoading,
     priceRate,
     usdExchangeRate,
-  } = usePricingData()
+  } = usePricingData(true, { staleTime: 0 })
 
   const {
     searchInput,
@@ -218,6 +219,7 @@ export function Pricing() {
               vendors={vendors || []}
               groups={availableGroups}
               groupRatios={groupRatio}
+              groupDiscountFactors={groupDiscountFactors}
               tags={availableTags}
               models={models || []}
               hasActiveFilters={hasActiveFilters}
@@ -250,6 +252,7 @@ export function Pricing() {
                 vendors={vendors || []}
                 groups={availableGroups}
                 groupRatios={groupRatio}
+                groupDiscountFactors={groupDiscountFactors}
                 tags={availableTags}
                 models={models || []}
                 hasActiveFilters={hasActiveFilters}
@@ -269,6 +272,10 @@ export function Pricing() {
               }}
               model={selectedModel}
               groupRatio={selectedModel.group_ratio ?? groupRatio ?? {}}
+              rawGroupRatio={groupRatio ?? {}}
+              selectedGroup={
+                groupFilter !== FILTER_ALL ? groupFilter : undefined
+              }
               usableGroup={usableGroup || {}}
               endpointMap={
                 (endpointMap as Record<

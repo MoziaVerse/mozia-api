@@ -26,40 +26,51 @@ type PricingPluginVariant struct {
 	BillingUsageExamples []jsplugin.UsageExample              `json:"billing_usage_examples,omitempty"`
 }
 
+type PricingGroupBillingOverride struct {
+	BillingExpr         string  `json:"billing_expr,omitempty"`
+	Factor              float64 `json:"factor,omitempty"`
+	CompareWholeRequest bool    `json:"compare_whole_request,omitempty"`
+}
+
 type Pricing struct {
-	GroupRatio              map[string]float64                   `json:"group_ratio,omitempty"`
-	CompareWholeRequest     bool                                 `json:"compare_whole_request,omitempty"`
-	BillingPluginVariants   []PricingPluginVariant               `json:"billing_plugin_variants,omitempty"`
-	ModelName               string                               `json:"model_name"`
-	Description             string                               `json:"description,omitempty"`
-	Icon                    string                               `json:"icon,omitempty"`
-	Tags                    string                               `json:"tags,omitempty"`
-	FunctionTags            string                               `json:"function_tags,omitempty"`
-	MaxPromptTokens         *int64                               `json:"max_prompt_tokens,omitempty"`
-	MaxCompletionTokens     *int64                               `json:"max_completion_tokens,omitempty"`
-	ModelCategory           string                               `json:"model_category,omitempty"`
-	VendorID                int                                  `json:"vendor_id,omitempty"`
-	QuotaType               int                                  `json:"quota_type"`
-	ModelRatio              float64                              `json:"model_ratio"`
-	ModelPrice              float64                              `json:"model_price"`
-	OwnerBy                 string                               `json:"owner_by"`
-	CompletionRatio         float64                              `json:"completion_ratio"`
-	CacheRatio              *float64                             `json:"cache_ratio,omitempty"`
-	CreateCacheRatio        *float64                             `json:"create_cache_ratio,omitempty"`
-	ImageRatio              *float64                             `json:"image_ratio,omitempty"`
-	AudioRatio              *float64                             `json:"audio_ratio,omitempty"`
-	AudioCompletionRatio    *float64                             `json:"audio_completion_ratio,omitempty"`
-	EnableGroup             []string                             `json:"enable_groups"`
-	SupportedEndpointTypes  []constant.EndpointType              `json:"supported_endpoint_types"`
-	BillingMode             string                               `json:"billing_mode,omitempty"`
-	BillingExpr             string                               `json:"billing_expr,omitempty"`
-	BillingUsageSchema      map[string]jsplugin.UsageFieldSchema `json:"billing_usage_schema,omitempty"`
-	BillingUsageExamples    []jsplugin.UsageExample              `json:"billing_usage_examples,omitempty"`
-	PricingVersion          string                               `json:"pricing_version,omitempty"`
-	OrdinaryPricing         bool                                 `json:"ordinary_pricing,omitempty"`
-	Access                  *PricingAccess                       `json:"access,omitempty"`
-	DisplayPricing          *PricingDisplay                      `json:"display_pricing,omitempty"`
-	Performance             *PricingPerformance                  `json:"performance,omitempty"`
+	GroupRatio              map[string]float64                     `json:"group_ratio,omitempty"`
+	CompareWholeRequest     bool                                   `json:"compare_whole_request,omitempty"`
+	CustomerDiscountFactor  float64                                `json:"customer_discount_factor,omitempty"`
+	CustomerDiscountSource  string                                 `json:"customer_discount_source,omitempty"`
+	GroupDiscountFactors    map[string]float64                     `json:"group_discount_factors,omitempty"`
+	GroupDiscountSources    map[string]string                      `json:"group_discount_sources,omitempty"`
+	GroupBillingOverrides   map[string]PricingGroupBillingOverride `json:"group_billing_overrides,omitempty"`
+	BillingPluginVariants   []PricingPluginVariant                 `json:"billing_plugin_variants,omitempty"`
+	ModelName               string                                 `json:"model_name"`
+	Description             string                                 `json:"description,omitempty"`
+	Icon                    string                                 `json:"icon,omitempty"`
+	Tags                    string                                 `json:"tags,omitempty"`
+	FunctionTags            string                                 `json:"function_tags,omitempty"`
+	MaxPromptTokens         *int64                                 `json:"max_prompt_tokens,omitempty"`
+	MaxCompletionTokens     *int64                                 `json:"max_completion_tokens,omitempty"`
+	ModelCategory           string                                 `json:"model_category,omitempty"`
+	VendorID                int                                    `json:"vendor_id,omitempty"`
+	QuotaType               int                                    `json:"quota_type"`
+	ModelRatio              float64                                `json:"model_ratio"`
+	ModelPrice              float64                                `json:"model_price"`
+	OwnerBy                 string                                 `json:"owner_by"`
+	CompletionRatio         float64                                `json:"completion_ratio"`
+	CacheRatio              *float64                               `json:"cache_ratio,omitempty"`
+	CreateCacheRatio        *float64                               `json:"create_cache_ratio,omitempty"`
+	ImageRatio              *float64                               `json:"image_ratio,omitempty"`
+	AudioRatio              *float64                               `json:"audio_ratio,omitempty"`
+	AudioCompletionRatio    *float64                               `json:"audio_completion_ratio,omitempty"`
+	EnableGroup             []string                               `json:"enable_groups"`
+	SupportedEndpointTypes  []constant.EndpointType                `json:"supported_endpoint_types"`
+	BillingMode             string                                 `json:"billing_mode,omitempty"`
+	BillingExpr             string                                 `json:"billing_expr,omitempty"`
+	BillingUsageSchema      map[string]jsplugin.UsageFieldSchema   `json:"billing_usage_schema,omitempty"`
+	BillingUsageExamples    []jsplugin.UsageExample                `json:"billing_usage_examples,omitempty"`
+	PricingVersion          string                                 `json:"pricing_version,omitempty"`
+	OrdinaryPricing         bool                                   `json:"ordinary_pricing,omitempty"`
+	Access                  *PricingAccess                         `json:"access,omitempty"`
+	DisplayPricing          *PricingDisplay                        `json:"display_pricing,omitempty"`
+	Performance             *PricingPerformance                    `json:"performance,omitempty"`
 	customerPriceMultiplier float64
 	customExprCurrency      string
 }

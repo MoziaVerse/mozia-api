@@ -427,7 +427,7 @@ func TestTaskPriceBookRepricesBothFrozenQuotes(t *testing.T) {
 			previousRate := operation_setting.USDExchangeRate
 			operation_setting.USDExchangeRate = 1
 			t.Cleanup(func() { operation_setting.USDExchangeRate = previousRate })
-			book := &model.MoziaPriceBookCacheEntry{Book: model.MoziaPriceBook{Id: 2, Enabled: true}, ItemsByModel: map[string]model.MoziaPriceBookItem{name: {ModelName: name, Mode: model.MoziaPriceBookItemModeCustomExpr, CustomExpr: scenario.contract, Currency: "CNY"}}}
+			book := &model.MoziaPriceBookCacheEntry{Book: model.MoziaPriceBook{Id: 2, Enabled: true}, ItemsByKey: map[model.MoziaPriceBookItemKey]model.MoziaPriceBookItem{{ModelName: name}: {ModelName: name, Mode: model.MoziaPriceBookItemModeCustomExpr, CustomExpr: scenario.contract, Currency: "CNY"}}}
 			previous := model.SetMoziaPriceBookSnapshotForTest(&model.MoziaPriceBookSnapshot{
 				BooksByID: map[int64]*model.MoziaPriceBookCacheEntry{2: book}, UserBindings: map[int]int64{1: 2},
 				UserOverrides: map[int]map[string][]model.MoziaUserPriceOverride{1: {name: {{OfficialDiscount: 0.5}}}},
@@ -460,6 +460,53 @@ func TestTaskPriceBookRepricesBothFrozenQuotes(t *testing.T) {
 			assert.Equal(t, float64(4), settled.UsageFacts["seconds"])
 		})
 	}
+}
+
+func TestTaskSubmitSyncsAutoGroupBeforePriceBookResolution(t *testing.T) {
+	database := setupRelayChannelDB(t)
+	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Reseller{}, &model.ResellerCustomer{}, &model.ResellerPriceRule{}, &model.UserSSO{}))
+	const name = "declared-model"
+	saveBillingConfig(t)
+	previousRate := operation_setting.USDExchangeRate
+	operation_setting.USDExchangeRate = 1
+	t.Cleanup(func() { operation_setting.USDExchangeRate = previousRate })
+
+	book := &model.MoziaPriceBookCacheEntry{
+		Book: model.MoziaPriceBook{Id: 1, Code: model.MoziaPlatformDefaultPriceBookCode, IsDefault: true, DefaultOfficialDiscount: 1, Enabled: true},
+		ItemsByKey: map[model.MoziaPriceBookItemKey]model.MoziaPriceBookItem{
+			{GroupName: "video_vip", ModelName: name}: {
+				GroupName:  "video_vip",
+				ModelName:  name,
+				Mode:       model.MoziaPriceBookItemModeCustomExpr,
+				CustomExpr: `tier("group_contract", (u("seconds") ?? 1) * 0.25)`,
+				Currency:   "CNY",
+			},
+		},
+	}
+	previous := model.SetMoziaPriceBookSnapshotForTest(&model.MoziaPriceBookSnapshot{
+		DefaultBook:   book,
+		BooksByID:     map[int64]*model.MoziaPriceBookCacheEntry{1: book},
+		UserBindings:  map[int]int64{},
+		UserOverrides: map[int]map[string][]model.MoziaUserPriceOverride{},
+	})
+	t.Cleanup(func() { model.SetMoziaPriceBookSnapshotForTest(previous) })
+
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"billing_setting.billing_mode": `{"declared-model":"tiered_expr"}`,
+		"billing_setting.billing_expr": `{"declared-model":"tier(\"official\", (u(\"seconds\") ?? 1) * 1.0)"}`,
+	}))
+	ctx, info := newTaskSubmitContext(t, name, "")
+	ctx.Set("group", "auto")
+	ctx.Set("auto_group", "video_vip")
+	info.UserId, info.UserGroup, info.UsingGroup, info.OriginModelName = 1, "default", "auto", name
+	pinMappingOrderPlugin(t, ctx, billingFallbackPlugin)
+	info.Billing = &imageReservation{limit: 0}
+	_, taskErr := RelayTaskSubmit(ctx, info)
+	require.NotNil(t, taskErr)
+	require.NotNil(t, info.TieredBillingSnapshot, "%+v", taskErr)
+	assert.Equal(t, "video_vip", info.UsingGroup)
+	assert.Equal(t, "group_contract", info.TieredBillingSnapshot.EstimatedTier)
+	assert.Equal(t, 125000, info.PriceData.Quota)
 }
 
 func TestSharedTaskBillingExpressionSelectionAndFrozenSettlement(t *testing.T) {

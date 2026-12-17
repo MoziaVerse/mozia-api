@@ -38,7 +38,10 @@ import {
 import { CachedPriceCell } from '../components/cached-price-cell'
 import { ModelCard } from '../components/model-card'
 import { ModelCardGrid } from '../components/model-card-grid'
+import { ModelDetailsContent } from '../components/model-details'
 import type { PricingModel } from '../types'
+
+vi.mock('@visactor/react-vchart', () => ({ VChart: () => null }))
 
 function pricingModel(overrides: Partial<PricingModel> = {}): PricingModel {
   return {
@@ -848,5 +851,92 @@ describe('model cards', () => {
     expect(spans).toHaveLength(1)
     expect(spans[0]).toHaveClass('bg-amber-500')
     vi.useRealTimers()
+  })
+
+  it('shows per-group discount tags without exposing price book wording to customers', () => {
+    const model = pricingModel({
+      model_name: 'claude-opus-4-7',
+      model_ratio: 5,
+      completion_ratio: 5,
+      enable_groups: ['claude_prime', 'aws_bedrock'],
+      group_ratio: { claude_prime: 0.35, aws_bedrock: 0.64 },
+      customer_discount_factor: 0.35,
+      customer_discount_source: 'price_book',
+      group_discount_factors: { claude_prime: 0.35, aws_bedrock: 0.64 },
+      group_discount_sources: {
+        claude_prime: 'price_book',
+        aws_bedrock: 'user_override',
+      },
+    })
+
+    const { rerender } = render(<ModelCard model={model} onClick={vi.fn()} />)
+    expect(screen.getByText('From 65% off')).toBeVisible()
+    expect(screen.getByText('$3.5')).toBeVisible()
+    expect(screen.getByText('$10')).toHaveClass('line-through')
+    expect(
+      screen.queryByText(/Price book|Personal discount|价目表/i)
+    ).toBeNull()
+
+    rerender(
+      <ModelCard model={model} selectedGroup='aws_bedrock' onClick={vi.fn()} />
+    )
+    expect(screen.getByText('36% off')).toBeVisible()
+    expect(screen.getByText('$6.4')).toBeVisible()
+    expect(
+      screen.queryByText(/Price book|Personal discount|价目表/i)
+    ).toBeNull()
+  })
+
+  it('applies per-group custom expression overrides in CachedPriceCell and ModelDetailsContent', () => {
+    const model = pricingModel({
+      model_name: 'claude-opus-4-7',
+      model_ratio: 5,
+      completion_ratio: 5,
+      enable_groups: ['claude_prime', 'aws_bedrock'],
+      group_ratio: { claude_prime: 0.35, aws_bedrock: 1 },
+      group_discount_factors: { claude_prime: 0.35 },
+      group_discount_sources: {
+        claude_prime: 'price_book',
+        aws_bedrock: 'custom_expr',
+      },
+      group_billing_overrides: {
+        aws_bedrock: {
+          billing_expr: 'tier("ka_aws", p * 2.4 + c * 12 + cr * 0.24)',
+          factor: 1,
+        },
+      },
+    })
+
+    render(
+      <CachedPriceCell
+        model={model}
+        options={{ tokenUnit: 'M', selectedGroup: 'aws_bedrock' }}
+      />
+    )
+    expect(screen.getByText('$0.24')).toBeVisible()
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ModelDetailsContent
+          model={model}
+          groupRatio={model.group_ratio ?? {}}
+          rawGroupRatio={{ claude_prime: 1, aws_bedrock: 1 }}
+          usableGroup={{
+            claude_prime: { desc: 'Claude Prime', ratio: 1 },
+            aws_bedrock: { desc: 'AWS Bedrock', ratio: 1 },
+          }}
+          endpointMap={{}}
+          autoGroups={[]}
+          priceRate={1}
+          usdExchangeRate={1}
+          tokenUnit='M'
+        />
+      </QueryClientProvider>
+    )
+    expect(screen.getByText('Your Price')).toBeVisible()
+    expect(screen.getAllByText('65% off').length).toBeGreaterThan(0)
+    expect(screen.getByText('Contract price')).toBeVisible()
+    expect(screen.getByText('$2.4')).toBeVisible()
+    expect(screen.getByText('$12')).toBeVisible()
   })
 })
