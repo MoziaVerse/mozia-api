@@ -106,7 +106,10 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 	textOutTokens := usage.OutputTokenDetails.TextTokens
 	audioInputTokens := usage.InputTokenDetails.AudioTokens
 	audioOutTokens := usage.OutputTokenDetails.AudioTokens
-	modelRatio, _, _ := ratio_setting.GetModelRatio(modelName)
+	modelRatio := relayInfo.PriceData.ModelRatio
+	if modelRatio == 0 && relayInfo.TieredBillingSnapshot == nil {
+		modelRatio, _, _ = ratio_setting.GetModelRatio(modelName)
+	}
 	actualGroupRatio := relayInfo.PriceData.GroupRatioInfo.GroupRatio
 
 	quotaInfo := QuotaInfo{
@@ -126,6 +129,9 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 
 	quota, clamp := calculateAudioQuota(quotaInfo)
 	noteQuotaClamp(relayInfo, clamp)
+	if tiered, amount, _ := realtimeTieredQuota(relayInfo, usage); tiered {
+		quota = amount
+	}
 	customerQuota, err := CustomerQuotaForBase(relayInfo, quota)
 	if err != nil {
 		return 0, err
@@ -141,10 +147,15 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 	}
 
 	if relayInfo.Billing != nil {
-		target := relayInfo.Billing.GetPreConsumedQuota() + customerQuota
+		target, targetErr := common.QuotaFromFloatStrict(float64(relayInfo.Billing.GetPreConsumedQuota()) + float64(customerQuota))
+		if targetErr != nil {
+			return 0, targetErr
+		}
 		err = relayInfo.Billing.Reserve(target)
-	} else {
-		err = PostConsumeQuota(relayInfo, customerQuota, 0, false)
+	} else if quota > 0 {
+		if apiErr := PreConsumeBilling(ctx, quota, relayInfo); apiErr != nil {
+			return 0, apiErr
+		}
 	}
 	if err != nil {
 		return 0, err
@@ -153,18 +164,23 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 	return customerQuota, nil
 }
 
+func realtimeTieredQuota(info *relaycommon.RelayInfo, usage *dto.RealtimeUsage) (bool, int, *billingexpr.TieredResult) {
+	snap := info.TieredBillingSnapshot
+	if snap == nil {
+		return false, 0, nil
+	}
+	tokens := &dto.Usage{PromptTokens: usage.InputTokens, CompletionTokens: usage.OutputTokens}
+	tokens.PromptTokensDetails.AudioTokens = usage.InputTokenDetails.AudioTokens
+	tokens.PromptTokensDetails.CachedTokens = usage.InputTokenDetails.CachedTokens
+	tokens.CompletionTokenDetails.AudioTokens = usage.OutputTokenDetails.AudioTokens
+	params := BuildTieredTokenParams(tokens, false, billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash))
+	return TryTieredSettle(info, params, tieredOverrideParams(info, tokens, false)...)
+}
+
 func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, modelName string,
 	usage *dto.RealtimeUsage, extraContent []*common.Message) {
 
-	var tieredResult *billingexpr.TieredResult
-	tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, billingexpr.TokenParams{
-		P:   float64(usage.InputTokens),
-		C:   float64(usage.OutputTokens),
-		Len: float64(usage.InputTokens),
-	})
-	if tieredOk {
-		tieredResult = tieredRes
-	}
+	tieredOk, tieredQuota, tieredResult := realtimeTieredQuota(relayInfo, usage)
 
 	useTimeSeconds := time.Now().Unix() - relayInfo.StartTime.Unix()
 	textInputTokens := usage.InputTokenDetails.TextTokens
@@ -249,7 +265,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	logContent = append(logContent, extraContent...)
 	other := GenerateWssOtherInfo(ctx, relayInfo, usage, modelRatio, groupRatio,
 		completionRatio.InexactFloat64(), audioRatio.InexactFloat64(), audioCompletionRatio.InexactFloat64(), modelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
-	if tieredResult != nil {
+	if tieredOk {
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
 	}
 	attachQuotaSaturation(ctx, relayInfo, other)
@@ -306,7 +322,7 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		tieredUsedVars = billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash)
 	}
 	var tieredResult *billingexpr.TieredResult
-	tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, BuildTieredTokenParams(usage, false, tieredUsedVars))
+	tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, BuildTieredTokenParams(usage, false, tieredUsedVars), tieredOverrideParams(relayInfo, usage, false)...)
 	if tieredOk {
 		tieredResult = tieredRes
 	}
@@ -396,7 +412,7 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 	logContent = append(logContent, extraContent...)
 	other := GenerateAudioOtherInfo(ctx, relayInfo, usage, modelRatio, groupRatio,
 		completionRatio.InexactFloat64(), audioRatio.InexactFloat64(), audioCompletionRatio.InexactFloat64(), modelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
-	if tieredResult != nil {
+	if tieredOk {
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
 	}
 	attachQuotaSaturation(ctx, relayInfo, other)
