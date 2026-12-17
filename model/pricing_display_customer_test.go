@@ -1,14 +1,17 @@
 package model
 
 import (
-	"encoding/json"
 	"math"
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -49,7 +52,7 @@ func TestBuildPricingDisplayWholeOrderInsteadOfCheapestLines(t *testing.T) {
 		assert.InDelta(t, b*0.7, personalDisplay, 1e-8)
 		assert.InDelta(t, tc.winner, math.Min(contractDisplay, personalDisplay), 1e-8)
 	}
-	encoded, err := json.Marshal(d)
+	encoded, err := common.Marshal(d)
 	require.NoError(t, err)
 	assert.NotContains(t, string(encoded), "ceil(")
 	assert.NotContains(t, string(encoded), "billing_expr")
@@ -60,12 +63,79 @@ func TestBuildPricingDisplayWholeOrderInsteadOfCheapestLines(t *testing.T) {
 	assert.Contains(t, d.Items[0].Note, "按本次总费用较低")
 }
 
+func TestBuildPricingDisplayLegacyPersonalOffer(t *testing.T) {
+	prices, ratios := ratio_setting.ModelPrice2JSONString(), ratio_setting.ModelRatio2JSONString()
+	oldRate, oldQuota := operation_setting.USDExchangeRate, common.QuotaPerUnit
+	t.Cleanup(func() {
+		operation_setting.USDExchangeRate, common.QuotaPerUnit = oldRate, oldQuota
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices))
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(ratios))
+	})
+	operation_setting.USDExchangeRate, common.QuotaPerUnit = 1, 500000
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"legacy-call":1}`))
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"legacy-input":3}`))
+	r := MoziaResolvedCustomerPricing{Mode: MoziaPriceBookItemModeCustomExpr, CustomCurrency: "CNY", HasOverride: true, OverrideDiscount: 0.5}
+	for _, tc := range []struct {
+		contract, unit string
+		want           float64
+	}{
+		{`tier("contract", fixed(0.9))`, "request", 0.5},
+		{`tier("contract", fixed(0.25))`, "request", 0.25},
+		{`tier("contract", fixed(0.9)) * image_count`, "image", 0.5},
+	} {
+		p := Pricing{ModelName: "legacy-call", QuotaType: 1, ModelPrice: 1}
+		if tc.unit == "image" {
+			p.SupportedEndpointTypes = []constant.EndpointType{constant.EndpointTypeImageGeneration}
+		}
+		r.CustomExpr = tc.contract
+		d := p.CustomerPricingDisplayByGroup(map[string]float64{"standard": 1}, 1, func(string) MoziaResolvedCustomerPricing { return r })
+		require.Empty(t, d.Plans)
+		require.Len(t, d.Items, 1)
+		require.NotNil(t, d.Items[0].OurAmountUSD)
+		assert.Equal(t, tc.unit, d.Items[0].Unit)
+		assert.InDelta(t, tc.want, *d.Items[0].OurAmountUSD, 1e-9)
+	}
+	r.CustomExpr = `tier("contract", p * 2 + c * 10)`
+	d := BuildPricingDisplayWithResolved(Pricing{ModelName: "legacy-input", ModelRatio: 3}, 0.8, r)
+	require.Len(t, d.Plans, 2)
+	require.NotEmpty(t, d.Plans[1].Items)
+	input := d.Plans[1].Items[0]
+	assert.Equal(t, "token:input", input.Key)
+	require.NotNil(t, input.OurAmountUSD)
+	assert.InDelta(t, 2.4, *input.OurAmountUSD, 1e-9)
+}
+
+func TestBuildPricingDisplayOnlyEligibleTaskOffers(t *testing.T) {
+	r := MoziaResolvedCustomerPricing{Mode: MoziaPriceBookItemModeCustomExpr, CustomCurrency: "CNY", CustomExpr: `tier("contract", u("seconds") * 2)`, HasOverride: true, OverrideDiscount: 0.5}
+	p := Pricing{taskPricing: true, BillingMode: billing_setting.BillingModeTieredExpr, BillingUsageSchema: map[string]jsplugin.UsageFieldSchema{"seconds": {Type: "number", Unit: "second"}}}
+	for _, base := range []string{"", `tier("call", fixed(1))`, `tier("chat", p * 0.2)`} {
+		p.BillingExpr = base
+		d := BuildPricingDisplayWithResolved(p, 1, r)
+		require.Empty(t, d.Plans)
+		require.Len(t, d.Items, 1)
+		assert.Equal(t, "second", d.Items[0].Unit)
+	}
+	p.BillingExpr = `tier("base", u("seconds") * 3)`
+	d := BuildPricingDisplayWithResolved(p, 1, r)
+	require.Len(t, d.Plans, 2)
+	r.CustomExpr = `tier("contract", u("unknown") * 0.5)`
+	d = BuildPricingDisplayWithResolved(p, 1, r)
+	require.Empty(t, d.Plans)
+	require.Len(t, d.Items, 1)
+	assert.Equal(t, "dynamic", d.Items[0].Unit)
+}
+
 func TestBuildPricingDisplayUsesCurrentAccountAndActiveDiscount(t *testing.T) {
 	const m = "pricebook-switch-test"
 	def := &MoziaPriceBookCacheEntry{Book: MoziaPriceBook{Id: 1, Enabled: true, IsDefault: true, DefaultOfficialDiscount: 0.8}}
 	snap := emptyMoziaPriceBookSnapshot()
 	snap.DefaultBook = def
-	snap.BooksByID[2] = &MoziaPriceBookCacheEntry{Book: MoziaPriceBook{Id: 2, Enabled: true, DefaultOfficialDiscount: 0.3}, ItemsByModel: map[string]MoziaPriceBookItem{m: {Mode: MoziaPriceBookItemModeCustomExpr, Currency: "CNY", CustomExpr: `tier("base", ceil(u("seconds"))*0.9 + max(0,u("input_images")-5)*0.2)`}}}
+	snap.BooksByID[2] = &MoziaPriceBookCacheEntry{
+		Book: MoziaPriceBook{Id: 2, Enabled: true, DefaultOfficialDiscount: 0.3},
+		ItemsByKey: map[MoziaPriceBookItemKey]MoziaPriceBookItem{
+			{ModelName: m}: {Mode: MoziaPriceBookItemModeCustomExpr, Currency: "CNY", CustomExpr: `tier("base", ceil(u("seconds"))*0.9 + max(0,u("input_images")-5)*0.2)`},
+		},
+	}
 	snap.UserBindings[2] = 2
 	snap.UserOverrides[3] = map[string][]MoziaUserPriceOverride{m: {{OfficialDiscount: 0.7}}}
 	snap.UserOverrides[4] = map[string][]MoziaUserPriceOverride{m: {{OfficialDiscount: 0.7, ExpiresAt: time.Now().Unix() - 1}}}

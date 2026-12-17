@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
@@ -53,6 +54,30 @@ type PricingOfficialDiscount struct {
 	BaseMax  string `json:"base_max"`
 }
 
+// Ordinary requests compete against the same expression used for settlement,
+// including converted per-request and token prices. Task quotes use the
+// executing provider's expression and cannot compete against a chat price.
+func personalPricingBaseline(pricing Pricing, contract string) (string, float64, error) {
+	if pricing.taskPricing || billingexpr.UsedVars(contract)["u"] || billingexpr.UsedVars(pricing.BillingExpr)["u"] {
+		if pricing.BillingMode != billing_setting.BillingModeTieredExpr ||
+			!billing_setting.TaskPriceExpr(pricing.BillingExpr, true, false) || billingexpr.UsesFixedPricing(pricing.BillingExpr) {
+			return "", 0, nil
+		}
+		return pricing.BillingExpr, platformExprBaseUnitScale(pricing), nil
+	}
+	if pricing.BillingMode == billing_setting.BillingModeTieredExpr && strings.TrimSpace(pricing.BillingExpr) != "" {
+		return pricing.BillingExpr, platformExprBaseUnitScale(pricing), nil
+	}
+	image := slices.Contains(pricing.SupportedEndpointTypes, constant.EndpointTypeImageGeneration) || common.IsImageGenerationModel(pricing.ModelName)
+	return ActivePriceBookBaseline(pricing.ModelName, image, nil)
+}
+
+func comparableFixedPrices(contract, offer []PricingDisplayItem) bool {
+	return len(contract) == 1 && len(offer) == 1 && contract[0].Key == offer[0].Key &&
+		(contract[0].Key == "task:request" || contract[0].Key == "task:image") &&
+		contract[0].OurAmountUSD != nil && offer[0].OurAmountUSD != nil
+}
+
 func resolveCustomerPricingDisplay(
 	pricing Pricing,
 	baseExprScale float64,
@@ -67,14 +92,12 @@ func resolveCustomerPricingDisplay(
 		customExpr = resolved.CustomExpr
 		discountSource = "custom_expr"
 		if resolved.HasOverride && resolved.OverrideDiscount > 0 {
-			base, scale, err := ActivePriceBookBaseline(pricing.ModelName, false, nil)
+			base, scale, err := personalPricingBaseline(pricing, resolved.CustomExpr)
 			if err == nil && base != "" {
 				offerFactor := scale * resolved.OverrideDiscount
 				contract := extractExprPricingItems(resolved.CustomExpr, factor, pricing.BillingUsageSchema)
 				offer := extractExprPricingItems(base, offerFactor, pricing.BillingUsageSchema)
-				if len(contract) == 1 && len(offer) == 1 && contract[0].Key == offer[0].Key &&
-					(contract[0].Key == "task:request" || contract[0].Key == "task:image") &&
-					contract[0].OurAmountUSD != nil && offer[0].OurAmountUSD != nil {
+				if comparableFixedPrices(contract, offer) {
 					if *offer[0].OurAmountUSD < *contract[0].OurAmountUSD {
 						customExpr, factor = base, offerFactor
 						discountFactor = resolved.OverrideDiscount
@@ -404,10 +427,6 @@ func unavailableItems(modelName, reason, note string) []PricingDisplayItem {
 const wholeOrderNote = "按本次总费用较低的方案结算，两套价目不叠加。"
 
 func buildResolvedDisplay(pricing Pricing, group float64, resolved MoziaResolvedCustomerPricing) *PricingDisplay {
-	if resolved.Mode == MoziaPriceBookItemModeCustomExpr && (pricing.taskPricing || billingexpr.UsedVars(pricing.BillingExpr)["u"]) && !billingexpr.UsedVars(resolved.CustomExpr)["u"] {
-		// Task billing only replaces the task expression with contracts that read task facts.
-		return &PricingDisplay{Version: PricingDisplayVersion, Items: unavailableItems(pricing.ModelName, "unsupported_expression", "合同规则与当前任务的计费方式不一致")}
-	}
 	if resolved.Mode != MoziaPriceBookItemModeCustomExpr {
 		return BuildPricingDisplay(pricing, group*resolved.OfficialFactor)
 	}
@@ -415,21 +434,45 @@ func buildResolvedDisplay(pricing Pricing, group float64, resolved MoziaResolved
 	if !ok || customScale <= 0 || strings.TrimSpace(resolved.CustomExpr) == "" {
 		return &PricingDisplay{Version: PricingDisplayVersion, Items: unavailableItems(pricing.ModelName, "missing_configuration", "合同价的币种或规则待确认")}
 	}
+	task := pricing.taskPricing || billingexpr.UsedVars(pricing.BillingExpr)["u"]
+	if task && (!billingexpr.UsedVars(resolved.CustomExpr)["u"] || billingexpr.UsesFixedPricing(resolved.CustomExpr) ||
+		billingexpr.UsesChatQuantities(resolved.CustomExpr) || len(pricing.BillingUsageSchema) > 0 && !billing_setting.TaskExprCompatible(resolved.CustomExpr, pricing.BillingUsageSchema)) {
+		return &PricingDisplay{Version: PricingDisplayVersion, Items: unavailableItems(pricing.ModelName, "unsupported_expression", "合同规则与当前任务的计费方式不一致")}
+	}
 	items := extractExprPricingItems(resolved.CustomExpr, customScale*group, pricing.BillingUsageSchema)
 	if len(items) == 0 {
 		items = unavailableItems(pricing.ModelName, "unsupported_expression", "合同规则无法提前拆出完整单价")
 	}
 	display := &PricingDisplay{Version: PricingDisplayVersion, Items: items}
-	attachOfficialPricing(display, pricing)
-	// Both task and token settlement evaluate the eligible base expression at
-	// the personal factor, not the attached official reference items. Fixed and
-	// token legacy rows alone do not create a competing expression.
-	if resolved.HasOverride && resolved.OverrideDiscount > 0 && pricing.BillingMode == billing_setting.BillingModeTieredExpr && strings.TrimSpace(pricing.BillingExpr) != "" {
-		personal := BuildPricingDisplay(pricing, group*resolved.OverrideDiscount)
-		display.Plans = []PricingDisplayPlan{{Label: "合同价", Items: display.Items}, {Label: "个人优惠价", Items: personal.Items}}
-		display.Notes = []string{wholeOrderNote}
-		display.Items = []PricingDisplayItem{}
+	if !resolved.HasOverride || resolved.OverrideDiscount <= 0 {
+		attachOfficialPricing(display, pricing)
+		return display
 	}
+	base, scale, err := personalPricingBaseline(pricing, resolved.CustomExpr)
+	if err != nil || (task && base != "" && len(pricing.BillingUsageSchema) > 0 && !billing_setting.TaskExprCompatible(base, pricing.BillingUsageSchema)) {
+		return &PricingDisplay{Version: PricingDisplayVersion, Items: unavailableItems(pricing.ModelName, "missing_configuration", "个人优惠的基础计费规则待确认")}
+	}
+	if base == "" {
+		attachOfficialPricing(display, pricing)
+		return display
+	}
+	offer := extractExprPricingItems(base, scale*group*resolved.OverrideDiscount, pricing.BillingUsageSchema)
+	if comparableFixedPrices(items, offer) {
+		if *offer[0].OurAmountUSD < *items[0].OurAmountUSD {
+			display.Items = offer
+		}
+		attachOfficialPricing(display, pricing)
+		return display
+	}
+	if len(offer) == 0 {
+		offer = unavailableItems(pricing.ModelName, "unsupported_expression", "个人优惠规则无法提前拆出完整单价")
+	}
+	personal := &PricingDisplay{Items: offer}
+	attachOfficialPricing(display, pricing)
+	attachOfficialPricing(personal, pricing)
+	display.Plans = []PricingDisplayPlan{{Label: "合同价", Items: display.Items}, {Label: "个人优惠价", Items: personal.Items}}
+	display.Notes = []string{wholeOrderNote}
+	display.Items = []PricingDisplayItem{}
 	return display
 }
 
