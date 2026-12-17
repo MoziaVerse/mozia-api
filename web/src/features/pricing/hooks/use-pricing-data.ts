@@ -21,16 +21,25 @@ import { useMemo } from 'react'
 
 import { useStatus } from '@/hooks/use-status'
 import { requireServerSuccess } from '@/lib/server-error-message'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { getPricing } from '../api'
 
-export function usePricingData(enabled = true) {
+export interface UsePricingDataOptions {
+  staleTime?: number
+}
+
+export function usePricingData(
+  enabled = true,
+  options?: UsePricingDataOptions
+) {
   const { status } = useStatus()
+  const userId = useAuthStore((s) => s.auth.user?.id)
 
   const { data, isLoading, error, refetch } = useQuery({
-    queryKey: ['pricing'],
+    queryKey: userId ? ['pricing', userId] : ['pricing'],
     queryFn: async () => requireServerSuccess(await getPricing()),
-    staleTime: 5 * 60 * 1000,
+    staleTime: options?.staleTime ?? 5 * 60 * 1000,
     enabled,
   })
 
@@ -68,6 +77,7 @@ export function usePricingData(enabled = true) {
     models,
     vendors: data?.vendors ?? [],
     groupRatio: data?.group_ratio ?? {},
+    groupDiscountFactors: data?.group_discount_factors ?? {},
     usableGroup: data?.usable_group ?? {},
     endpointMap: data?.supported_endpoint ?? {},
     autoGroups: data?.auto_groups ?? [],

@@ -28,7 +28,11 @@ import {
   getDynamicPricingSummary,
   isUnconfiguredTaskUsageModel,
 } from '../lib/dynamic-price'
-import { isTokenBasedModel } from '../lib/model-helpers'
+import {
+  getEffectiveDisplayGroup,
+  isTokenBasedModel,
+  withGroupBillingOverride,
+} from '../lib/model-helpers'
 import { withBasePricing } from '../lib/plugin-pricing'
 import { formatPrice, stripTrailingZeros } from '../lib/price'
 import type { PricingModel } from '../types'
@@ -49,7 +53,15 @@ export function CachedPriceCell(props: {
 
   const tokenUnitLabel = tokenUnit === 'K' ? '1K' : '1M'
 
-  const model = useMemo(() => withBasePricing(props.model), [props.model])
+  const effectiveGroup = useMemo(
+    () => getEffectiveDisplayGroup(props.model, selectedGroup),
+    [props.model, selectedGroup]
+  )
+  const model = useMemo(
+    () =>
+      withGroupBillingOverride(withBasePricing(props.model), effectiveGroup),
+    [props.model, effectiveGroup]
+  )
   const currency = useSystemConfigStore((state) => state.config.currency)
   const billingTime = useBillingTime(model.billing_expr)
   const dynamicSummary = useMemo(

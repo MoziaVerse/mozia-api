@@ -380,7 +380,7 @@ func SetApiRouter(router *gin.Engine) {
 		}
 		groupRoute := apiRouter.Group("/group")
 		groupRoute.Use(middleware.AdminAuth())
-		groupRoute.Use(middleware.RequirePermission(authz.UserManageRead))
+		groupRoute.Use(middleware.RequireAnyPermission(authz.UserManageRead, authz.ModelPricingRead, authz.UserRatioRead))
 		{
 			groupRoute.GET("/", controller.GetGroups)
 		}
@@ -560,6 +560,7 @@ func SetMoziaManagerRouter(router *gin.Engine) {
 	{
 		priceBookRoute.GET("/", middleware.RequirePermission(authz.ModelPricingRead), controller.GetMoziaPriceBooks)
 		priceBookRoute.POST("/", middleware.RequirePermission(authz.ModelPricingWrite), controller.CreateMoziaPriceBook)
+		priceBookRoute.POST("/:id/clone", middleware.RequirePermission(authz.ModelPricingWrite), controller.CloneMoziaPriceBook)
 		priceBookRoute.PUT("/:id", middleware.RequirePermission(authz.ModelPricingWrite), controller.UpdateMoziaPriceBook)
 		priceBookRoute.DELETE("/:id", middleware.RequirePermission(authz.ModelPricingWrite), controller.DeleteMoziaPriceBook)
 		priceBookRoute.PUT("/:id/items", middleware.RequirePermission(authz.ModelPricingWrite), controller.UpsertMoziaPriceBookItem)

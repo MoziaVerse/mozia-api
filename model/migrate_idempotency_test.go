@@ -395,8 +395,49 @@ func TestExternalDatabaseMigrationAndUpgrade(t *testing.T) {
 			OfficialDiscount: 0.65,
 		})
 		require.NoError(t, err)
+		_, err = UpsertMoziaPriceBookItem(kaBook.Id, MoziaPriceBookItem{
+			GroupName:        "aws_bedrock",
+			ModelName:        MoziaPriceBookWildcardModel,
+			Mode:             MoziaPriceBookItemModeOfficialDiscount,
+			OfficialDiscount: 0.64,
+		})
+		require.NoError(t, err)
+		_, err = UpsertMoziaPriceBookItem(kaBook.Id, MoziaPriceBookItem{
+			GroupName:        "aws_bedrock",
+			ModelName:        "deepseek-v3",
+			Mode:             MoziaPriceBookItemModeOfficialDiscount,
+			OfficialDiscount: 0.70,
+		})
+		require.NoError(t, err)
+		assert.True(t, DB.Migrator().HasIndex(&MoziaPriceBookItem{}, "uq_mozia_price_book_item_group"))
+		assert.True(t, DB.Migrator().HasIndex(&MoziaUserPriceOverride{}, "uq_mozia_user_price_override_group"))
+		dupGroupItemErr := DB.Create(&MoziaPriceBookItem{
+			PriceBookId:      kaBook.Id,
+			GroupName:        "aws_bedrock",
+			ModelName:        "deepseek-v3",
+			Mode:             MoziaPriceBookItemModeOfficialDiscount,
+			OfficialDiscount: 0.72,
+		}).Error
+		assert.Error(t, dupGroupItemErr, "duplicate (price_book_id, group_name, model_name) must fail unique constraint")
+
+		clonedBook, err := CloneMoziaPriceBook(kaBook.Id, MoziaPriceBook{
+			Code:                    "ka_3db_clone",
+			Name:                    "KA 3DB Clone",
+			DefaultOfficialDiscount: 0.80,
+			Enabled:                 true,
+		})
+		require.NoError(t, err)
+		assert.Len(t, clonedBook.Items, 3)
+
 		_, err = UpsertMoziaUserPriceBookBinding(walletUser.Id, kaBook.Id, "3DB KA")
 		require.NoError(t, err)
+		// Verify 4-level precedence before user override:
+		// P1 (aws_bedrock, deepseek-v3)=0.70 > P2 (aws_bedrock, *)=0.64 > P3 ("", deepseek-v3)=0.65 > P4 default=0.75
+		assert.InDelta(t, 0.70, ResolveMoziaCustomerPricingForGroup(walletUser.Id, "aws_bedrock", "deepseek-v3", "deepseek-v3").OfficialFactor, 1e-9)
+		assert.InDelta(t, 0.64, ResolveMoziaCustomerPricingForGroup(walletUser.Id, "aws_bedrock", "claude-opus-4-7", "claude-opus-4-7").OfficialFactor, 1e-9)
+		assert.InDelta(t, 0.65, ResolveMoziaCustomerPricingForGroup(walletUser.Id, "default", "deepseek-v3", "deepseek-v3").OfficialFactor, 1e-9)
+		assert.InDelta(t, 0.75, ResolveMoziaCustomerPricingForGroup(walletUser.Id, "default", "claude-opus-4-7", "claude-opus-4-7").OfficialFactor, 1e-9)
+
 		_, err = UpsertMoziaUserPriceOverride(MoziaUserPriceOverride{
 			UserId:           walletUser.Id,
 			ModelName:        "deepseek-v3",
@@ -404,8 +445,18 @@ func TestExternalDatabaseMigrationAndUpgrade(t *testing.T) {
 			OfficialDiscount: 0.5,
 		})
 		require.NoError(t, err)
+		_, err = UpsertMoziaUserPriceOverride(MoziaUserPriceOverride{
+			UserId:           walletUser.Id,
+			GroupName:        "aws_bedrock",
+			ModelName:        "deepseek-v3",
+			Source:           "scenario_pack",
+			OfficialDiscount: 0.45,
+		})
+		require.NoError(t, err)
 		resolved := ResolveMoziaCustomerPricing(walletUser.Id, "deepseek-v3", "deepseek-v3")
 		assert.InDelta(t, 0.5, resolved.OfficialFactor, 1e-9)
+		resolvedAws := ResolveMoziaCustomerPricingForGroup(walletUser.Id, "aws_bedrock", "deepseek-v3", "deepseek-v3")
+		assert.InDelta(t, 0.45, resolvedAws.OfficialFactor, 1e-9)
 
 		// Verify Phase 2.1 Dual-Ledger ResellerAccount, ResellerPricePlan, multi-tenant UserSSO,
 		// and ResellerUsageDaily (both seed INSERT and OnConflict/UPDATE paths) on real DB dialect.
@@ -648,6 +699,61 @@ func TestExternalDatabaseMigrationAndUpgrade(t *testing.T) {
 					")").Error)
 			}
 
+			// Seed pre-group price book tables matching the previous release's GORM AutoMigrate schema
+			// (no group_name column, legacy unique indexes) to verify in-place upgrade drops legacy
+			// unique indexes, preserves existing rows, and emits zero ALTER TABLE on second boot.
+			type legacyMoziaPriceBook struct {
+				Id                      int64   `gorm:"primaryKey;autoIncrement"`
+				Code                    string  `gorm:"type:varchar(128);not null;uniqueIndex:uq_mozia_price_book_code"`
+				Name                    string  `gorm:"type:varchar(191);not null"`
+				Kind                    string  `gorm:"type:varchar(32);not null;index"`
+				ResellerId              int     `gorm:"not null;index"`
+				IsDefault               bool    `gorm:"not null;index"`
+				DefaultOfficialDiscount float64 `gorm:"not null"`
+				Description             string  `gorm:"type:text;not null"`
+				Enabled                 bool    `gorm:"not null"`
+				CreatedAt               int64   `gorm:"autoCreateTime"`
+				UpdatedAt               int64   `gorm:"autoUpdateTime"`
+			}
+			type legacyMoziaPriceBookItem struct {
+				Id               int64   `gorm:"primaryKey;autoIncrement"`
+				PriceBookId      int64   `gorm:"type:bigint;not null;uniqueIndex:uq_mozia_price_book_item,priority:1"`
+				ModelName        string  `gorm:"type:varchar(191);not null;uniqueIndex:uq_mozia_price_book_item,priority:2"`
+				Mode             string  `gorm:"type:varchar(32);not null"`
+				OfficialDiscount float64 `gorm:"not null"`
+				Currency         string  `gorm:"type:varchar(8);not null"`
+				CustomExpr       string  `gorm:"type:text;not null"`
+				Note             string  `gorm:"type:text;not null"`
+				CreatedAt        int64   `gorm:"autoCreateTime"`
+				UpdatedAt        int64   `gorm:"autoUpdateTime"`
+			}
+			type legacyMoziaUserPriceOverride struct {
+				Id               int64   `gorm:"primaryKey;autoIncrement"`
+				UserId           int     `gorm:"not null;index;uniqueIndex:uq_mozia_user_price_override,priority:1"`
+				ModelName        string  `gorm:"type:varchar(191);not null;index;uniqueIndex:uq_mozia_user_price_override,priority:2"`
+				Source           string  `gorm:"type:varchar(128);not null;uniqueIndex:uq_mozia_user_price_override,priority:3"`
+				OfficialDiscount float64 `gorm:"not null"`
+				ExpiresAt        int64   `gorm:"type:bigint;not null;index"`
+				Note             string  `gorm:"type:varchar(512);not null"`
+				CreatedAt        int64   `gorm:"autoCreateTime"`
+				UpdatedAt        int64   `gorm:"autoUpdateTime"`
+			}
+			require.NoError(t, seedDB.Table("mozia_price_books").AutoMigrate(&legacyMoziaPriceBook{}))
+			require.NoError(t, seedDB.Table("mozia_price_book_items").AutoMigrate(&legacyMoziaPriceBookItem{}))
+			require.NoError(t, seedDB.Table("mozia_user_price_overrides").AutoMigrate(&legacyMoziaUserPriceOverride{}))
+			require.NoError(t, seedDB.Exec(
+				"INSERT INTO mozia_price_books (code, name, kind, reseller_id, is_default, default_official_discount, description, enabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+				MoziaPlatformDefaultPriceBookCode, "Default", MoziaPriceBookKindPlatformDirect, 0, true, 1.0, "", true,
+			).Error)
+			require.NoError(t, seedDB.Exec(
+				"INSERT INTO mozia_price_book_items (price_book_id, model_name, mode, official_discount, currency, custom_expr, note) VALUES (?, ?, ?, ?, ?, ?, ?)",
+				1, "claude-opus-4-7", MoziaPriceBookItemModeOfficialDiscount, 0.8, "", "", "",
+			).Error)
+			require.NoError(t, seedDB.Exec(
+				"INSERT INTO mozia_user_price_overrides (user_id, model_name, source, official_discount, expires_at, note) VALUES (?, ?, ?, ?, ?, ?)",
+				42, "claude-opus-4-7", "promo", 0.6, 0, "",
+			).Error)
+
 			require.NoError(t, seedDB.AutoMigrate(&MoziaWalletBalance{}, &Task{}, &Reseller{}, &ResellerDomain{}, &ResellerMember{}, &ResellerPriceRule{}, &ResellerRequestSettlement{}, &Channel{}, &Option{}))
 			require.NoError(t, seedDB.Create(&Option{
 				Key: billing_setting.OfficialPricingOptionKey,
@@ -825,6 +931,43 @@ func TestExternalDatabaseMigrationAndUpgrade(t *testing.T) {
 			assert.InDelta(t, 0.8, unboundResolved.OfficialFactor, 1e-6)
 			user1Resolved := ResolveMoziaCustomerPricing(1, "kimi-k2.5", "kimi-k2.5")
 			assert.InDelta(t, 0.6, user1Resolved.OfficialFactor, 1e-6)
+
+			// Verify pre-group price book unique indexes were replaced by group-scoped composite indexes,
+			// seeded legacy rows survived with empty group_name, and group-scoped rows coexist.
+			assert.False(t, DB.Migrator().HasIndex(&MoziaPriceBookItem{}, "uq_mozia_price_book_item"))
+			assert.True(t, DB.Migrator().HasIndex(&MoziaPriceBookItem{}, "uq_mozia_price_book_item_group"))
+			assert.False(t, DB.Migrator().HasIndex(&MoziaUserPriceOverride{}, "uq_mozia_user_price_override"))
+			assert.True(t, DB.Migrator().HasIndex(&MoziaUserPriceOverride{}, "uq_mozia_user_price_override_group"))
+
+			_, err = UpsertMoziaPriceBookItem(1, MoziaPriceBookItem{
+				GroupName:        "aws_bedrock",
+				ModelName:        "claude-opus-4-7",
+				Mode:             MoziaPriceBookItemModeOfficialDiscount,
+				OfficialDiscount: 0.64,
+			})
+			require.NoError(t, err)
+			var upgradedClaudeItemCount int64
+			require.NoError(t, DB.Model(&MoziaPriceBookItem{}).Where("price_book_id = ? AND model_name = ?", 1, "claude-opus-4-7").Count(&upgradedClaudeItemCount).Error)
+			assert.Equal(t, int64(2), upgradedClaudeItemCount)
+			assert.InDelta(t, 0.64, ResolveMoziaCustomerPricingForGroup(9999, "aws_bedrock", "claude-opus-4-7", "claude-opus-4-7").OfficialFactor, 1e-9)
+			assert.InDelta(t, 0.80, ResolveMoziaCustomerPricingForGroup(9999, "default", "claude-opus-4-7", "claude-opus-4-7").OfficialFactor, 1e-9)
+
+			_, err = UpsertMoziaUserPriceOverride(MoziaUserPriceOverride{
+				UserId:           42,
+				GroupName:        "aws_bedrock",
+				ModelName:        "claude-opus-4-7",
+				Source:           "promo",
+				OfficialDiscount: 0.55,
+			})
+			require.NoError(t, err)
+			var upgradedClaudeOvCount int64
+			require.NoError(t, DB.Model(&MoziaUserPriceOverride{}).Where("user_id = ? AND model_name = ? AND source = ?", 42, "claude-opus-4-7", "promo").Count(&upgradedClaudeOvCount).Error)
+			assert.Equal(t, int64(2), upgradedClaudeOvCount)
+			assert.InDelta(t, 0.55, ResolveMoziaCustomerPricingForGroup(42, "aws_bedrock", "claude-opus-4-7", "claude-opus-4-7").OfficialFactor, 1e-9)
+			assert.InDelta(t, 0.60, ResolveMoziaCustomerPricingForGroup(42, "default", "claude-opus-4-7", "claude-opus-4-7").OfficialFactor, 1e-9)
+
+			// Verify second-boot migrateDB() after in-place upgrade is idempotent.
+			require.NoError(t, migrateDB())
 
 			// Verify Phase 2.1 Reseller V2 migration, double-run idempotency, subagent retirement,
 			// transitional wholesale credit seeding, daily rollup backfill, multi-tenant uniqueness,
@@ -1111,4 +1254,125 @@ func TestMigrateLegacyProductionOfficialPricingItemsAndZeroGroupRatios(t *testin
 	require.NoError(t, err)
 	assert.Equal(t, int64(255531), usageRes.Summary.PromptTokens)
 	assert.Equal(t, int64(255104), usageRes.Summary.CachedTokens)
+}
+
+func TestEnsureMoziaPriceBookGroupIndexesUpgradeAndIdempotency(t *testing.T) {
+	prevDB := DB
+	prevLogDB := LOG_DB
+	prevRedis := common.RedisEnabled
+	prevMainType := common.MainDatabaseType()
+	prevLogType := common.LogDatabaseType()
+	prevSnap := SetMoziaPriceBookSnapshotForTest(nil)
+	t.Cleanup(func() {
+		SetMoziaPriceBookSnapshotForTest(prevSnap)
+		DB = prevDB
+		LOG_DB = prevLogDB
+		common.RedisEnabled = prevRedis
+		common.SetDatabaseTypes(prevMainType, prevLogType)
+	})
+
+	common.RedisEnabled = false
+	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	dbPath := filepath.Join(t.TempDir(), "pricebook-group-upgrade.db")
+	testDB, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{
+		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
+	})
+	require.NoError(t, err)
+	sqlDB, err := testDB.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	DB = testDB
+	LOG_DB = testDB
+
+	// Simulate pre-group-dimension schema where unique indexes lacked group_name.
+	require.NoError(t, DB.Exec(`CREATE TABLE mozia_price_books (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		code VARCHAR(128) NOT NULL,
+		name VARCHAR(191) NOT NULL,
+		kind VARCHAR(32) NOT NULL,
+		reseller_id INTEGER NOT NULL DEFAULT 0,
+		is_default BOOLEAN NOT NULL DEFAULT 0,
+		default_official_discount REAL NOT NULL DEFAULT 1,
+		description TEXT NOT NULL DEFAULT '',
+		enabled BOOLEAN NOT NULL DEFAULT 1,
+		created_at INTEGER,
+		updated_at INTEGER
+	)`).Error)
+	require.NoError(t, DB.Exec(`CREATE TABLE mozia_price_book_items (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		price_book_id INTEGER NOT NULL,
+		model_name VARCHAR(191) NOT NULL,
+		mode VARCHAR(32) NOT NULL,
+		official_discount REAL NOT NULL DEFAULT 1,
+		currency VARCHAR(8) NOT NULL DEFAULT '',
+		custom_expr TEXT NOT NULL DEFAULT '',
+		note TEXT NOT NULL DEFAULT '',
+		created_at INTEGER,
+		updated_at INTEGER
+	)`).Error)
+	require.NoError(t, DB.Exec(`CREATE UNIQUE INDEX uq_mozia_price_book_item ON mozia_price_book_items (price_book_id, model_name)`).Error)
+	require.NoError(t, DB.Exec(`CREATE TABLE mozia_user_price_overrides (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		user_id INTEGER NOT NULL,
+		model_name VARCHAR(191) NOT NULL,
+		source VARCHAR(128) NOT NULL,
+		official_discount REAL NOT NULL DEFAULT 1,
+		expires_at INTEGER NOT NULL DEFAULT 0,
+		note VARCHAR(512) NOT NULL DEFAULT '',
+		created_at INTEGER,
+		updated_at INTEGER
+	)`).Error)
+	require.NoError(t, DB.Exec(`CREATE UNIQUE INDEX uq_mozia_user_price_override ON mozia_user_price_overrides (user_id, model_name, source)`).Error)
+
+	require.NoError(t, DB.Exec(`INSERT INTO mozia_price_books (id, code, name, kind, reseller_id, is_default, default_official_discount, description, enabled) VALUES (1, 'platform_default', 'Default', 'platform_direct', 0, 1, 1, '', 1)`).Error)
+	require.NoError(t, DB.Exec(`INSERT INTO mozia_price_book_items (price_book_id, model_name, mode, official_discount, currency, custom_expr, note) VALUES (1, 'claude-opus-4-7', 'official_discount', 0.8, '', '', '')`).Error)
+	require.NoError(t, DB.Exec(`INSERT INTO mozia_user_price_overrides (user_id, model_name, source, official_discount, expires_at, note) VALUES (42, 'claude-opus-4-7', 'promo', 0.6, 0, '')`).Error)
+
+	// Upgrade migration twice to verify legacy index drop + new composite unique index + idempotency.
+	for range 2 {
+		require.NoError(t, DB.AutoMigrate(&MoziaPriceBook{}, &MoziaPriceBookItem{}, &MoziaUserPriceBookBinding{}, &MoziaUserPriceOverride{}))
+		require.NoError(t, EnsureMoziaPriceBookGroupIndexes())
+	}
+
+	assert.False(t, DB.Migrator().HasIndex(&MoziaPriceBookItem{}, "uq_mozia_price_book_item"))
+	assert.True(t, DB.Migrator().HasIndex(&MoziaPriceBookItem{}, "uq_mozia_price_book_item_group"))
+	assert.False(t, DB.Migrator().HasIndex(&MoziaUserPriceOverride{}, "uq_mozia_user_price_override"))
+	assert.True(t, DB.Migrator().HasIndex(&MoziaUserPriceOverride{}, "uq_mozia_user_price_override_group"))
+
+	// Legacy row survives with empty group_name, and adding same model in a distinct group succeeds.
+	_, err = UpsertMoziaPriceBookItem(1, MoziaPriceBookItem{
+		GroupName:        "aws_bedrock",
+		ModelName:        "claude-opus-4-7",
+		Mode:             MoziaPriceBookItemModeOfficialDiscount,
+		OfficialDiscount: 0.64,
+	})
+	require.NoError(t, err)
+
+	var itemCount int64
+	require.NoError(t, DB.Model(&MoziaPriceBookItem{}).Where("price_book_id = ? AND model_name = ?", 1, "claude-opus-4-7").Count(&itemCount).Error)
+	assert.Equal(t, int64(2), itemCount)
+
+	// Direct duplicate insert must violate the new composite unique constraint.
+	dupErr := DB.Create(&MoziaPriceBookItem{
+		PriceBookId:      1,
+		GroupName:        "aws_bedrock",
+		ModelName:        "claude-opus-4-7",
+		Mode:             MoziaPriceBookItemModeOfficialDiscount,
+		OfficialDiscount: 0.70,
+	}).Error
+	assert.Error(t, dupErr)
+
+	// Legacy override row survives and group-scoped override for same model/source coexists.
+	_, err = UpsertMoziaUserPriceOverride(MoziaUserPriceOverride{
+		UserId:           42,
+		GroupName:        "aws_bedrock",
+		ModelName:        "claude-opus-4-7",
+		Source:           "promo",
+		OfficialDiscount: 0.55,
+	})
+	require.NoError(t, err)
+
+	var ovCount int64
+	require.NoError(t, DB.Model(&MoziaUserPriceOverride{}).Where("user_id = ? AND model_name = ? AND source = ?", 42, "claude-opus-4-7", "promo").Count(&ovCount).Error)
+	assert.Equal(t, int64(2), ovCount)
 }

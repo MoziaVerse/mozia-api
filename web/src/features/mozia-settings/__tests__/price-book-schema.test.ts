@@ -108,6 +108,7 @@ describe('price-book-schema and section registry', () => {
 
     expect(
       itemSchema.safeParse({
+        group_name: '',
         model_name: 'deepseek-v3',
         mode: 'official_discount',
         official_discount: 0.85,
@@ -119,6 +120,7 @@ describe('price-book-schema and section registry', () => {
 
     expect(
       itemSchema.safeParse({
+        group_name: '',
         model_name: 'deepseek-v3',
         mode: 'custom_expr',
         official_discount: 1,
@@ -130,6 +132,7 @@ describe('price-book-schema and section registry', () => {
 
     expect(
       itemSchema.safeParse({
+        group_name: '',
         model_name: 'deepseek-v3',
         mode: 'custom_expr',
         official_discount: 1,
@@ -140,12 +143,93 @@ describe('price-book-schema and section registry', () => {
     ).toBe(true)
   })
 
+  it('validates group_name and wildcard "*" constraints on price book items and overrides', () => {
+    const itemSchema = createPriceBookItemSchema(passthroughT)
+    const overrideSchema = createUserPriceOverrideSchema(passthroughT)
+
+    // Group wildcard discount is allowed when group_name is specified.
+    expect(
+      itemSchema.safeParse({
+        group_name: 'Claude优质',
+        model_name: '*',
+        mode: 'official_discount',
+        official_discount: 0.35,
+        currency: 'CNY',
+        custom_expr: '',
+        note: '',
+      }).success
+    ).toBe(true)
+
+    // Reject ("", "*"), group_name="*", and custom_expr on "*".
+    expect(
+      itemSchema.safeParse({
+        group_name: '',
+        model_name: '*',
+        mode: 'official_discount',
+        official_discount: 0.5,
+        currency: 'CNY',
+        custom_expr: '',
+        note: '',
+      }).success
+    ).toBe(false)
+
+    expect(
+      itemSchema.safeParse({
+        group_name: '*',
+        model_name: 'claude-opus-4-7',
+        mode: 'official_discount',
+        official_discount: 0.5,
+        currency: 'CNY',
+        custom_expr: '',
+        note: '',
+      }).success
+    ).toBe(false)
+
+    expect(
+      itemSchema.safeParse({
+        group_name: 'Claude优质',
+        model_name: '*',
+        mode: 'custom_expr',
+        official_discount: 1,
+        currency: 'USD',
+        custom_expr: 'tier("x", p * 1 + c * 2)',
+        note: '',
+      }).success
+    ).toBe(false)
+
+    // Override supports optional group_name and wildcard "*", but rejects group_name="*".
+    expect(
+      overrideSchema.safeParse({
+        user_id: 396,
+        group_name: 'AWS Bedrock',
+        model_name: '*',
+        official_discount: 0.55,
+        source: 'promo_campaign',
+        expires_at_input: '',
+        note: '',
+      }).success
+    ).toBe(true)
+
+    expect(
+      overrideSchema.safeParse({
+        user_id: 396,
+        group_name: '*',
+        model_name: '*',
+        official_discount: 0.55,
+        source: 'promo_campaign',
+        expires_at_input: '',
+        note: '',
+      }).success
+    ).toBe(false)
+  })
+
   it('rejects whitespace or # in user price override source and formats percentages cleanly', () => {
     const overrideSchema = createUserPriceOverrideSchema(passthroughT)
 
     expect(
       overrideSchema.safeParse({
         user_id: 396,
+        group_name: '',
         model_name: 'matrix-tts-v1-hd',
         official_discount: 0.00001,
         source: 'scenario_pack:tts',
@@ -157,6 +241,7 @@ describe('price-book-schema and section registry', () => {
     expect(
       overrideSchema.safeParse({
         user_id: 396,
+        group_name: '',
         model_name: 'matrix-tts-v1-hd',
         official_discount: 0.5,
         source: 'bad#source',

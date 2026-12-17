@@ -36,8 +36,8 @@ func TestHandleGroupRatioUsesPriceBookMinWithOverrideAndIgnoresChannel(t *testin
 			DefaultOfficialDiscount: 0.9,
 			Enabled:                 true,
 		},
-		ItemsByModel: map[string]model.MoziaPriceBookItem{
-			"priority-model": {
+		ItemsByKey: map[model.MoziaPriceBookItemKey]model.MoziaPriceBookItem{
+			{ModelName: "priority-model"}: {
 				PriceBookId:      1,
 				ModelName:        "priority-model",
 				Mode:             model.MoziaPriceBookItemModeOfficialDiscount,
@@ -133,8 +133,8 @@ func TestModelPriceHelperSingleTrackOfficialUSDRateAndCustomExpr(t *testing.T) {
 			DefaultOfficialDiscount: 0.8,
 			Enabled:                 true,
 		},
-		ItemsByModel: map[string]model.MoziaPriceBookItem{
-			"claude-official-usd": {
+		ItemsByKey: map[model.MoziaPriceBookItemKey]model.MoziaPriceBookItem{
+			{ModelName: "claude-official-usd"}: {
 				PriceBookId: 2,
 				ModelName:   "claude-official-usd",
 				Mode:        model.MoziaPriceBookItemModeCustomExpr,
@@ -151,7 +151,7 @@ func TestModelPriceHelperSingleTrackOfficialUSDRateAndCustomExpr(t *testing.T) {
 			DefaultOfficialDiscount: 0.9,
 			Enabled:                 true,
 		},
-		ItemsByModel: map[string]model.MoziaPriceBookItem{},
+		ItemsByKey: map[model.MoziaPriceBookItemKey]model.MoziaPriceBookItem{},
 	}
 	prevSnap := model.SetMoziaPriceBookSnapshotForTest(&model.MoziaPriceBookSnapshot{
 		DefaultBook:   defaultBook,
@@ -190,6 +190,122 @@ func TestModelPriceHelperSingleTrackOfficialUSDRateAndCustomExpr(t *testing.T) {
 	kaPrice, err := ModelPriceHelper(ctx, kaInfo, 1000, &types.TokenCountMeta{})
 	require.NoError(t, err)
 	assert.Equal(t, 7500, kaPrice.QuotaToPreConsume)
+}
+
+func TestHandleGroupRatioAndRefreshCustomerPricingForSelectedGroup(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	saved := map[string]string{}
+	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
+		saved[key] = value
+		return nil
+	}))
+	prevGroupRatios := ratio_setting.GroupRatio2JSONString()
+	prevModelRatios := ratio_setting.ModelRatio2JSONString()
+	origUSDRate := operation_setting.USDExchangeRate
+	operation_setting.USDExchangeRate = 1.0
+	t.Cleanup(func() {
+		operation_setting.USDExchangeRate = origUSDRate
+		require.NoError(t, config.GlobalConfig.LoadFromDB(saved))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(prevGroupRatios))
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(prevModelRatios))
+	})
+
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"claude_prime":1,"aws_bedrock":1,"free_trial":0}`))
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"claude-opus-4-7":2,"claude-opus-4-8":2}`))
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		billing_setting.BillingModeOptionKey: `{"claude-opus-4-7":"ratio","claude-opus-4-8":"ratio"}`,
+	}))
+
+	defaultBook := &model.MoziaPriceBookCacheEntry{
+		Book: model.MoziaPriceBook{
+			Id:                      1,
+			Code:                    model.MoziaPlatformDefaultPriceBookCode,
+			IsDefault:               true,
+			DefaultOfficialDiscount: 1.0,
+			Enabled:                 true,
+		},
+		ItemsByKey: map[model.MoziaPriceBookItemKey]model.MoziaPriceBookItem{
+			{GroupName: "claude_prime", ModelName: "*"}: {
+				PriceBookId:      1,
+				GroupName:        "claude_prime",
+				ModelName:        "*",
+				Mode:             model.MoziaPriceBookItemModeOfficialDiscount,
+				OfficialDiscount: 0.35,
+			},
+			{GroupName: "claude_prime", ModelName: "claude-opus-4-8"}: {
+				PriceBookId:      1,
+				GroupName:        "claude_prime",
+				ModelName:        "claude-opus-4-8",
+				Mode:             model.MoziaPriceBookItemModeOfficialDiscount,
+				OfficialDiscount: 0.40,
+			},
+			{GroupName: "aws_bedrock", ModelName: "claude-opus-4-7"}: {
+				PriceBookId: 1,
+				GroupName:   "aws_bedrock",
+				ModelName:   "claude-opus-4-7",
+				Mode:        model.MoziaPriceBookItemModeCustomExpr,
+				Currency:    "CNY",
+				CustomExpr:  `tier("aws", p * 4 + c * 20)`,
+			},
+			{GroupName: "", ModelName: "claude-opus-4-7"}: {
+				PriceBookId:      1,
+				GroupName:        "",
+				ModelName:        "claude-opus-4-7",
+				Mode:             model.MoziaPriceBookItemModeOfficialDiscount,
+				OfficialDiscount: 0.50,
+			},
+		},
+	}
+	prevSnap := model.SetMoziaPriceBookSnapshotForTest(&model.MoziaPriceBookSnapshot{
+		DefaultBook:   defaultBook,
+		BooksByID:     map[int64]*model.MoziaPriceBookCacheEntry{1: defaultBook},
+		UserBindings:  map[int]int64{},
+		UserOverrides: map[int]map[string][]model.MoziaUserPriceOverride{},
+	})
+	t.Cleanup(func() {
+		model.SetMoziaPriceBookSnapshotForTest(prevSnap)
+	})
+
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+	// 1. auto_group routes to claude_prime: P2 (0.35) beats P3 (0.50) on opus-4-7, P1 (0.40) beats P2 (0.35) on opus-4-8.
+	ctx.Set("auto_group", "claude_prime")
+	info := &relaycommon.RelayInfo{
+		UserId:          100,
+		OriginModelName: "claude-opus-4-7",
+		UserGroup:       "default",
+		UsingGroup:      "auto",
+	}
+	info.SetEstimatePromptTokens(1000)
+	priceData, err := ModelPriceHelper(ctx, info, 1000, &types.TokenCountMeta{})
+	require.NoError(t, err)
+	assert.Equal(t, "claude_prime", info.UsingGroup)
+	assert.InDelta(t, 0.35, priceData.GroupRatioInfo.GroupRatio, 1e-9)
+	assert.Nil(t, info.TieredBillingSnapshot)
+
+	opus48 := HandleGroupRatio(ctx, &relaycommon.RelayInfo{
+		UserId:          100,
+		OriginModelName: "claude-opus-4-8",
+		UserGroup:       "default",
+		UsingGroup:      "auto",
+	})
+	assert.InDelta(t, 0.40, opus48.GroupRatio, 1e-9)
+
+	// 2. Cross-group retry into aws_bedrock switches into custom_expr and builds TieredBillingSnapshot.
+	ctx.Set("auto_group", "aws_bedrock")
+	require.NoError(t, RefreshCustomerPricingForSelectedGroup(ctx, info))
+	assert.Equal(t, "aws_bedrock", info.UsingGroup)
+	require.NotNil(t, info.TieredBillingSnapshot)
+	assert.Equal(t, `tier("aws", p * 4 + c * 20)`, info.TieredBillingSnapshot.ExprString)
+
+	// 3. Cross-group retry back to claude_prime clears stale custom_expr TieredBillingSnapshot.
+	ctx.Set("auto_group", "claude_prime")
+	require.NoError(t, RefreshCustomerPricingForSelectedGroup(ctx, info))
+	assert.Equal(t, "claude_prime", info.UsingGroup)
+	assert.Nil(t, info.TieredBillingSnapshot)
+	assert.InDelta(t, 0.35, info.PriceData.GroupRatioInfo.GroupRatio, 1e-9)
 }
 
 func TestPriceBookComparesOnlyEnabledLegacyPrices(t *testing.T) {

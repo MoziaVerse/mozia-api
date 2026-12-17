@@ -2,6 +2,7 @@ package model
 
 import (
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
@@ -41,16 +42,19 @@ type PricingOfficialDiscount struct {
 	BaseMax  string `json:"base_max"`
 }
 
-func (pricing *Pricing) ApplyCustomerPricing(groups map[string]float64, resolved MoziaResolvedCustomerPricing) float64 {
-	factor := resolved.OfficialFactor * platformExprBaseUnitScale(*pricing)
+func resolveCustomerPricingDisplay(
+	pricing Pricing,
+	baseExprScale float64,
+	resolved MoziaResolvedCustomerPricing,
+) (factor float64, discountFactor float64, discountSource string, customExpr string, compareWholeRequest bool) {
+	factor = resolved.OfficialFactor * baseExprScale
 	if resolved.Mode == MoziaPriceBookItemModeCustomExpr && resolved.CustomExpr != "" {
 		factor, _ = billing_setting.CurrencyToBaseUnitScale(resolved.CustomCurrency)
 		if factor <= 0 {
 			factor = 1
 		}
-		pricing.BillingMode = billing_setting.BillingModeTieredExpr
-		pricing.BillingExpr = resolved.CustomExpr
-		pricing.BillingPluginVariants = nil
+		customExpr = resolved.CustomExpr
+		discountSource = "custom_expr"
 		if resolved.HasOverride && resolved.OverrideDiscount > 0 {
 			base, scale, err := ActivePriceBookBaseline(pricing.ModelName, false, nil)
 			if err == nil && base != "" {
@@ -61,14 +65,50 @@ func (pricing *Pricing) ApplyCustomerPricing(groups map[string]float64, resolved
 					(contract[0].Key == "task:request" || contract[0].Key == "task:image") &&
 					contract[0].OurAmountUSD != nil && offer[0].OurAmountUSD != nil {
 					if *offer[0].OurAmountUSD < *contract[0].OurAmountUSD {
-						pricing.BillingExpr, factor = base, offerFactor
+						customExpr, factor = base, offerFactor
+						discountFactor = resolved.OverrideDiscount
+						discountSource = "user_override"
 					}
 				} else {
-					pricing.CompareWholeRequest = true
+					compareWholeRequest = true
 				}
 			}
 		}
+		return factor, discountFactor, discountSource, customExpr, compareWholeRequest
 	}
+	if resolved.OfficialFactor > 0 && math.Abs(resolved.OfficialFactor-1.0) > 1e-9 {
+		discountFactor = resolved.OfficialFactor
+		if resolved.HasOverride && math.Abs(resolved.OfficialFactor-resolved.OverrideDiscount) <= 1e-9 {
+			discountSource = "user_override"
+		} else if resolved.PriceBookCode != "" && !resolved.IsDefaultPriceBook {
+			discountSource = "price_book"
+		} else {
+			discountSource = "default_price_book"
+		}
+	}
+	return factor, discountFactor, discountSource, "", false
+}
+
+func (pricing *Pricing) ApplyCustomerPricing(groups map[string]float64, resolved MoziaResolvedCustomerPricing) float64 {
+	pricing.CustomerDiscountFactor = 0
+	pricing.CustomerDiscountSource = ""
+	pricing.GroupDiscountFactors = nil
+	pricing.GroupDiscountSources = nil
+	pricing.GroupBillingOverrides = nil
+	pricing.CompareWholeRequest = false
+	factor, discountFactor, discountSource, customExpr, compareWholeRequest := resolveCustomerPricingDisplay(
+		*pricing,
+		platformExprBaseUnitScale(*pricing),
+		resolved,
+	)
+	if customExpr != "" {
+		pricing.BillingMode = billing_setting.BillingModeTieredExpr
+		pricing.BillingExpr = customExpr
+		pricing.BillingPluginVariants = nil
+		pricing.CompareWholeRequest = compareWholeRequest
+	}
+	pricing.CustomerDiscountFactor = discountFactor
+	pricing.CustomerDiscountSource = discountSource
 	if factor != 1 && len(groups) > 0 {
 		pricing.GroupRatio = make(map[string]float64, len(groups))
 		for group, ratio := range groups {
@@ -76,6 +116,155 @@ func (pricing *Pricing) ApplyCustomerPricing(groups map[string]float64, resolved
 		}
 	}
 	return factor
+}
+
+func (pricing *Pricing) ApplyCustomerPricingByGroup(
+	groups map[string]float64,
+	resolveForGroup func(group string) MoziaResolvedCustomerPricing,
+) {
+	pricing.applyCustomerPricingByGroup(groups, resolveForGroup)
+}
+
+func (pricing *Pricing) applyCustomerPricingByGroup(
+	groups map[string]float64,
+	resolveForGroup func(group string) MoziaResolvedCustomerPricing,
+) (string, MoziaResolvedCustomerPricing) {
+	pricing.CustomerDiscountFactor = 0
+	pricing.CustomerDiscountSource = ""
+	pricing.GroupDiscountFactors = nil
+	pricing.GroupDiscountSources = nil
+	pricing.GroupBillingOverrides = nil
+	pricing.CompareWholeRequest = false
+
+	targetGroups := make([]string, 0, len(groups))
+	if len(pricing.EnableGroup) > 0 && !slices.Contains(pricing.EnableGroup, "all") {
+		for _, g := range pricing.EnableGroup {
+			if _, ok := groups[g]; ok && !slices.Contains(targetGroups, g) {
+				targetGroups = append(targetGroups, g)
+			}
+		}
+	}
+	if len(targetGroups) == 0 {
+		for g := range groups {
+			targetGroups = append(targetGroups, g)
+		}
+	}
+	if len(targetGroups) == 0 {
+		if resolveForGroup != nil {
+			resolved := resolveForGroup("")
+			pricing.ApplyCustomerPricing(groups, resolved)
+			return "", resolved
+		}
+		return "", MoziaResolvedCustomerPricing{OfficialFactor: 1.0}
+	}
+	slices.Sort(targetGroups)
+
+	baseExprScale := platformExprBaseUnitScale(*pricing)
+	effectiveRatios := make(map[string]float64, len(targetGroups))
+	resolvedByGroup := make(map[string]MoziaResolvedCustomerPricing, len(targetGroups))
+	groupDiscountFactors := make(map[string]float64)
+	groupDiscountSources := make(map[string]string)
+	groupBillingOverrides := make(map[string]PricingGroupBillingOverride)
+
+	anyFactorDiffers := false
+	allSameCustomExpr := true
+	sharedCustomExpr := ""
+	sharedCompareWhole := false
+
+	for _, group := range targetGroups {
+		resolved := resolveForGroup(group)
+		resolvedByGroup[group] = resolved
+		factor, discFactor, discSource, customExpr, compareWhole := resolveCustomerPricingDisplay(
+			*pricing,
+			baseExprScale,
+			resolved,
+		)
+		baseRatio := groups[group]
+		effectiveRatios[group] = baseRatio * factor
+		if math.Abs(factor-1.0) > 1e-12 {
+			anyFactorDiffers = true
+		}
+		if discFactor > 0 {
+			groupDiscountFactors[group] = discFactor
+		}
+		if discSource != "" {
+			groupDiscountSources[group] = discSource
+		}
+		if customExpr != "" {
+			groupBillingOverrides[group] = PricingGroupBillingOverride{
+				BillingExpr:         customExpr,
+				Factor:              factor,
+				CompareWholeRequest: compareWhole,
+			}
+			if sharedCustomExpr == "" {
+				sharedCustomExpr = customExpr
+				sharedCompareWhole = compareWhole
+			} else if sharedCustomExpr != customExpr || sharedCompareWhole != compareWhole {
+				allSameCustomExpr = false
+			}
+		} else {
+			allSameCustomExpr = false
+		}
+	}
+
+	if anyFactorDiffers {
+		pricing.GroupRatio = effectiveRatios
+	}
+	if len(groupDiscountFactors) > 0 {
+		pricing.GroupDiscountFactors = groupDiscountFactors
+	}
+	if len(groupDiscountSources) > 0 {
+		pricing.GroupDiscountSources = groupDiscountSources
+	}
+	if len(groupBillingOverrides) > 0 {
+		if allSameCustomExpr && sharedCustomExpr != "" {
+			pricing.BillingMode = billing_setting.BillingModeTieredExpr
+			pricing.BillingExpr = sharedCustomExpr
+			pricing.BillingPluginVariants = nil
+			pricing.CompareWholeRequest = sharedCompareWhole
+		} else {
+			pricing.GroupBillingOverrides = groupBillingOverrides
+		}
+	}
+
+	bestGroup := ""
+	bestRatio := math.Inf(1)
+	for _, passPositiveOnly := range []bool{true, false} {
+		for _, group := range targetGroups {
+			if passPositiveOnly && groups[group] <= 0 {
+				continue
+			}
+			if ratio := effectiveRatios[group]; ratio < bestRatio {
+				bestRatio = ratio
+				bestGroup = group
+			}
+		}
+		if bestGroup != "" {
+			break
+		}
+	}
+	if bestGroup != "" {
+		pricing.CustomerDiscountFactor = groupDiscountFactors[bestGroup]
+		pricing.CustomerDiscountSource = groupDiscountSources[bestGroup]
+		return bestGroup, resolvedByGroup[bestGroup]
+	}
+	return "", MoziaResolvedCustomerPricing{OfficialFactor: 1.0}
+}
+
+func (pricing *Pricing) CustomerPricingDisplayByGroup(
+	groups map[string]float64,
+	fallbackBaseGroupRatio float64,
+	resolveForGroup func(group string) MoziaResolvedCustomerPricing,
+) *PricingDisplay {
+	basePricing := *pricing
+	bestGroup, bestResolved := pricing.applyCustomerPricingByGroup(groups, resolveForGroup)
+	bestBaseRatio := fallbackBaseGroupRatio
+	if bestGroup != "" {
+		if ratio, ok := groups[bestGroup]; ok {
+			bestBaseRatio = ratio
+		}
+	}
+	return basePricing.CustomerPricingDisplay(nil, bestBaseRatio, bestResolved)
 }
 
 func platformExprBaseUnitScale(pricing Pricing) float64 {
