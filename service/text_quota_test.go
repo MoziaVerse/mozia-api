@@ -1,6 +1,7 @@
 package service
 
 import (
+	"encoding/base64"
 	"fmt"
 	"math"
 	"net/http/httptest"
@@ -102,9 +103,38 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 			var version string
 			require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
 			t.Logf("database: %s", version)
+			t.Run("persisted task reprices both frozen quotes", func(t *testing.T) {
+				require.NoError(t, db.AutoMigrate(&model.Task{}))
+				const contract = `tier("contract", u("seconds") * 0.2)`
+				const offer = `tier("offer", 0.3 + u("seconds") * 0.2)`
+				snapshot := &billingexpr.BillingSnapshot{
+					TaskUsageBilling: true, GroupRatio: 1, QuotaPerUnit: 500000,
+					ExprString: contract, ExprHash: billingexpr.ExprHashString(contract), UsageFacts: map[string]any{"seconds": 1},
+					AlternateTaskQuote: &billingexpr.BillingSnapshot{TaskUsageBilling: true, GroupRatio: 0.5, QuotaPerUnit: 500000, ExprString: offer, ExprHash: billingexpr.ExprHashString(offer)},
+				}
+				task := model.Task{TaskID: "price-book-matrix", Quota: 100000, PrivateData: model.TaskPrivateData{BillingContext: &model.TaskBillingContext{TieredSnapshot: snapshot}}}
+				require.NoError(t, db.Create(&task).Error)
+				t.Cleanup(func() { require.NoError(t, db.Delete(&task).Error) })
+				var loaded model.Task
+				require.NoError(t, db.First(&loaded, task.ID).Error)
+				require.NotNil(t, loaded.PrivateData.BillingContext)
+				result, _, err := EvaluateTaskCompletionUsage(loaded.PrivateData.BillingContext.TieredSnapshot, map[string]any{"seconds": 4})
+				require.NoError(t, err)
+				assert.Equal(t, 275000, result.ActualQuotaAfterGroup)
+				assert.Equal(t, "offer", result.MatchedTier)
+			})
 			runFixedPriceAccountingCases(t, db, logDB)
 		})
 	}
+}
+
+func estimateTestOffer(expression string, ratio float64, prompt int, input billingexpr.RequestInput) (*billingexpr.BillingSnapshot, error) {
+	quote := &billingexpr.BillingSnapshot{BillingMode: "tiered_expr", ExprString: expression, ExprHash: billingexpr.ExprHashString(expression), QuotaPerUnit: common.QuotaPerUnit, GroupRatio: ratio, EstimatedPromptTokens: prompt}
+	result, err := billingexpr.ComputeTieredQuotaWithRequest(quote, billingexpr.TokenParams{P: float64(prompt), Len: float64(prompt)}, input)
+	quote.EstimatedImageCount = result.ImageCount
+	quote.EstimatedQuotaBeforeGroup = result.ActualQuotaBeforeGroup
+	quote.EstimatedQuotaAfterGroup = result.ActualQuotaAfterGroup
+	return quote, err
 }
 
 func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
@@ -119,6 +149,7 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 	t.Cleanup(func() { operation_setting.DeleteToolPriceForTest("fixed_billing_tool") })
 	for index, tc := range []struct {
 		name, expression                          string
+		offer                                     string
 		estimate                                  int
 		usage                                     *dto.Usage
 		audio, stream, refund, insufficient, tool bool
@@ -130,6 +161,10 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 		requestedImages, actualImages             int
 	}{
 		{name: "missing usage charges once", expression: flat, want: 5000, unit: billingexpr.BillingUnitRequest},
+		{name: "offer wins before separate tool fee", expression: `tier("contract", fixed(0.016))`, offer: `tier("offer", fixed(0.02))`, tool: true, want: 7000, unit: billingexpr.BillingUnitRequest},
+		{name: "outbound images reserve the cheaper quote", expression: `tier("contract", fixed(0.016)) * image_count`, offer: `tier("offer", fixed(0.02)) * image_count`, requestedImages: 1, outboundImages: 2, wallet: 11000, want: 10000, unit: billingexpr.BillingUnitRequest},
+		{name: "only offer prices actual images", expression: `tier("contract", fixed(0.04))`, offer: `tier("offer", fixed(0.02)) * image_count`, requestedImages: 3, actualImages: 1, want: 5000, unit: billingexpr.BillingUnitRequest},
+		{name: "offer normalizes cached input independently", expression: `tier("contract", p * 8)`, offer: `tier("offer", p * 10 + cr * 2)`, estimate: 1000, usage: &dto.Usage{PromptTokens: 1000, TotalTokens: 1000, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 800}}, want: 900, unit: billingexpr.BillingUnitToken},
 		{name: "zero usage charges once", expression: flat, usage: &dto.Usage{}, want: 5000, unit: billingexpr.BillingUnitRequest},
 		{name: "stream charges once", expression: flat, stream: true, usage: &dto.Usage{PromptTokens: 100, CompletionTokens: 20, TotalTokens: 120}, want: 5000, unit: billingexpr.BillingUnitRequest},
 		{name: "audio zero usage charges once", expression: flat, audio: true, usage: &dto.Usage{}, want: 5000, unit: billingexpr.BillingUnitRequest},
@@ -192,6 +227,14 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 			snapshot.EstimatedImageCount = trace.ImageCount
 			info := &relaycommon.RelayInfo{UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: channel.Id}, OriginModelName: "fixed-test", UsingGroup: "default", UserGroup: "default", UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}, ForcePreConsume: true, StartTime: time.Now(), IsStream: tc.stream, RelayFormat: types.RelayFormatOpenAI, PriceData: hosttypes.PriceData{GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: group}}, TieredBillingSnapshot: snapshot, BillingRequestInput: request}
 			info.SetEstimatePromptTokens(tc.estimate)
+			if tc.offer != "" {
+				info.PriceData.GroupRatioInfo.BaseGroupRatio = group
+				info.OverrideBillingDiscount = 0.5
+				offer, err := estimateTestOffer(tc.offer, group*0.5, tc.estimate, *request)
+				require.NoError(t, err)
+				info.OverrideBillingSnapshot = offer
+				reservation = min(reservation, offer.EstimatedQuotaAfterGroup)
+			}
 			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 			ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
 			if tc.expression == imageExpression {
@@ -207,6 +250,10 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 				held, err := model.GetUserQuota(user.Id, true)
 				require.NoError(t, err)
 				assert.Equal(t, quota-reservation, held)
+				if tc.offer != "" {
+					require.Nil(t, PrepareTieredBillingForSelectedGroup(ctx, info))
+					assert.Equal(t, reservation, info.Billing.GetPreConsumedQuota())
+				}
 				if tc.outboundImages > 0 {
 					reserveErr := PrepareImageBillingForRequest(ctx, info, tc.outboundImages)
 					if tc.reserveInsufficient {
@@ -271,6 +318,11 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 					var other map[string]any
 					require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
 					assert.Equal(t, string(tc.unit), other["billing_unit"])
+					if tc.offer != "" {
+						assert.Equal(t, base64.StdEncoding.EncodeToString([]byte(tc.offer)), other["expr_b64"])
+						assert.Equal(t, "offer", other["matched_tier"])
+						assert.Equal(t, 0.5, other["group_ratio"])
+					}
 					if tc.requestedImages > 0 {
 						count := tc.actualImages
 						if count == 0 {

@@ -842,3 +842,47 @@ func TestStreamScannerHandler_WithFirstResponsePredicate(t *testing.T) {
 		assert.Equal(t, 2, info.ReceivedResponseCount)
 	})
 }
+
+func TestStreamScannerHandler_CopiesAllowedUpstreamSSEHeaders(t *testing.T) {
+	t.Parallel()
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+	resp := &http.Response{
+		Header: http.Header{
+			"X-Reasoning-Included":            {"true"},
+			"X-Codex-Turn-State":              {"turn-state"},
+			"Msh-Usage-Cache-Write-Tokens-5m": {"7936"},
+			"Msh-Usage-Cache-Write-Tokens-1h": {"0"},
+			"x-msh-usage-cached-tokens":       {"512"},
+			"Cache-Control":                   {"no-store"},
+			"Content-Length":                  {"999"},
+			"Trailer":                         {"X-Msh-Usage-Prompt-Tokens"},
+			"Set-Cookie":                      {"session=secret"},
+			"Server":                          {"upstream-nginx"},
+			"X-Oneapi-Request-Id":             {"upstream-req-id"},
+		},
+		Body: io.NopCloser(strings.NewReader("data: chunk\n\ndata: [DONE]\n\n")),
+	}
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
+
+	StreamScannerHandler(c, resp, info, func(data string, _ *StreamResult) {
+		assert.NoError(t, StringData(c, data))
+	})
+
+	headers := recorder.Result().Header
+	assert.Equal(t, []string{"true"}, headers.Values("X-Reasoning-Included"))
+	assert.Equal(t, []string{"turn-state"}, headers.Values("X-Codex-Turn-State"))
+	assert.Equal(t, []string{"7936"}, headers.Values("Msh-Usage-Cache-Write-Tokens-5m"))
+	assert.Equal(t, []string{"0"}, headers.Values("Msh-Usage-Cache-Write-Tokens-1h"))
+	assert.Equal(t, []string{"512"}, headers.Values("X-Msh-Usage-Cached-Tokens"))
+
+	assert.Equal(t, "text/event-stream", headers.Get("Content-Type"))
+	assert.Equal(t, "no-cache", headers.Get("Cache-Control"))
+	assert.Empty(t, headers.Get("Trailer"))
+	assert.Empty(t, headers.Get("Set-Cookie"))
+	assert.Empty(t, headers.Get("Server"))
+	assert.Empty(t, headers.Get("X-Oneapi-Request-Id"))
+}
