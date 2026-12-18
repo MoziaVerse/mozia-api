@@ -1,9 +1,9 @@
 package controller
 
 import (
+	"math"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -200,6 +200,48 @@ func TestGetPricingCanIncludeInaccessibleMoziaWalletModels(t *testing.T) {
 	})
 }
 
+func TestPricingMissingTieredExprDoesNotQuoteLegacyRates(t *testing.T) {
+	withTieredBillingConfig(t, map[string]string{
+		"blank-with-price":   "tiered_expr",
+		"missing-with-ratio": "tiered_expr",
+		"free-with-price":    "tiered_expr",
+	}, map[string]string{
+		"blank-with-price": "   ",
+		"free-with-price":  `tier("request", fixed(0))`,
+	})
+	prices, ratios := ratio_setting.ModelPrice2JSONString(), ratio_setting.ModelRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices))
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(ratios))
+	})
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"blank-with-price":1,"free-with-price":2}`))
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"missing-with-ratio":3}`))
+	db := setupModelListControllerTestDB(t)
+	for i, name := range []string{"blank-with-price", "missing-with-ratio", "free-with-price"} {
+		require.NoError(t, db.Create(&model.Ability{Group: "default", Model: name, ChannelId: i + 1, Enabled: true}).Error)
+	}
+	model.InvalidatePricingCache()
+	catalog := pricingByModelName(model.GetPricing())
+	for _, name := range []string{"blank-with-price", "missing-with-ratio"} {
+		require.Contains(t, catalog, name)
+		items := model.BuildPricingDisplay(catalog[name], 1).Items
+		require.Len(t, items, 1)
+		assert.Equal(t, "dynamic", items[0].Key, name)
+		assert.Nil(t, items[0].OurAmountUSD, name)
+	}
+	preview := model.PreviewBillingExpression(model.BillingExprPreviewRequest{
+		ModelName: "blank-with-price", BillingExpr: `tier("request", fixed(2))`, CompareTarget: "platform",
+	})
+	require.True(t, preview.Valid, preview.Error)
+	require.NotNil(t, preview.Comparison)
+	assert.False(t, preview.Comparison.Matched)
+
+	items := model.BuildPricingDisplay(catalog["free-with-price"], 1).Items
+	require.Len(t, items, 1)
+	require.NotNil(t, items[0].OurAmountUSD)
+	assert.Zero(t, *items[0].OurAmountUSD)
+}
+
 func TestGetPricingProjectsRetailWithoutLeakingResellerMetadataOrMutatingCache(t *testing.T) {
 	withTieredBillingConfig(t, map[string]string{
 		"m3-tiered-model": "tiered_expr",
@@ -255,8 +297,9 @@ func TestGetPricingProjectsRetailWithoutLeakingResellerMetadataOrMutatingCache(t
 	assert.InDelta(t, 3.0, projected["m3-ratio-model"].ModelRatio, 0.000001)
 	assert.InDelta(t, 0.006, projected["m3-price-model"].ModelPrice, 0.000001)
 	assert.InDelta(t, 3.0, projected["m3-tiered-model"].ModelRatio, 0.000001)
-	assert.True(t, strings.HasPrefix(projected["m3-tiered-model"].BillingExpr, "v1:"))
-	assert.True(t, strings.Contains(projected["m3-tiered-model"].BillingExpr, ") * 1.5|||"))
+	assert.Empty(t, projected["m3-tiered-model"].BillingExpr)
+	assert.NotContains(t, recorder.Body.String(), `header(`)
+	assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store")
 	body := recorder.Body.String()
 	for _, forbidden := range []string{`"wholesale`, `"retail_multiplier"`, `"reseller_id"`, `"customer_id"`, `"rule_id"`, `"settlement"`} {
 		assert.NotContains(t, body, forbidden)
@@ -265,4 +308,17 @@ func TestGetPricingProjectsRetailWithoutLeakingResellerMetadataOrMutatingCache(t
 	assert.Equal(t, globalBefore["m3-ratio-model"].ModelRatio, globalAfter["m3-ratio-model"].ModelRatio)
 	assert.Equal(t, globalBefore["m3-price-model"].ModelPrice, globalAfter["m3-price-model"].ModelPrice)
 	assert.Equal(t, globalBefore["m3-tiered-model"].BillingExpr, globalAfter["m3-tiered-model"].BillingExpr)
+}
+
+func TestCatalogGroupPriceIgnoresWildcardAndUnavailableGroups(t *testing.T) {
+	ratios := map[string]float64{"auto": 0, "all": 0, "a": 0.5, "b": 0.8, "c": 0.5}
+	rate, note := catalogGroupPrice([]string{"all"}, ratios)
+	assert.Equal(t, 0.5, rate)
+	assert.Contains(t, note, "a、c")
+	assert.Contains(t, note, "起价")
+	rate, note = catalogGroupPrice([]string{"b"}, ratios)
+	assert.Equal(t, 0.8, rate)
+	assert.Empty(t, note)
+	rate, _ = catalogGroupPrice([]string{"missing"}, ratios)
+	assert.True(t, math.IsInf(rate, 1))
 }

@@ -48,13 +48,54 @@ func TestBuildPricingDisplayTimeTiers(t *testing.T) {
 	}
 }
 
+// A known time window and its complement are mutually exclusive. An unknown
+// term in one window must not erase the other window's independently known rate.
+func TestBuildPricingDisplayPartialTimeTiers(t *testing.T) {
+	const day = "周一、周二、周三、周四、周五、周六、周日 00:00–12:00（北京时间）"
+	const other = "除「" + day + "」以外的时段"
+	type wantRow struct {
+		key, unit, condition string
+		rate                 float64
+	}
+	morningRate := wantRow{"token:input:time_tier=0", "million_tokens", day, 3}
+	eveningRate := wantRow{"token:input:time_tier=1", "million_tokens", other, 1}
+	unknownMorning := wantRow{"dynamic:time_tier=0", "dynamic", day, 0}
+	for _, tc := range []struct {
+		name, morning, evening string
+		want                   []wantRow
+	}{
+		{"cross product", "p * c", "p * 1", []wantRow{unknownMorning, eveningRate}},
+		{"independent known term", "p * 3 + 1", "p * 1", []wantRow{morningRate, {"partial:time_tier=0", "dynamic", day, 0}, eveningRate}},
+		{"unknown usage", "len * 3", "p * 1", []wantRow{unknownMorning, eveningRate}},
+		{"negative rate", "p * -3", "p * 1", []wantRow{unknownMorning, eveningRate}},
+		{"unknown evening rate", "p * 3", `param("price") * p`, []wantRow{morningRate, {"dynamic:time_tier=1", "dynamic", other, 0}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expr := `hour("Asia/Shanghai") < 12 ? tier("peak", ` + tc.morning + `) : tier("off_peak", ` + tc.evening + `)`
+			rows := BuildPricingDisplay(Pricing{ModelName: "time-pricing-display-test", BillingMode: billing_setting.BillingModeTieredExpr, BillingExpr: expr}, 1).Items
+			require.Len(t, rows, len(tc.want))
+			for i, want := range tc.want {
+				got := rows[i]
+				assert.Equal(t, want.key, got.Key)
+				assert.Equal(t, want.condition, got.Condition)
+				assert.Equal(t, want.unit, got.Unit)
+				if want.unit == "dynamic" {
+					assert.Nil(t, got.OurAmountUSD)
+					assert.Nil(t, got.OfficialAmountUSD)
+					assert.Contains(t, got.Item+got.Note, "待确认")
+				} else {
+					require.NotNil(t, got.OurAmountUSD)
+					assert.InDelta(t, want.rate, *got.OurAmountUSD, 1e-10)
+				}
+			}
+		})
+	}
+}
+
+// If the predicate itself or a global modifier is unsupported, no rate can
+// be assigned to a reliable window. The entire quote must remain amountless.
 func TestBuildPricingDisplayRetainsDynamicForUnsupportedExpressions(t *testing.T) {
 	for _, expression := range []string{
-		`hour("Asia/Shanghai") < 12 ? tier("peak", p * c) : tier("off_peak", p * 1)`,
-		`hour("Asia/Shanghai") < 12 ? tier("peak", p * 3 + 1) : tier("off_peak", p * 1)`,
-		`hour("Asia/Shanghai") < 12 ? tier("peak", len * 3) : tier("off_peak", p * 1)`,
-		`hour("Asia/Shanghai") < 12 ? tier("peak", p * -3) : tier("off_peak", p * 1)`,
-		`hour("Asia/Shanghai") < 12 ? tier("peak", p * 3) : tier("off_peak", param("price") * p)`,
 		`hour("Asia/Shanghai") < 12 ? tier("peak", p * 3) : tier("off_peak", p * 1)|||when(header("x-fast") has "yes") * 2`,
 		`minute("Asia/Shanghai") < 30 ? tier("peak", p * 3) : tier("off_peak", p * 1)`,
 		`hour("UTC") < 12 && weekday("Asia/Shanghai") == 1 ? tier("peak", p * 3) : tier("off_peak", p * 1)`,

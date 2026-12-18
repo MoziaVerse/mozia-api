@@ -962,6 +962,12 @@ func updateOptionMap(key string, value string) (err error) {
 	case "MonitorVIPGroups":
 		metrics.SetDynamicVIPGroups(value)
 	}
+	if err == nil {
+		switch key {
+		case "ModelRatio", "ModelPrice", "CompletionRatio", "CacheRatio", "CreateCacheRatio", "ImageRatio", "AudioRatio", "AudioCompletionRatio":
+			InvalidatePricingCache()
+		}
+	}
 	return err
 }
 

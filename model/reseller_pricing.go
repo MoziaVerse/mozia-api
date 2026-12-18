@@ -897,6 +897,7 @@ func ProjectResellerCustomerPricing(userId int, pricing []Pricing) ([]Pricing, b
 			projected[i].ModelRatio *= multiplier
 		}
 		if projected[i].BillingMode == "tiered_expr" && projected[i].BillingExpr != "" {
+			projected[i].unprojectedExpr = projected[i].BillingExpr
 			projected[i].BillingExpr = projectResellerBillingExpression(projected[i].BillingExpr, multiplierPPM)
 		}
 	}
