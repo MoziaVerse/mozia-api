@@ -200,6 +200,48 @@ func TestGetPricingCanIncludeInaccessibleMoziaWalletModels(t *testing.T) {
 	})
 }
 
+func TestPricingMissingTieredExprDoesNotQuoteLegacyRates(t *testing.T) {
+	withTieredBillingConfig(t, map[string]string{
+		"blank-with-price":   "tiered_expr",
+		"missing-with-ratio": "tiered_expr",
+		"free-with-price":    "tiered_expr",
+	}, map[string]string{
+		"blank-with-price": "   ",
+		"free-with-price":  `tier("request", fixed(0))`,
+	})
+	prices, ratios := ratio_setting.ModelPrice2JSONString(), ratio_setting.ModelRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices))
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(ratios))
+	})
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"blank-with-price":1,"free-with-price":2}`))
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"missing-with-ratio":3}`))
+	db := setupModelListControllerTestDB(t)
+	for i, name := range []string{"blank-with-price", "missing-with-ratio", "free-with-price"} {
+		require.NoError(t, db.Create(&model.Ability{Group: "default", Model: name, ChannelId: i + 1, Enabled: true}).Error)
+	}
+	model.InvalidatePricingCache()
+	catalog := pricingByModelName(model.GetPricing())
+	for _, name := range []string{"blank-with-price", "missing-with-ratio"} {
+		require.Contains(t, catalog, name)
+		items := model.BuildPricingDisplay(catalog[name], 1).Items
+		require.Len(t, items, 1)
+		assert.Equal(t, "dynamic", items[0].Key, name)
+		assert.Nil(t, items[0].OurAmountUSD, name)
+	}
+	preview := model.PreviewBillingExpression(model.BillingExprPreviewRequest{
+		ModelName: "blank-with-price", BillingExpr: `tier("request", fixed(2))`, CompareTarget: "platform",
+	})
+	require.True(t, preview.Valid, preview.Error)
+	require.NotNil(t, preview.Comparison)
+	assert.False(t, preview.Comparison.Matched)
+
+	items := model.BuildPricingDisplay(catalog["free-with-price"], 1).Items
+	require.Len(t, items, 1)
+	require.NotNil(t, items[0].OurAmountUSD)
+	assert.Zero(t, *items[0].OurAmountUSD)
+}
+
 func TestGetPricingProjectsRetailWithoutLeakingResellerMetadataOrMutatingCache(t *testing.T) {
 	withTieredBillingConfig(t, map[string]string{
 		"m3-tiered-model": "tiered_expr",

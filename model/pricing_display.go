@@ -336,7 +336,7 @@ func buildPlatformDisplayItems(pricing Pricing, customerRatio float64) []Pricing
 	if customerRatio < 0 || math.IsNaN(customerRatio) || math.IsInf(customerRatio, 0) {
 		return unavailableItems(pricing.ModelName, "missing_configuration", "当前客户的计费倍率待确认")
 	}
-	if pricing.BillingMode == billing_setting.BillingModeTieredExpr {
+	if pricing.usesTieredPricing() {
 		if strings.TrimSpace(pricing.BillingExpr) == "" {
 			return unavailableItems(pricing.ModelName, "missing_configuration", "尚无有效的计费配置")
 		}

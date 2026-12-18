@@ -75,8 +75,15 @@ type Pricing struct {
 	unprojectedExpr         string // original base expression before reseller rate projection; retains currency
 	taskPricing             bool
 	missingRatio            bool
+	missingBillingExpr      bool
 	exprModelName           string
 	customExprCurrency      string
+}
+
+// An empty formula leaves the public billing fields unset, but the selected
+// tiered mode still prevents quoting legacy prices saved for this model.
+func (p Pricing) usesTieredPricing() bool {
+	return p.BillingMode == billing_setting.BillingModeTieredExpr || (p.BillingMode == "" && p.missingBillingExpr)
 }
 
 func (p Pricing) displayExprModel() string {
@@ -459,10 +466,12 @@ func updatePricing() {
 			audioCompletionRatio := ratio_setting.GetAudioCompletionRatio(model)
 			pricing.AudioCompletionRatio = &audioCompletionRatio
 		}
-		if billingMode := billing_setting.GetBillingMode(model); billingMode == "tiered_expr" {
-			pricing.BillingMode = billingMode
+		if billingMode := billing_setting.GetBillingMode(model); billingMode == billing_setting.BillingModeTieredExpr {
 			if expr, ok := billing_setting.GetBillingExpr(model); ok && strings.TrimSpace(expr) != "" {
+				pricing.BillingMode = billingMode
 				pricing.BillingExpr = expr
+			} else {
+				pricing.missingBillingExpr = true
 			}
 		} else if target, resolved := ResolveTaskModelAlias(pluginGeneration, model); resolved && target.Declared != "" {
 			if tailMode := billing_setting.GetBillingMode(target.Declared); tailMode == "tiered_expr" {
@@ -504,7 +513,7 @@ func updatePricing() {
 		// relays the model, or the expression reads chat request quantities.
 		// List the providers so those whose tasks it cannot price show as
 		// unconfigured.
-		tieredModel := pricing.BillingMode == billing_setting.BillingModeTieredExpr
+		tieredModel := pricing.usesTieredPricing()
 		if hasProviderOverride || relayed || tieredModel && (len(providers) >= 2 || billingexpr.UsesChatQuantities(pricing.BillingExpr)) {
 			_, defaultPrice := ratio_setting.GetDefaultModelPriceMap()[model]
 			perCall := pricing.QuotaType == 1 || defaultPrice

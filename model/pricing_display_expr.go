@@ -1022,7 +1022,7 @@ func currencyToUSDScale(currency string) (float64, bool) {
 // model's platform pricing regardless of whether it uses tiered_expr or legacy
 // ModelRatio/ModelPrice.
 func platformEffectiveExpr(pricing Pricing) string {
-	if pricing.BillingMode == billing_setting.BillingModeTieredExpr && strings.TrimSpace(pricing.BillingExpr) != "" {
+	if pricing.usesTieredPricing() {
 		return strings.TrimSpace(pricing.BillingExpr)
 	}
 	if pricing.QuotaType == 1 {
