@@ -638,6 +638,8 @@ func getTaskOriginModelName(c *gin.Context) string {
 }
 
 func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, modelName string) *types.NewAPIError {
+	// Retries reuse the request context and may fail before receiving a new upstream ID.
+	c.Set(common.UpstreamRequestIdKey, "")
 	c.Set("original_model", modelName) // for retry
 	expectedPlugin := c.GetString("expected_task_plugin_key")
 	if channel == nil {
