@@ -315,6 +315,9 @@ func isUpstreamRelayError(err *types.NewAPIError) bool {
 	if err == nil {
 		return false
 	}
+	if _, ok := relaycommon.AsParamOverrideReturnError(err); ok {
+		return false
+	}
 	switch err.GetErrorType() {
 	case types.ErrorTypeUpstreamError, types.ErrorTypeOpenAIError, types.ErrorTypeClaudeError,
 		types.ErrorTypeGeminiError, types.ErrorTypeMidjourneyError, types.ErrorTypeRerankError:
