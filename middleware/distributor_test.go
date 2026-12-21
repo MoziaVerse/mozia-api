@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -95,6 +96,39 @@ func TestJSONModelRoutingUsesReadersForDiskBodies(t *testing.T) {
 					assert.Equal(t, tt.body, string(replayed))
 				})
 			}
+		})
+	}
+}
+
+func TestChannelRetryScopesUpstreamRequestIDToAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		channel    *model.Channel
+		responseID string
+	}{
+		{"no upstream ID", &model.Channel{Id: 2, Type: constant.ChannelTypeNewAPI}, ""},
+		{"new upstream ID", &model.Channel{Id: 2, Type: constant.ChannelTypeNewAPI}, "second"},
+		{"same channel retry", &model.Channel{Id: 1, Type: constant.ChannelTypeNewAPI}, ""},
+		{"setup fails before response", nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Set(common.RequestIdKey, "gateway")
+			require.Nil(t, SetupContextForSelectedChannel(c, &model.Channel{Id: 1, Type: constant.ChannelTypeNewAPI}, "test-model"))
+			service.ShouldCopyUpstreamHeader(c, common.RequestIdKey, []string{"first"})
+			require.Equal(t, "first", c.GetString(common.UpstreamRequestIdKey))
+
+			err := SetupContextForSelectedChannel(c, tc.channel, "test-model")
+			if tc.channel == nil {
+				require.NotNil(t, err)
+			} else {
+				require.Nil(t, err)
+			}
+			if tc.responseID != "" {
+				service.ShouldCopyUpstreamHeader(c, common.RequestIdKey, []string{tc.responseID})
+			}
+			assert.Equal(t, tc.responseID, c.GetString(common.UpstreamRequestIdKey))
+			assert.Equal(t, "gateway", c.GetString(common.RequestIdKey))
 		})
 	}
 }

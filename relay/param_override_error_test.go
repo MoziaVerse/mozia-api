@@ -11,6 +11,30 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestOverrideRejectionPreservesSourceAndPublicError(t *testing.T) {
+	public := types.OpenAIError{Message: "stop must contain at most 5 strings", Type: "invalid_request_error", Code: "invalid_stop"}
+	override := map[string]any{"operations": []any{map[string]any{
+		"mode":  "return_error",
+		"value": map[string]any{"message": public.Message, "type": public.Type, "code": public.Code, "status_code": 400, "skip_retry": true},
+	}}}
+	_, err := relaycommon.ApplyParamOverride([]byte(`{}`), override, nil)
+	require.Error(t, err)
+	blocked := newAPIErrorFromParamOverride(err)
+	require.NotNil(t, blocked)
+	assert.Equal(t, "local", service.RelayErrorSource(blocked))
+	assert.Equal(t, http.StatusBadRequest, blocked.StatusCode)
+	assert.True(t, types.IsSkipRetryError(blocked))
+	assert.Equal(t, public, blocked.ToOpenAIError())
+	assert.Equal(t, public.Message, blocked.ToClaudeError().Message)
+
+	wrapped := types.NewErrorWithStatusCode(blocked, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	assert.Equal(t, "local", service.RelayErrorSource(wrapped))
+
+	// The same status, code, and text can also come from an actual upstream.
+	remote := types.WithOpenAIError(public, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	assert.Equal(t, "upstream", service.RelayErrorSource(remote))
+}
+
 // A param override failure is a request error when the request's own value
 // broke a valid condition, and a channel error when the rule itself is
 // invalid and would fail every request on the channel.
