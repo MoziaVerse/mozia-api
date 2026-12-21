@@ -103,8 +103,10 @@ func (s *RequestPolicyState) BeginAttempt(channel *model.Channel, group string) 
 // error values, so the response codes count as upstream, and a local error
 // that wraps another relay error takes that error's source.
 func RelayErrorSource(err *types.NewAPIError) string {
-	if _, ok := err.Unwrap().(*relaycommon.ParamOverrideReturnError); ok {
-		return "local"
+	if err != nil {
+		if _, ok := relaycommon.AsParamOverrideReturnError(err); ok {
+			return "local"
+		}
 	}
 	switch {
 	case types.IsChannelError(err):

@@ -27,6 +27,9 @@ func TestOverrideRejectionPreservesSourceAndPublicError(t *testing.T) {
 	assert.Equal(t, public, blocked.ToOpenAIError())
 	assert.Equal(t, public.Message, blocked.ToClaudeError().Message)
 
+	wrapped := types.NewErrorWithStatusCode(blocked, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	assert.Equal(t, "local", service.RelayErrorSource(wrapped))
+
 	// The same status, code, and text can also come from an actual upstream.
 	remote := types.WithOpenAIError(public, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 	assert.Equal(t, "upstream", service.RelayErrorSource(remote))

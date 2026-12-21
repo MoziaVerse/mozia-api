@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
 
 	"github.com/gin-gonic/gin"
@@ -96,4 +97,22 @@ func TestProcessChannelErrorUsesSnapshotWithoutLeakingChannelMetadata(t *testing
 	for _, key := range []string{"channel_id", "channel_name", "channel_type"} {
 		assert.NotContains(t, userOther, key)
 	}
+}
+
+func TestParamOverrideReturnErrorMetricsClassification(t *testing.T) {
+	blocked := relaycommon.NewAPIErrorFromParamOverride(&relaycommon.ParamOverrideReturnError{
+		Message:    "stop must contain at most 5 strings",
+		StatusCode: http.StatusBadRequest,
+		Code:       "invalid_stop",
+		Type:       "invalid_request_error",
+		SkipRetry:  true,
+	})
+	assert.False(t, isUpstreamRelayError(blocked))
+	assert.Equal(t, "client_4xx", classifyRelayErrorClass(blocked))
+	assert.Equal(t, "gateway_error", classifyChannelAttemptResult(blocked))
+
+	remote := types.WithOpenAIError(blocked.ToOpenAIError(), http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	assert.True(t, isUpstreamRelayError(remote))
+	assert.Equal(t, "upstream_other", classifyRelayErrorClass(remote))
+	assert.Equal(t, "upstream_4xx", classifyChannelAttemptResult(remote))
 }
