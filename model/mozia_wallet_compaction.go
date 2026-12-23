@@ -224,14 +224,15 @@ func upsertMoziaWalletHourlyRollupsTx(tx *gorm.DB, aggs map[moziaRollupKey]*mozi
 			UpdatedTime:    now,
 		}
 		updates := map[string]any{
-			"quota":        gorm.Expr("mozia_wallet_hourly_rollups.quota + ?", row.Quota),
-			"row_count":    gorm.Expr("mozia_wallet_hourly_rollups.row_count + ?", row.RowCount),
+			"quota":        gorm.Expr("? + ?", clause.Column{Table: clause.CurrentTable, Name: "quota"}, row.Quota),
+			"row_count":    gorm.Expr("? + ?", clause.Column{Table: clause.CurrentTable, Name: "row_count"}, row.RowCount),
 			"updated_time": now,
 		}
 		if row.MinCreatedTime > 0 {
+			minimum := clause.Column{Table: clause.CurrentTable, Name: "min_created_time"}
 			updates["min_created_time"] = gorm.Expr(
-				"CASE WHEN mozia_wallet_hourly_rollups.min_created_time > 0 AND mozia_wallet_hourly_rollups.min_created_time < ? THEN mozia_wallet_hourly_rollups.min_created_time ELSE ? END",
-				row.MinCreatedTime, row.MinCreatedTime,
+				"CASE WHEN ? > 0 AND ? < ? THEN ? ELSE ? END",
+				minimum, minimum, row.MinCreatedTime, minimum, row.MinCreatedTime,
 			)
 		}
 		if err := tx.Clauses(clause.OnConflict{
@@ -336,7 +337,7 @@ func compactMoziaWalletReservations(ctx context.Context, opts MoziaWalletCompact
 		err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			var locked []MoziaWalletReservation
 			if err := lockForUpdate(tx).
-				Select("id", "user_id", "status", "gift_quota", "paid_quota", "legacy_quota", "unpaid_quota", "created_time").
+				Select("id", "user_id", "model_name", "status", "gift_quota", "paid_quota", "legacy_quota", "unpaid_quota", "created_time").
 				Where("id IN ? AND status IN ? AND unpaid_quota = 0 AND created_time < ?",
 					eligibleIDs,
 					[]string{MoziaWalletReservationSettled, MoziaWalletReservationRefunded},
@@ -364,6 +365,7 @@ func compactMoziaWalletReservations(ctx context.Context, opts MoziaWalletCompact
 						kind:       moziaWalletRollupKindReservation,
 						bucketTime: bucketTime,
 						userId:     row.UserId,
+						modelName:  row.ModelName,
 						source:     MoziaWalletSourceGift,
 					}, giftTotal, row.CreatedTime)
 				}
@@ -373,6 +375,7 @@ func compactMoziaWalletReservations(ctx context.Context, opts MoziaWalletCompact
 						kind:       moziaWalletRollupKindReservation,
 						bucketTime: bucketTime,
 						userId:     row.UserId,
+						modelName:  row.ModelName,
 						source:     MoziaWalletSourcePaid,
 					}, paidTotal, row.CreatedTime)
 				}
