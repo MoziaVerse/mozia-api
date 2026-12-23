@@ -3,7 +3,9 @@ package controller
 import (
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -20,26 +22,59 @@ import (
 func attachPricingDisplay(pricing []model.Pricing, groupRatio map[string]float64, userId int, isResellerCustomer bool) []model.Pricing {
 	result := make([]model.Pricing, len(pricing))
 	copy(result, pricing)
+	groups := make(map[string]float64, len(groupRatio))
+	for group, ratio := range groupRatio {
+		if isCatalogPriceGroup(group, ratio) {
+			groups[group] = ratio
+		}
+	}
 	for i := range result {
-		baseGroupRatio := math.Inf(1)
-		for _, group := range result[i].EnableGroup {
-			if ratio, ok := groupRatio[group]; ok && ratio >= 0 && ratio < baseGroupRatio {
-				baseGroupRatio = ratio
-			}
-		}
-		if math.IsInf(baseGroupRatio, 1) {
-			baseGroupRatio = 1
-		}
-		if isResellerCustomer {
-			result[i].DisplayPricing = model.BuildPricingDisplay(result[i], baseGroupRatio)
+		baseGroupRatio, note := catalogGroupPrice(result[i].EnableGroup, groups)
+		if !isResellerCustomer && !math.IsInf(baseGroupRatio, 1) {
+			modelName := result[i].ModelName
+			result[i].DisplayPricing = result[i].CustomerPricingDisplayByGroup(groups, baseGroupRatio, func(group string) model.MoziaResolvedCustomerPricing {
+				return model.ResolveMoziaCustomerPricingForGroup(userId, group, modelName, modelName, false)
+			})
 			continue
 		}
-		modelName := result[i].ModelName
-		result[i].DisplayPricing = result[i].CustomerPricingDisplayByGroup(groupRatio, baseGroupRatio, func(group string) model.MoziaResolvedCustomerPricing {
-			return model.ResolveMoziaCustomerPricingForGroup(userId, group, modelName, modelName, false)
-		})
+		result[i].DisplayPricing = model.BuildPricingDisplayWithResolved(result[i], baseGroupRatio, model.MoziaResolvedCustomerPricing{OfficialFactor: 1})
+		if note != "" {
+			result[i].DisplayPricing.Notes = append(result[i].DisplayPricing.Notes, note)
+		}
 	}
 	return result
+}
+
+func isCatalogPriceGroup(group string, rate float64) bool {
+	return group != "all" && group != "auto" && rate >= 0 && !math.IsInf(rate, 0)
+}
+
+// Select only usable concrete groups. “all” is a routing wildcard, not a
+// fictitious 1x group. A missing group cannot imply either zero or one.
+func catalogGroupPrice(enabled []string, ratios map[string]float64) (float64, string) {
+	minRate, maxRate := math.Inf(1), -1.0
+	var lowest []string
+	all := slices.Contains(enabled, "all")
+	for group, rate := range ratios {
+		if !isCatalogPriceGroup(group, rate) || (!all && !slices.Contains(enabled, group)) {
+			continue
+		}
+		if rate < minRate {
+			minRate = rate
+			lowest = nil
+		}
+		if rate == minRate {
+			lowest = append(lowest, group)
+		}
+		if rate > maxRate {
+			maxRate = rate
+		}
+	}
+	if minRate < maxRate {
+		slices.Sort(lowest)
+		return minRate, "所列单价为起价，适用于分组：" + strings.Join(lowest, "、") + "；其他分组按实际规则计费。"
+	}
+	return minRate, ""
 }
 
 func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string]string) []model.Pricing {
@@ -68,6 +103,7 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 }
 
 func GetPricing(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
 	includeInaccessible := c.Query("include_inaccessible") == "true"
 	userId, exists := c.Get("id")
 	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
@@ -122,6 +158,18 @@ func GetPricing(c *gin.Context) {
 		displayUserId = id
 	}
 	pricing = attachPricingDisplay(pricing, groupRatio, displayUserId, isResellerCustomer)
+	for i := range pricing {
+		if c.Query("pricing_plans") != "1" {
+			pricing[i].DisplayPricing.UseLegacyPlanSummary()
+		}
+		// Matrix only needs the derived quote. Never send its SSO client the
+		// raw customer contract, official expression or plugin configuration.
+		if c.Request.URL.Path == "/api/sso/pricing" {
+			pricing[i].BillingExpr = ""
+			pricing[i].BillingPluginVariants = nil
+			pricing[i].GroupBillingOverrides = nil
+		}
+	}
 	if c.Query("include_performance") == "true" && len(pricing) > 0 {
 		summary, err := perfmetrics.QuerySummaryAll(24, lo.Keys(usableGroup))
 		if err != nil {
