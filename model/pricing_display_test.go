@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -139,6 +140,69 @@ func TestBuildPricingDisplayContextTiersAndTaskUsage(t *testing.T) {
 	require.NotNil(t, videoRef)
 	assert.True(t, videoRef.Editable)
 	assert.Equal(t, "0.8", videoRef.BaseMin)
+}
+
+func TestBuildPricingDisplayUsesTaskUsageDescriptions(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		field      string
+		schema     jsplugin.UsageFieldSchema
+		expression string
+		wantLabel  string
+		wantUnit   string
+		wantAmount float64
+	}{
+		{
+			name:  "image uses plugin description",
+			field: "images_above_1_5k",
+			schema: jsplugin.UsageFieldSchema{
+				Type:        "number",
+				Unit:        "count",
+				Description: jsplugin.LocalizedText{"en": "Image generation unit price", "zh": "图片生成单价"},
+			},
+			expression: `tier("base", u("images_above_1_5k") * 0.5)`,
+			wantLabel:  "图片生成单价",
+			wantUnit:   "image",
+			wantAmount: 0.25,
+		},
+		{
+			name:  "video uses plugin description for a known usage field",
+			field: "seconds",
+			schema: jsplugin.UsageFieldSchema{
+				Type:        "number",
+				Unit:        "second",
+				Description: jsplugin.LocalizedText{"zh-CN": "视频生成单价"},
+			},
+			expression: `tier("base", u("seconds") * 0.8)`,
+			wantLabel:  "视频生成单价",
+			wantUnit:   "second",
+			wantAmount: 0.4,
+		},
+		{
+			name:       "legacy schema without description keeps default label",
+			field:      "seconds",
+			schema:     jsplugin.UsageFieldSchema{Type: "number", Unit: "second"},
+			expression: `tier("base", u("seconds") * 0.8)`,
+			wantLabel:  "视频时长",
+			wantUnit:   "second",
+			wantAmount: 0.4,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			display := BuildPricingDisplay(Pricing{
+				BillingMode:        billing_setting.BillingModeTieredExpr,
+				BillingExpr:        tc.expression,
+				BillingUsageSchema: map[string]jsplugin.UsageFieldSchema{tc.field: tc.schema},
+			}, 0.5)
+			require.Len(t, display.Items, 1)
+			item := display.Items[0]
+			assert.Equal(t, "task:usage:"+tc.field, item.Key)
+			assert.Equal(t, tc.wantLabel, item.Item)
+			assert.Equal(t, tc.wantUnit, item.Unit)
+			require.NotNil(t, item.OurAmountUSD)
+			assert.InDelta(t, tc.wantAmount, *item.OurAmountUSD, 1e-6)
+		})
+	}
 }
 
 func TestOfficialPriceToUSDUsesConfiguredExchangeRate(t *testing.T) {
