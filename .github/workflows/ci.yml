@@ -38,6 +38,7 @@ jobs:
             relaykit/go.sum
             tokenkit/go.sum
             pluginkit/go.sum
+            mcp-server/go.sum
 
       - name: Create frontend embed placeholder
         run: |
@@ -59,6 +60,10 @@ jobs:
         working-directory: pluginkit
         run: go vet ./...
 
+      - name: Vet mcp-server independently
+        working-directory: mcp-server
+        run: go vet ./...
+
       - name: Build root module
         run: go build ./...
 
@@ -74,7 +79,15 @@ jobs:
         working-directory: pluginkit
         run: go build ./...
 
-      - name: Test root, relaykit, tokenkit, and pluginkit modules
+      - name: Build mcp-server independently
+        working-directory: mcp-server
+        run: go build ./...
+
+      - name: Verify MCP route and struct contracts
+        working-directory: mcp-server
+        run: go run ./tools/contractcheck -repo ..
+
+      - name: Test root, relaykit, tokenkit, pluginkit, and mcp-server modules
         run: make test
 
   frontend:
