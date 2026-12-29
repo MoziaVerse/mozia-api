@@ -1,6 +1,9 @@
 package controller
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -43,6 +46,64 @@ type tokenRequest struct {
 type tokenResponse struct {
 	*model.Token
 	AutoGroups []string `json:"auto_groups"`
+}
+
+const tokenCreateIdempotencyHeader = "Idempotency-Key"
+
+type tokenCreateIdempotencyInput struct {
+	Name                string   `json:"name"`
+	ExpiredTime         int64    `json:"expired_time"`
+	RemainQuota         int      `json:"remain_quota"`
+	UnlimitedQuota      bool     `json:"unlimited_quota"`
+	ModelLimitsEnabled  bool     `json:"model_limits_enabled"`
+	ModelLimits         string   `json:"model_limits"`
+	AllowIps            *string  `json:"allow_ips"`
+	Group               string   `json:"group"`
+	CrossGroupRetry     bool     `json:"cross_group_retry"`
+	AutoGroups          []string `json:"auto_groups,omitempty"`
+	AllowUserQuotaQuery bool     `json:"allow_user_quota_query"`
+}
+
+func tokenCreateIdempotencyKey(c *gin.Context) (string, bool) {
+	key := strings.TrimSpace(c.GetHeader(tokenCreateIdempotencyHeader))
+	if key == "" {
+		return "", true
+	}
+	if len(key) > 128 || strings.ContainsAny(key, "\r\n\x00") {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid Idempotency-Key"))
+		return "", false
+	}
+	// Hash the opaque header so database collation cannot merge different keys.
+	digest := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(digest[:]), true
+}
+
+func hashTokenCreateRequest(request tokenRequest, group string) (string, error) {
+	groups := request.AutoGroups.Groups
+	if len(groups) == 0 || group != "auto" {
+		groups = nil
+	}
+	crossGroupRetry := request.CrossGroupRetry && group == "auto"
+	allowUserQuotaQuery := request.AllowUserQuotaQuery == nil || *request.AllowUserQuotaQuery
+	payload := tokenCreateIdempotencyInput{
+		Name:                request.Name,
+		ExpiredTime:         request.ExpiredTime,
+		RemainQuota:         request.RemainQuota,
+		UnlimitedQuota:      request.UnlimitedQuota,
+		ModelLimitsEnabled:  request.ModelLimitsEnabled,
+		ModelLimits:         request.ModelLimits,
+		AllowIps:            request.AllowIps,
+		Group:               group,
+		CrossGroupRetry:     crossGroupRetry,
+		AutoGroups:          groups,
+		AllowUserQuotaQuery: allowUserQuotaQuery,
+	}
+	data, err := common.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 func maxTokenQuota() int {
@@ -88,6 +149,59 @@ func getTokenRequestUserGroup(c *gin.Context) (string, error) {
 		return userGroup, nil
 	}
 	return model.GetUserGroup(c.GetInt("id"), false)
+}
+
+// validateTokenGroup is the server-side gate for a token's fixed route group.
+// Matrix presents the same choices in its UI, but the gateway must re-check
+// them because callers can invoke this endpoint directly. Empty groups remain
+// accepted for legacy clients, while auto is the dynamic routing choice.
+func validateTokenGroup(c *gin.Context, group string) bool {
+	if group == "" || group == "auto" {
+		return true
+	}
+	userGroup, err := getTokenRequestUserGroup(c)
+	if err != nil {
+		common.ApiError(c, err)
+		return false
+	}
+	if group == "all" || !service.IsUserSelectableGroup(userGroup, group) {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Token group {{group}} is unavailable or unauthorized", map[string]any{"group": group}))
+		return false
+	}
+	return true
+}
+
+// validateTokenModelLimits prevents a fixed-group key from being created with
+// a model whitelist that the selected route cannot serve. The gateway uses the
+// enabled abilities table as the source of truth, so this check also covers
+// models missing from the current pricing catalog and the `all` wildcard
+// group.
+func validateTokenModelLimits(c *gin.Context, group, modelLimits string, enabled bool) bool {
+	if !enabled || group == "" || group == "auto" || strings.TrimSpace(modelLimits) == "" {
+		return true
+	}
+	requested := strings.Split(modelLimits, ",")
+	unavailable, err := model.FindUnavailableModelsForGroups(
+		[]string{group, "all"},
+		requested,
+	)
+	if err != nil {
+		common.ApiError(c, err)
+		return false
+	}
+	if len(unavailable) == 0 {
+		return true
+	}
+	// Matrix displays the gateway message directly. The web console translates
+	// the English message key and its parameters.
+	if c.GetString("sso_sub") != "" {
+		common.ApiErrorStatus(c, http.StatusBadRequest, fmt.Errorf("固定分组「%s」不支持以下模型：%s。请选择自动分组、取消模型限制，或更换为该分组支持的模型", group, strings.Join(unavailable, "、")))
+	} else {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Group {{group}} does not support {{models}}. Choose Auto or change the model list.", map[string]any{
+			"group": group, "models": strings.Join(unavailable, ", "),
+		}))
+	}
+	return false
 }
 
 func setTokenAutoGroups(c *gin.Context, token *model.Token, groups []string) bool {
@@ -311,7 +425,50 @@ func AddToken(c *gin.Context) {
 	}
 	params := tokenAuditParams(c)
 	params["name"] = token.Name
-	// 非无限额度时，检查额度值是否超出有效范围
+	keyHash, ok := tokenCreateIdempotencyKey(c)
+	if !ok {
+		return
+	}
+	// self_funded 等于发钱。普通建 key 接口（含 SSO 桥上的用户操作）一律忽略该字段：
+	// SSO 上下文只证明调用链身份，证明不了这是运营发放；发放走 IssueSelfFundedToken。
+	token.SelfFunded = false
+	token.Group = strings.TrimSpace(token.Group)
+	// Matrix defaults to Auto. Native clients can leave the group blank to
+	// inherit the account's group and its billing rate.
+	if token.Group == "" && c.GetString("sso_sub") != "" {
+		token.Group = "auto"
+	}
+	if token.Group != "auto" {
+		token.CrossGroupRetry = false
+	}
+	var requestHash string
+	if keyHash != "" {
+		requestHash, err = hashTokenCreateRequest(request, token.Group)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		replayed, lookupErr := model.FindTokenCreateIdempotency(c.GetInt("id"), keyHash, requestHash)
+		if lookupErr != nil {
+			if errors.Is(lookupErr, model.ErrTokenCreateIdempotencyConflict) {
+				common.ApiErrorStatus(c, http.StatusConflict, lookupErr)
+			} else {
+				common.ApiError(c, lookupErr)
+			}
+			return
+		}
+		if replayed != nil {
+			params["id"] = replayed.Id
+			common.SetContextKey(c, constant.ContextKeyTokenAuditSucceeded, true)
+			c.JSON(http.StatusOK, gin.H{
+				"success": true,
+				"message": "",
+			})
+			return
+		}
+	}
+	// 非幂等新请求才需要重新检查当前额度上限。相同幂等键的安全重试
+	// 应该复用第一次结果，不受管理员后来调整的全局上限影响。
 	if !token.UnlimitedQuota {
 		if token.RemainQuota < 0 {
 			common.ApiErrorT(c, "Quota value cannot be negative")
@@ -323,7 +480,24 @@ func AddToken(c *gin.Context) {
 			return
 		}
 	}
-	// 检查用户令牌数量是否已达上限
+	// Only a new request needs current group permissions and auto-group validation.
+	// A retry with the same key and identical payload must replay the original
+	// result even if an administrator changed the user's current entitlements.
+	if !validateTokenGroup(c, token.Group) {
+		return
+	}
+	if !validateTokenModelLimits(c, token.Group, token.ModelLimits, token.ModelLimitsEnabled) {
+		return
+	}
+	if token.Group == "auto" {
+		if !setTokenAutoGroups(c, &token, request.AutoGroups.Groups) {
+			return
+		}
+	} else {
+		_ = token.SetAutoGroups(nil)
+	}
+	// 检查用户令牌数量是否已达上限。幂等重放必须先于此检查，
+	// 否则第一次请求已成功但用户后来达到上限时，安全重试会被误报失败。
 	maxTokens := operation_setting.GetMaxUserTokens()
 	count, err := model.CountUserTokens(c.GetInt("id"))
 	if err != nil {
@@ -333,17 +507,6 @@ func AddToken(c *gin.Context) {
 	if int(count) >= maxTokens {
 		common.ApiErrorT(c, "Maximum number of tokens reached ({{max}})", map[string]any{"max": maxTokens})
 		return
-	}
-	// self_funded 等于发钱。普通建 key 接口（含 SSO 桥上的用户操作）一律忽略该字段：
-	// SSO 上下文只证明调用链身份，证明不了这是运营发放；发放走 IssueSelfFundedToken。
-	token.SelfFunded = false
-	if token.Group == "auto" {
-		if !setTokenAutoGroups(c, &token, request.AutoGroups.Groups) {
-			return
-		}
-	} else {
-		token.CrossGroupRetry = false
-		_ = token.SetAutoGroups(nil)
 	}
 	key, err := common.GenerateKey()
 	if err != nil {
@@ -369,9 +532,13 @@ func AddToken(c *gin.Context) {
 		AutoGroups:         token.AutoGroups,
 	}
 	cleanToken.AllowUserQuotaQuery = request.AllowUserQuotaQuery == nil || *request.AllowUserQuotaQuery
-	err = cleanToken.Insert()
+	err = model.CreateTokenWithIdempotency(&cleanToken, keyHash, requestHash)
 	if err != nil {
-		common.ApiError(c, err)
+		if errors.Is(err, model.ErrTokenCreateIdempotencyConflict) {
+			common.ApiErrorStatus(c, http.StatusConflict, err)
+		} else {
+			common.ApiError(c, err)
+		}
 		return
 	}
 	params["id"] = cleanToken.Id
@@ -465,6 +632,34 @@ func UpdateToken(c *gin.Context) {
 	}
 	params["name"] = cleanToken.Name
 	previous := *cleanToken
+	if statusOnly == "" {
+		requestedGroup := strings.TrimSpace(token.Group)
+		if cleanToken.SelfFunded {
+			// A funded key's route is part of the product the user received.
+			// Ordinary token updates may not silently move it to another group.
+			if requestedGroup != "" && requestedGroup != cleanToken.Group {
+				common.ApiErrorT(c, "A funded token's route group is fixed and cannot be changed")
+				return
+			}
+		} else {
+			if requestedGroup == "" {
+				requestedGroup = cleanToken.Group
+			}
+			// Re-check only when the route is actually being changed. Existing
+			// callers that submit a full unchanged token payload keep working,
+			// while every new fixed-group assignment still goes through the
+			// current user permission and ratio checks.
+			routeChanged := requestedGroup != cleanToken.Group
+			if routeChanged && !validateTokenGroup(c, requestedGroup) {
+				return
+			}
+			token.Group = requestedGroup
+			limitsChanged := token.ModelLimitsEnabled != cleanToken.ModelLimitsEnabled || token.ModelLimits != cleanToken.ModelLimits
+			if (routeChanged || limitsChanged) && !validateTokenModelLimits(c, requestedGroup, token.ModelLimits, token.ModelLimitsEnabled) {
+				return
+			}
+		}
+	}
 	if token.Status == common.TokenStatusEnabled {
 		if cleanToken.Status == common.TokenStatusExpired && cleanToken.ExpiredTime <= common.GetTimestamp() && cleanToken.ExpiredTime != -1 {
 			common.ApiErrorT(c, "Token has expired and cannot be enabled. Please modify the expiration time or set it to never expire")
@@ -480,13 +675,11 @@ func UpdateToken(c *gin.Context) {
 		cleanToken.Status = token.Status
 		err = cleanToken.UpdateColumns("status")
 	} else if cleanToken.SelfFunded {
-		// 自带资金的 key 余额 / 模型 / 有效期是商品内容，普通更新接口只能改名（及 IP / 分组
-		// 这类不涉及资金的字段），不论是否经 SSO 桥；调整权益走 AdjustSelfFundedToken。
+		// 自带资金的 key 余额 / 模型 / 有效期 / 分组都是商品内容，普通更新接口只能改名和 IP 白名单，
+		// 不论是否经 SSO 桥；调整权益走 AdjustSelfFundedToken。
 		cleanToken.Name = token.Name
 		cleanToken.AllowIps = token.AllowIps
-		cleanToken.Group = token.Group
-		cleanToken.CrossGroupRetry = token.CrossGroupRetry
-		err = cleanToken.UpdateColumns("name", "allow_ips", "group", "cross_group_retry")
+		err = cleanToken.UpdateColumns("name", "allow_ips")
 	} else {
 		// If you add more fields, please also update token.Update()
 		cleanToken.Name = token.Name
