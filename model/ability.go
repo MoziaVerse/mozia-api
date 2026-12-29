@@ -101,6 +101,84 @@ func IsModelConfiguredForGroups(groups []string, modelName string) (bool, error)
 	return result.RowsAffected > 0, result.Error
 }
 
+// FindUnavailableModelsForGroups returns the requested model names that have
+// no enabled ability in any of the supplied route groups. The returned names
+// preserve request order and are de-duplicated.
+//
+// Model limits accept the same routing aliases as TokenModelLimitAllows. Keep
+// the exact name, wildcard-normalized name, and routing-normalized name in the
+// lookup so a fixed-group key does not reject a model that the relay can route.
+func FindUnavailableModelsForGroups(groups []string, modelNames []string) ([]string, error) {
+	if len(groups) == 0 || len(modelNames) == 0 {
+		return nil, nil
+	}
+
+	requested := make([]string, 0, len(modelNames))
+	seenRequested := make(map[string]struct{}, len(modelNames))
+	lookupNames := make(map[string]struct{}, len(modelNames)*3)
+	for _, modelName := range modelNames {
+		modelName = strings.TrimSpace(modelName)
+		if modelName == "" {
+			continue
+		}
+		if _, seen := seenRequested[modelName]; seen {
+			continue
+		}
+		seenRequested[modelName] = struct{}{}
+		requested = append(requested, modelName)
+		lookupNames[modelName] = struct{}{}
+		lookupNames[ratio_setting.FormatMatchingModelName(modelName)] = struct{}{}
+		lookupNames[ratio_setting.RoutingMatchModelName(modelName)] = struct{}{}
+	}
+	if len(requested) == 0 {
+		return nil, nil
+	}
+
+	names := make([]string, 0, len(lookupNames))
+	for name := range lookupNames {
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	var abilities []Ability
+	result := DB.Distinct("group", "model").Where(map[string]any{
+		"enabled": true,
+		"group":   groups,
+		"model":   names,
+	}).Find(&abilities)
+	if result.Error != nil {
+		return nil, result.Error
+	}
+
+	enabledNames := make(map[string]struct{}, len(abilities))
+	for _, ability := range abilities {
+		// MySQL can compare group names case-insensitively. Match the
+		// in-memory router even when the database collation differs.
+		if slices.Contains(groups, ability.Group) {
+			enabledNames[ability.Model] = struct{}{}
+		}
+	}
+	unavailable := make([]string, 0)
+	for _, modelName := range requested {
+		candidates := []string{
+			modelName,
+			ratio_setting.FormatMatchingModelName(modelName),
+			ratio_setting.RoutingMatchModelName(modelName),
+		}
+		available := false
+		for _, candidate := range candidates {
+			if _, ok := enabledNames[candidate]; ok {
+				available = true
+				break
+			}
+		}
+		if !available {
+			unavailable = append(unavailable, modelName)
+		}
+	}
+	return unavailable, nil
+}
+
 func GetEnabledModels() []string {
 	var models []string
 	// Find distinct models

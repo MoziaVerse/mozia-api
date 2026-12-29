@@ -50,6 +50,7 @@ func expectedMainMigrationModels() []any {
 		// Upstream main core & security tables
 		&Channel{},
 		&Token{},
+		&TokenCreateIdempotency{},
 		&User{},
 		&UserSession{},
 		&AuthFlow{},

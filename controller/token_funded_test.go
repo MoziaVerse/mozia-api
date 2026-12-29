@@ -170,8 +170,62 @@ func TestFundedTokenRoutes_IssueAdjustRevoke(t *testing.T) {
 	}
 }
 
+func TestIssueSelfFundedToken_NormalizesWhitespaceGroupToAuto(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+
+	ctx, rec := newAuthenticatedContext(t, http.MethodPost, "/api/sso/funded-token/", map[string]any{
+		"name": "whitespace-group", "remain_quota": 500, "expired_time": 1_900_000_000,
+		"model_limits_enabled": true, "model_limits": "minimax/minimax-h3-t2va",
+		"group": "   ",
+	}, 1)
+	IssueSelfFundedToken(ctx)
+	resp := decodeAPIResponse(t, rec)
+	require.True(t, resp.Success, resp.Message)
+
+	var got model.Token
+	require.NoError(t, db.Where("name = ?", "whitespace-group").First(&got).Error)
+	assert.Equal(t, "auto", got.Group)
+}
+
+func TestFundedFixedRouteCannotBeChangedAndCanBeDisabledAfterModelRemoval(t *testing.T) {
+	configureTokenAutoGroupsTest(t, "5", `["default","vip"]`)
+	db := setupTokenControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Ability{}))
+	tk := seedFundedToken(t, db, 1, 500)
+	require.NoError(t, db.Model(tk).Update("group", "vip").Error)
+	ctx, rec := newAuthenticatedContext(t, http.MethodPut, "/api/sso/token/", map[string]any{
+		"id": tk.Id, "group": "auto", "cross_group_retry": true,
+	}, 1)
+	UpdateToken(ctx)
+	assert.False(t, decodeAPIResponse(t, rec).Success)
+
+	// Removing a channel must not stop an operator from disabling an existing key.
+	for _, tc := range []struct {
+		payload map[string]any
+		success bool
+	}{
+		{map[string]any{"model_limits": "other-unavailable"}, false},
+		{map[string]any{"status": common.TokenStatusDisabled}, true},
+	} {
+		ctx, rec = newAuthenticatedContext(t, http.MethodPut, "/api/sso/funded-token/", tc.payload, 1)
+		ctx.Params = gin.Params{{Key: "id", Value: strconv.Itoa(tk.Id)}}
+		AdjustSelfFundedToken(ctx)
+		resp := decodeAPIResponse(t, rec)
+		assert.Equal(t, tc.success, resp.Success, resp.Message)
+	}
+	var got model.Token
+	require.NoError(t, db.First(&got, tk.Id).Error)
+	assert.Equal(t, common.TokenStatusDisabled, got.Status)
+	assert.Equal(t, "vip", got.Group)
+	assert.Equal(t, tk.ModelLimits, got.ModelLimits)
+	assert.Equal(t, 500, got.RemainQuota)
+}
+
 func TestRevokeSelfFundedToken_RetryPreservesRevocation(t *testing.T) {
 	db := setupTokenControllerTestDB(t)
+	// Initialize the dialect-specific key column for ValidateUserToken.
+	t.Setenv("LOG_SQL_DSN", "")
+	require.NoError(t, model.InitLogDB())
 	token := seedFundedToken(t, db, 1, 500)
 	for attempt := 0; attempt < 2; attempt++ {
 		ctx, rec := newAuthenticatedContext(t, http.MethodDelete, "/api/sso/funded-token/1", nil, 1)
@@ -183,7 +237,7 @@ func TestRevokeSelfFundedToken_RetryPreservesRevocation(t *testing.T) {
 	require.NoError(t, db.Unscoped().First(&revoked, token.Id).Error)
 	assert.True(t, revoked.DeletedAt.Valid)
 	_, err := model.ValidateUserToken(token.Key)
-	require.Error(t, err, "a revoked key must not authorize consumption")
+	require.ErrorIs(t, err, model.ErrTokenInvalid, "a revoked key must not authorize consumption")
 
 	ctx, rec := newAuthenticatedContext(t, http.MethodPut, "/api/sso/token/?status_only=true", map[string]any{
 		"id": token.Id, "status": common.TokenStatusEnabled,

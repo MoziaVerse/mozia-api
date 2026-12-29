@@ -3,6 +3,7 @@ package controller
 import (
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -62,9 +63,15 @@ func IssueSelfFundedToken(c *gin.Context) {
 		common.ApiErrorT(c, "Failed to generate token")
 		return
 	}
-	group := req.Group
+	group := strings.TrimSpace(req.Group)
 	if group == "" {
 		group = "auto"
+	}
+	if !validateTokenGroup(c, group) {
+		return
+	}
+	if !validateTokenModelLimits(c, group, req.ModelLimits, req.ModelLimitsEnabled) {
+		return
 	}
 	tk := model.Token{
 		UserId:             c.GetInt("id"),
@@ -135,6 +142,9 @@ func AdjustSelfFundedToken(c *gin.Context) {
 	if req.ModelLimits != nil {
 		tk.ModelLimits = *req.ModelLimits
 		columns = append(columns, "model_limits")
+	}
+	if (req.ModelLimitsEnabled != nil || req.ModelLimits != nil) && !validateTokenModelLimits(c, tk.Group, tk.ModelLimits, tk.ModelLimitsEnabled) {
+		return
 	}
 	if req.Status != nil {
 		if *req.Status != common.TokenStatusEnabled && *req.Status != common.TokenStatusDisabled {
