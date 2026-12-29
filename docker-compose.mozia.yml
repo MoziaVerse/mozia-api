@@ -70,6 +70,34 @@ services:
       NODE_NAME: mozia-api-replica
       NODE_TYPE: slave
 
+  mozia-api-mcp:
+    image: mozia-api
+    container_name: mozia-api-mcp
+    entrypoint: ["/mozia-api-mcp"]
+    restart: unless-stopped
+    ports:
+      - "${MOZIA_MCP_BIND_LOCAL:-127.0.0.1:8085}:8085"
+    environment:
+      NEWAPI_BASE_URL: http://mozia-api:3000
+      MCP_TRANSPORT: http
+      MCP_LISTEN: ":8085"
+      MCP_ALLOW: ${MCP_ALLOW:-read}
+      MCP_TOOLSETS: ${MCP_TOOLSETS:-}
+      MCP_CONFIRM_SECRET: ${MCP_CONFIRM_SECRET:-}
+      MCP_UPSTREAM_RPS: ${MCP_UPSTREAM_RPS:-1.5}
+      TZ: Asia/Shanghai
+    depends_on:
+      mozia-api:
+        condition: service_healthy
+    networks:
+      - mozia-api-network
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8085/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
   redis:
     image: redis:latest
     container_name: redis-newapi
