@@ -1,0 +1,184 @@
+groups:
+  - name: tokenpower-instance-health
+    rules:
+      - alert: TokenPowerNewAPIInstanceDown
+        expr: up{job="tokenpower_newapi"} == 0
+        for: 1m
+        labels:
+          service: tokenpower
+          severity: critical
+        annotations:
+          summary: "TokenPower New API 指标不可抓取"
+          description: "TokenPower New API 目标 {{ $labels.instance }} 已连续 1 分钟无法抓取指标。"
+
+      - alert: TokenPowerNewAPIInstanceNotReady
+        expr: tokenpower_instance_ready{job="tokenpower_newapi"} == 0 and up{job="tokenpower_newapi"} == 1
+        for: 2m
+        labels:
+          service: tokenpower
+          severity: warning
+        annotations:
+          summary: "TokenPower New API 实例持续未就绪"
+          description: "TokenPower 实例 {{ $labels.instance }} 已连续 2 分钟处于摘流或未就绪状态。"
+
+      - alert: TokenPowerHostExporterDown
+        expr: up{job="tokenpower_node"} == 0
+        for: 2m
+        labels:
+          service: tokenpower
+          severity: critical
+        annotations:
+          summary: "TokenPower 业务主机指标不可用"
+          description: "TokenPower 主机的 node_exporter 已连续 2 分钟无法抓取。"
+
+      - alert: TokenPowerSub2APIHealthDown
+        expr: probe_success{job="tokenpower_blackbox", service="tokenpower", component="sub2api"} == 0
+        for: 2m
+        labels:
+          service: tokenpower
+          severity: critical
+        annotations:
+          summary: "TokenPower Sub2API 健康检查失败"
+          description: "Sub2API 公网健康检查连续 2 分钟失败。"
+
+  - name: tokenpower-relay-sla
+    rules:
+      - alert: TokenPowerBillingInternalError
+        expr: sum by (stage) (increase(tokenpower_billing_errors_total{reason!="insufficient_quota"}[5m])) > 0
+        for: 0m
+        labels:
+          service: tokenpower
+          severity: critical
+        annotations:
+          summary: "TokenPower 计费内部错误"
+          description: "TokenPower 在 {{ $labels.stage }} 阶段出现计费或退款内部错误，请立即核对账务日志。"
+
+      - alert: TokenPowerHighGateway5xxRate
+        expr: |
+          100 * (
+            sum(rate(tokenpower_relay_requests_total{error_class=~"gateway_5xx|timeout|network_error"}[5m]))
+            / clamp_min(sum(rate(tokenpower_relay_requests_total[5m])), 0.001)
+          ) > 1
+          and sum(increase(tokenpower_relay_requests_total{error_class=~"gateway_5xx|timeout|network_error"}[5m])) >= 2
+          and sum(increase(tokenpower_relay_requests_total[5m])) >= 20
+        for: 2m
+        labels:
+          service: tokenpower
+          severity: critical
+        annotations:
+          summary: "TokenPower 网关故障率超过 1%"
+          description: "过去 5 分钟 TokenPower 网关错误、超时或网络错误占比超过 1%。"
+
+      - alert: TokenPowerHighUpstreamFailureRate
+        expr: |
+          100 * (
+            sum by (model) (rate(tokenpower_relay_requests_total{error_class=~"upstream_5xx|upstream_429"}[5m]))
+            / clamp_min(sum by (model) (rate(tokenpower_relay_requests_total[5m])), 0.001)
+          ) > 1
+          and sum by (model) (increase(tokenpower_relay_requests_total{error_class=~"upstream_5xx|upstream_429"}[5m])) >= 2
+          and sum by (model) (increase(tokenpower_relay_requests_total[5m])) >= 20
+        for: 2m
+        labels:
+          service: tokenpower
+          severity: warning
+        annotations:
+          summary: "TokenPower 模型上游失败率偏高"
+          description: "模型 {{ $labels.model }} 过去 5 分钟上游 5xx 或 429 占比超过 1%。"
+
+      - alert: TokenPowerHighRetryRate
+        expr: |
+          100 * (
+            sum(rate(tokenpower_relay_retries_total[5m]))
+            / clamp_min(sum(rate(tokenpower_relay_requests_total[5m])), 0.001)
+          ) > 5
+          and sum(increase(tokenpower_relay_retries_total[5m])) >= 3
+          and sum(increase(tokenpower_relay_requests_total[5m])) >= 20
+        for: 3m
+        labels:
+          service: tokenpower
+          severity: warning
+        annotations:
+          summary: "TokenPower 渠道重试率超过 5%"
+          description: "TokenPower 过去 5 分钟的请求重试率持续升高，请检查上游渠道。"
+
+      - alert: TokenPowerHighTTFT
+        expr: |
+          histogram_quantile(0.95, sum by (le, model) (rate(tokenpower_relay_ttft_seconds_bucket[5m]))) > 15
+          and sum by (model) (increase(tokenpower_relay_ttft_seconds_count[5m])) >= 10
+        for: 5m
+        labels:
+          service: tokenpower
+          severity: warning
+        annotations:
+          summary: "TokenPower 首字延迟 P95 超过 15 秒"
+          description: "模型 {{ $labels.model }} 的 TTFT P95 已连续 5 分钟超过 15 秒。"
+
+      - alert: TokenPowerHighStreamInterruptedRate
+        expr: |
+          100 * (
+            sum by (model) (rate(tokenpower_relay_stream_outcomes_total{status="interrupted"}[5m]))
+            / clamp_min(sum by (model) (rate(tokenpower_relay_stream_outcomes_total{status!="client_gone"}[5m])), 0.001)
+          ) > 3
+          and sum by (model) (increase(tokenpower_relay_stream_outcomes_total{status!="client_gone"}[5m])) >= 15
+        for: 3m
+        labels:
+          service: tokenpower
+          severity: critical
+        annotations:
+          summary: "TokenPower 流式响应中断率超过 3%"
+          description: "模型 {{ $labels.model }} 的流式输出中断率持续超过 3%。"
+
+  - name: tokenpower-infrastructure
+    rules:
+      - alert: TokenPowerCPUHigh
+        expr: |
+          100 * (1 - avg by (instance) (rate(node_cpu_seconds_total{job="tokenpower_node",mode="idle"}[5m]))) > 85
+        for: 10m
+        labels:
+          service: tokenpower
+          severity: warning
+        annotations:
+          summary: "TokenPower 主机 CPU 使用率持续过高"
+          description: "TokenPower 主机 CPU 使用率已连续 10 分钟超过 85%。"
+
+      - alert: TokenPowerMemoryHigh
+        expr: |
+          100 * (1 - node_memory_MemAvailable_bytes{job="tokenpower_node"} / node_memory_MemTotal_bytes{job="tokenpower_node"}) > 85
+        for: 10m
+        labels:
+          service: tokenpower
+          severity: warning
+        annotations:
+          summary: "TokenPower 主机内存使用率持续过高"
+          description: "TokenPower 主机内存使用率已连续 10 分钟超过 85%。"
+
+      - alert: TokenPowerDiskLow
+        expr: |
+          100 * (1 - node_filesystem_avail_bytes{job="tokenpower_node",fstype!~"tmpfs|overlay"} / node_filesystem_size_bytes{job="tokenpower_node",fstype!~"tmpfs|overlay"}) > 85
+        for: 10m
+        labels:
+          service: tokenpower
+          severity: warning
+        annotations:
+          summary: "TokenPower 主机磁盘使用率持续过高"
+          description: "TokenPower 主机存在磁盘使用率超过 85% 的文件系统。"
+
+      - alert: TokenPowerPostgresExporterDown
+        expr: up{job="tokenpower_postgres"} == 0
+        for: 2m
+        labels:
+          service: tokenpower
+          severity: critical
+        annotations:
+          summary: "TokenPower PostgreSQL Exporter 不可用"
+          description: "TokenPower {{ $labels.database }} PostgreSQL Exporter 已连续 2 分钟无法抓取。"
+
+      - alert: TokenPowerRedisExporterDown
+        expr: up{job="tokenpower_redis"} == 0
+        for: 2m
+        labels:
+          service: tokenpower
+          severity: critical
+        annotations:
+          summary: "TokenPower Redis Exporter 不可用"
+          description: "TokenPower {{ $labels.database }} Redis Exporter 已连续 2 分钟无法抓取。"
