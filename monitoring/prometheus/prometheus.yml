@@ -50,3 +50,53 @@ scrape_configs:
       - files:
           - /etc/prometheus/targets/redis_exporter.json
         refresh_interval: 30s
+
+  - job_name: tokenpower_newapi
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/targets/tokenpower_metrics_token
+    file_sd_configs:
+      - files:
+          - /etc/prometheus/targets/tokenpower_newapi.json
+        refresh_interval: 30s
+
+  - job_name: tokenpower_node
+    file_sd_configs:
+      - files:
+          - /etc/prometheus/targets/tokenpower_node.json
+        refresh_interval: 30s
+
+  - job_name: tokenpower_cadvisor
+    file_sd_configs:
+      - files:
+          - /etc/prometheus/targets/tokenpower_cadvisor.json
+        refresh_interval: 30s
+
+  - job_name: tokenpower_postgres
+    file_sd_configs:
+      - files:
+          - /etc/prometheus/targets/tokenpower_postgres.json
+        refresh_interval: 30s
+
+  - job_name: tokenpower_redis
+    file_sd_configs:
+      - files:
+          - /etc/prometheus/targets/tokenpower_redis.json
+        refresh_interval: 30s
+
+  - job_name: tokenpower_blackbox
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    file_sd_configs:
+      - files:
+          - /etc/prometheus/targets/tokenpower_blackbox.json
+        refresh_interval: 30s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox-exporter:9115

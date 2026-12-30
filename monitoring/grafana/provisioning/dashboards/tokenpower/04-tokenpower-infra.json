@@ -1,0 +1,24 @@
+{
+  "annotations": {"list": [{"builtIn": 1, "datasource": {"type": "grafana", "uid": "-- Grafana --"}, "enable": true, "hide": true, "iconColor": "rgba(0, 211, 255, 1)", "name": "Annotations & Alerts", "type": "dashboard"}]},
+  "editable": true,
+  "graphTooltip": 1,
+  "id": null,
+  "panels": [
+    {"type": "row", "title": "TokenPower 基础设施", "id": 1, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 0}},
+    {"type": "stat", "title": "New API 目标", "id": 2, "gridPos": {"h": 4, "w": 6, "x": 0, "y": 1}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "fieldConfig": {"defaults": {"unit": "short", "decimals": 0}}, "options": {"colorMode": "background", "graphMode": "none", "reduceOptions": {"calcs": ["lastNotNull"]}}, "targets": [{"expr": "sum(up{job=\"tokenpower_newapi\"})", "refId": "A"}]},
+    {"type": "stat", "title": "PostgreSQL 目标", "id": 3, "gridPos": {"h": 4, "w": 6, "x": 6, "y": 1}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "fieldConfig": {"defaults": {"unit": "short", "decimals": 0}}, "options": {"colorMode": "background", "graphMode": "none", "reduceOptions": {"calcs": ["lastNotNull"]}}, "targets": [{"expr": "sum(up{job=\"tokenpower_postgres\"})", "refId": "A"}]},
+    {"type": "stat", "title": "Redis 目标", "id": 4, "gridPos": {"h": 4, "w": 6, "x": 12, "y": 1}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "fieldConfig": {"defaults": {"unit": "short", "decimals": 0}}, "options": {"colorMode": "background", "graphMode": "none", "reduceOptions": {"calcs": ["lastNotNull"]}}, "targets": [{"expr": "sum(up{job=\"tokenpower_redis\"})", "refId": "A"}]},
+    {"type": "stat", "title": "容器采集器", "id": 5, "gridPos": {"h": 4, "w": 6, "x": 18, "y": 1}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "fieldConfig": {"defaults": {"unit": "short", "decimals": 0}}, "options": {"colorMode": "background", "graphMode": "none", "reduceOptions": {"calcs": ["lastNotNull"]}}, "targets": [{"expr": "sum(up{job=\"tokenpower_cadvisor\"})", "refId": "A"}]},
+    {"type": "timeseries", "title": "主机 CPU 使用率", "id": 6, "gridPos": {"h": 8, "w": 12, "x": 0, "y": 5}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "fieldConfig": {"defaults": {"unit": "percent", "decimals": 1, "min": 0, "max": 100}}, "targets": [{"expr": "100 * (1 - avg by (instance) (rate(node_cpu_seconds_total{job=\"tokenpower_node\",mode=\"idle\"}[5m])))", "legendFormat": "{{instance}}", "refId": "A"}]},
+    {"type": "timeseries", "title": "主机内存使用率", "id": 7, "gridPos": {"h": 8, "w": 12, "x": 12, "y": 5}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "fieldConfig": {"defaults": {"unit": "percent", "decimals": 1, "min": 0, "max": 100}}, "targets": [{"expr": "100 * (1 - node_memory_MemAvailable_bytes{job=\"tokenpower_node\"} / node_memory_MemTotal_bytes{job=\"tokenpower_node\"})", "legendFormat": "{{instance}}", "refId": "A"}]},
+    {"type": "timeseries", "title": "主机磁盘使用率", "id": 8, "gridPos": {"h": 8, "w": 12, "x": 0, "y": 13}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "fieldConfig": {"defaults": {"unit": "percent", "decimals": 1, "min": 0, "max": 100}}, "targets": [{"expr": "100 * (1 - node_filesystem_avail_bytes{job=\"tokenpower_node\",fstype!~\"tmpfs|overlay\"} / node_filesystem_size_bytes{job=\"tokenpower_node\",fstype!~\"tmpfs|overlay\"})", "legendFormat": "{{mountpoint}}", "refId": "A"}]},
+    {"type": "timeseries", "title": "容器内存", "id": 9, "gridPos": {"h": 8, "w": 12, "x": 12, "y": 13}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "fieldConfig": {"defaults": {"unit": "bytes", "decimals": 0}}, "targets": [{"expr": "sum by (name) (container_memory_working_set_bytes{job=\"tokenpower_cadvisor\",name!~\"^$\"})", "legendFormat": "{{name}}", "refId": "A"}]}
+  ],
+  "refresh": "15s",
+  "schemaVersion": 39,
+  "title": "TokenPower 基础设施",
+  "time": {"from": "now-1h", "to": "now"},
+  "timezone": "Asia/Shanghai",
+  "uid": "tokenpower-infra",
+  "version": 1
+}

@@ -1,6 +1,7 @@
 # ==============================================================================
 # Plan A — Standalone Monitoring Server (recommended: 2C4G, 40GB+ disk)
-# Runs Prometheus + Alertmanager + Feishu Signed Webhook + Grafana + Uptime Kuma
+# Runs Prometheus + Alertmanager + Feishu Signed Webhook + Grafana + black-box
+# HTTP probing + Uptime Kuma
 # completely isolated from the mozia-api business host.
 #
 # First-time setup:
@@ -87,6 +88,25 @@ services:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8060/healthz"]
       interval: 15s
       timeout: 3s
+      retries: 3
+
+  blackbox-exporter:
+    image: prom/blackbox-exporter:v0.25.0
+    container_name: mozia-blackbox-exporter
+    restart: unless-stopped
+    command:
+      - "--config.file=/etc/blackbox_exporter/blackbox.yml"
+    volumes:
+      - ./blackbox/blackbox.yml:/etc/blackbox_exporter/blackbox.yml:ro
+    ports:
+      - "${MONITORING_BIND_IP:-127.0.0.1}:${BLACKBOX_EXPORTER_PORT:-9115}:9115"
+    networks:
+      - monitoring-net
+    mem_limit: 64m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9115/-/ready"]
+      interval: 15s
+      timeout: 5s
       retries: 3
 
   grafana:

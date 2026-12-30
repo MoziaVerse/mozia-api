@@ -15,6 +15,13 @@ route:
       group_interval: 2m
       repeat_interval: 30m
     - matchers:
+        - service = "tokenpower"
+      receiver: feishu-warning
+      group_by: ["service", "alertname", "severity", "node_name", "model", "database"]
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 3h
+    - matchers:
         - alertname =~ "MoziaHighTTFT|MoziaVIPHighTTFT|MoziaChannelHighTTFT"
       receiver: feishu-warning
       group_by: ["model", "severity"]

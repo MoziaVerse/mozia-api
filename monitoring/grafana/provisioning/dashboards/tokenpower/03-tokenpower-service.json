@@ -1,0 +1,26 @@
+{
+  "annotations": {"list": [{"builtIn": 1, "datasource": {"type": "grafana", "uid": "-- Grafana --"}, "enable": true, "hide": true, "iconColor": "rgba(0, 211, 255, 1)", "name": "Annotations & Alerts", "type": "dashboard"}]},
+  "editable": true,
+  "graphTooltip": 1,
+  "id": null,
+  "panels": [
+    {"type": "row", "title": "TokenPower 服务质量", "id": 1, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 0}},
+    {"type": "stat", "title": "请求速率", "id": 2, "gridPos": {"h": 4, "w": 6, "x": 0, "y": 1}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "fieldConfig": {"defaults": {"unit": "reqps", "decimals": 2}}, "options": {"colorMode": "value", "graphMode": "area", "reduceOptions": {"calcs": ["lastNotNull"]}}, "targets": [{"expr": "sum(rate(tokenpower_relay_requests_total[5m])) or vector(0)", "refId": "A"}]},
+    {"type": "stat", "title": "成功率", "id": 3, "gridPos": {"h": 4, "w": 6, "x": 6, "y": 1}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "fieldConfig": {"defaults": {"unit": "percent", "decimals": 2, "min": 0, "max": 100}}, "options": {"colorMode": "value", "graphMode": "area", "reduceOptions": {"calcs": ["lastNotNull"]}}, "targets": [{"expr": "100 * sum(rate(tokenpower_relay_requests_total{outcome=\"success\"}[5m])) / clamp_min(sum(rate(tokenpower_relay_requests_total[5m])), 0.0001)", "refId": "A"}]},
+    {"type": "stat", "title": "网关和网络错误率", "id": 4, "gridPos": {"h": 4, "w": 6, "x": 12, "y": 1}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "fieldConfig": {"defaults": {"unit": "percent", "decimals": 2, "min": 0}}, "options": {"colorMode": "value", "graphMode": "area", "reduceOptions": {"calcs": ["lastNotNull"]}}, "targets": [{"expr": "100 * sum(rate(tokenpower_relay_requests_total{error_class=~\"gateway_5xx|timeout|network_error\"}[5m])) / clamp_min(sum(rate(tokenpower_relay_requests_total[5m])), 0.0001)", "refId": "A"}]},
+    {"type": "stat", "title": "可用实例", "id": 5, "gridPos": {"h": 4, "w": 6, "x": 18, "y": 1}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "fieldConfig": {"defaults": {"unit": "short", "decimals": 0}}, "options": {"colorMode": "background", "graphMode": "none", "reduceOptions": {"calcs": ["lastNotNull"]}}, "targets": [{"expr": "sum(tokenpower_instance_ready)", "refId": "A"}]},
+    {"type": "timeseries", "title": "按模型请求速率", "id": 6, "gridPos": {"h": 8, "w": 12, "x": 0, "y": 5}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "fieldConfig": {"defaults": {"unit": "reqps", "decimals": 2}}, "targets": [{"expr": "sum by (model) (rate(tokenpower_relay_requests_total[5m]))", "legendFormat": "{{model}}", "refId": "A"}]},
+    {"type": "timeseries", "title": "TTFT P95", "id": 7, "gridPos": {"h": 8, "w": 12, "x": 12, "y": 5}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "fieldConfig": {"defaults": {"unit": "s", "decimals": 2}}, "targets": [{"expr": "histogram_quantile(0.95, sum by (le, model) (rate(tokenpower_relay_ttft_seconds_bucket[5m])))", "legendFormat": "{{model}}", "refId": "A"}]},
+    {"type": "timeseries", "title": "输出速度 P50", "id": 8, "gridPos": {"h": 8, "w": 12, "x": 0, "y": 13}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "fieldConfig": {"defaults": {"unit": "tps", "decimals": 2}}, "targets": [{"expr": "histogram_quantile(0.50, sum by (le, model) (rate(tokenpower_relay_tps_bucket[5m])))", "legendFormat": "{{model}}", "refId": "A"}]},
+    {"type": "timeseries", "title": "流式结果", "id": 9, "gridPos": {"h": 8, "w": 12, "x": 12, "y": 13}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "fieldConfig": {"defaults": {"unit": "reqps", "decimals": 2}}, "targets": [{"expr": "sum by (status) (rate(tokenpower_relay_stream_outcomes_total[5m]))", "legendFormat": "{{status}}", "refId": "A"}]}
+    ,{"type": "timeseries", "title": "输入与输出 Token 速率", "id": 10, "gridPos": {"h": 8, "w": 24, "x": 0, "y": 21}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "fieldConfig": {"defaults": {"unit": "short", "decimals": 0}}, "targets": [{"expr": "sum by (direction) (rate(tokenpower_relay_tokens_total[5m]))", "legendFormat": "{{direction}}", "refId": "A"}]}
+    ,{"type": "timeseries", "title": "计费错误", "id": 11, "gridPos": {"h": 8, "w": 24, "x": 0, "y": 29}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "fieldConfig": {"defaults": {"unit": "ops", "decimals": 0}}, "targets": [{"expr": "sum by (stage, reason) (increase(tokenpower_billing_errors_total[15m]))", "legendFormat": "{{stage}} / {{reason}}", "refId": "A"}]}
+  ],
+  "refresh": "15s",
+  "schemaVersion": 39,
+  "title": "TokenPower 服务质量",
+  "time": {"from": "now-1h", "to": "now"},
+  "timezone": "Asia/Shanghai",
+  "uid": "tokenpower-service",
+  "version": 1
+}
